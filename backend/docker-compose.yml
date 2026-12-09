@@ -1,0 +1,26 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: hamsafar
+      POSTGRES_USER: hamsafar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - hamsafar_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hamsafar -d hamsafar"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  api:
+    build: .
+    environment:
+      HAMSAFAR_DATABASE_URL: postgresql+psycopg://hamsafar:${POSTGRES_PASSWORD}@db:5432/hamsafar
+      HAMSAFAR_ADMIN_TOKEN: ${HAMSAFAR_ADMIN_TOKEN:?Set HAMSAFAR_ADMIN_TOKEN}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  hamsafar_pgdata:

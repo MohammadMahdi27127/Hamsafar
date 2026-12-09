@@ -1,0 +1,126 @@
+# ============================================================
+# Hamsafar - Android (Kotlin / Gradle) + FastAPI backend
+# Keep source code, tests, docs, migrations, AGENTS.md and
+# OpenCode project instructions tracked.
+# ============================================================
+
+# -------------------------
+# Android / Gradle
+# -------------------------
+.gradle/
+**/build/
+.kotlin/
+local.properties
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Android Studio / IntelliJ user-specific files
+.idea/
+.fleet/
+
+# Generated Android packages and compiler outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Native build and profiling outputs
+*.hprof
+*.prof
+*.profraw
+
+# -------------------------
+# Signing credentials / secrets
+# -------------------------
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+**/keystore.properties
+secrets.properties
+**/secrets.properties
+.env
+.env.*
+!.env.example
+!**/.env.example
+!**/.env.*.example
+
+# Local-only AI configuration. Keep example/template files committed.
+local-prompts.properties
+local-prompts.json
+local-prompts.yaml
+local-prompts.yml
+local_prompts.properties
+local_prompts.json
+local_prompts.yaml
+local_prompts.yml
+
+# Private keys and credentials (never commit real private key material)
+*.pem
+*.key
+
+# -------------------------
+# Python / FastAPI backend
+# -------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+.python-version.local
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.tox/
+.nox/
+
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+*.egg
+*.egg-info/
+dist/
+.python-build/
+
+# Local databases and database sidecar files
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+
+# -------------------------
+# Logs / temporary files
+# -------------------------
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+*~
+
+# -------------------------
+# Operating system noise
+# -------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# -------------------------
+# Optional local tooling state
+# -------------------------
+# Keep AGENTS.md, .opencode project configuration, scripts and docs tracked.
+.opencode-cache/
