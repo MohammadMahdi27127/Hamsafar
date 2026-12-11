@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hamsafar.invalid/contracts/tool-manifest/v1",
+  "title": "Hamsafar Central Agent Tool Contract v1",
+  "description": "Canonical Tool Manifest, Invocation, and Result envelopes (C-03). Sources: Architecture sections 55-76, Appendix B (Scanner tools), Appendix D.5 (Android executor). Planner and Scanner expose capabilities ONLY as tools of the single Central Agent; there are no independent Planner/Scanner agents. This schema describes shapes; per-tool input/output schemas are registered per tool_name+tool_version in the Tool Registry and validated against the referenced schema_version at runtime.",
+  "definitions": {
+    "RiskLevel": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "critical"]
+    },
+    "ExecutionTarget": {
+      "type": "string",
+      "enum": ["backend", "android"]
+    },
+    "ConfirmationPolicy": {
+      "type": "string",
+      "description": "none: never ask. policy: ask when Policy Engine decides (risk/grant absent). always: ask on every invocation (subject to valid unexpired grant rules in section 64 - grant allowlist TBD B-10).",
+      "enum": ["none", "policy", "always"]
+    },
+    "ToolManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool_name",
+        "tool_version",
+        "description",
+        "input_schema_version",
+        "input_schema",
+        "output_schema_version",
+        "output_schema",
+        "execution_target",
+        "risk_level",
+        "confirmation_policy",
+        "permission_ids",
+        "timeout_seconds",
+        "failure_behavior",
+        "idempotent",
+        "min_app_version"
+      ],
+      "properties": {
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+          "description": "Namespaced stable name, e.g. planner.create_task_proposal, scanner.list_apps. Max 160 chars per DB column."
+        },
+        "tool_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "description": { "type": "string", "minLength": 1 },
+        "input_schema_version": { "type": "string", "minLength": 1 },
+        "input_schema": { "$ref": "#/definitions/JsonSchemaObject" },
+        "output_schema_version": { "type": "string", "minLength": 1 },
+        "output_schema": { "$ref": "#/definitions/JsonSchemaObject" },
+        "execution_target": { "$ref": "#/definitions/ExecutionTarget" },
+        "risk_level": { "$ref": "#/definitions/RiskLevel" },
+        "confirmation_policy": { "$ref": "#/definitions/ConfirmationPolicy" },
+        "permission_ids": {
+          "type": "array",
+          "description": "Opaque stable permission identifiers checked via Android Permission Gateway (execution_target=android) or server policy (backend). Catalog values are TBD (C-07); empty array = no OS permission required.",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "required_capabilities": {
+          "type": "array",
+          "description": "Capability keys the device/backend executor must declare (e.g. planner, scanner inventory). Empty = always eligible.",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Hard execution timeout; expiry -> invocation expired with attempt outcome=timeout."
+        },
+        "failure_behavior": {
+          "type": "string",
+          "enum": ["fail_run", "return_error_to_agent", "retry_once_if_idempotent"],
+          "description": "fail_run: tool failure fails the run. return_error_to_agent: structured error becomes run.tool_result and the model may react. retry_once_if_idempotent: only valid when idempotent=true."
+        },
+        "idempotent": { "type": "boolean" },
+        "supports_offline": { "type": "boolean", "description": "Meaningful only for execution_target=android." },
+        "min_app_version": {
+          "type": ["string", "null"],
+          "description": "Minimum Android app version for android tools; null for backend tools. Version VALUES are TBD (B-08); field presence is canonical."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Sanitizer cap on output_payload size. Numeric cap value TBD per tool registration; field canonical."
+        }
+      }
+    },
+    "JsonSchemaObject": {
+      "type": "object",
+      "description": "A JSON Schema (draft 2020-12 subset) for tool input or output. Kept as an opaque object here; the Registry validates it is a well-formed schema at registration and enforces it at invocation."
+    },
+    "ToolInvocationRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invocation_id", "run_id", "tool_name", "tool_version", "execution_target", "input_schema_version", "input_hash", "input"],
+      "properties": {
+        "invocation_id": { "type": "string", "format": "uuid" },
+        "run_id": { "type": "string", "format": "uuid" },
+        "tool_name": { "type": "string" },
+        "tool_version": { "type": "string" },
+        "execution_target": { "$ref": "#/definitions/ExecutionTarget" },
+        "input_schema_version": { "type": "string" },
+        "input_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of canonicalized input; confirmations bind to this hash." },
+        "input": { "type": "object", "description": "Must validate against the manifest input_schema for (tool_name, tool_version, input_schema_version)." },
+        "idempotency_key": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ToolResultEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invocation_id", "status", "output", "output_schema_version", "started_at", "finished_at"],
+      "properties": {
+        "invocation_id": { "type": "string", "format": "uuid" },
+        "status": {
+          "type": "string",
+          "enum": ["succeeded", "failed", "denied", "expired", "cancelled"],
+          "description": "Executor-reported terminal status. accepted/running are lifecycle-only and are never submitted as a final result."
+        },
+        "output": {
+          "description": "On succeeded: object validating against manifest output_schema. On failure statuses: null or a minimal redacted error object; must never contain secrets, raw paths beyond policy, or unbounded data."
+        },
+        "output_schema_version": { "type": "string" },
+        "error_code": { "type": ["string", "null"], "maxLength": 80, "description": "Stable machine-readable code on non-success." },
+        "safe_error_message": { "type": ["string", "null"], "description": "User/agent-safe message; no stack traces, SQL, tokens, or private prompts." },
+        "started_at": { "type": "string", "format": "date-time" },
+        "finished_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "$defs": {
+    "RiskLevel": { "$ref": "#/definitions/RiskLevel" },
+    "ExecutionTarget": { "$ref": "#/definitions/ExecutionTarget" },
+    "ConfirmationPolicy": { "$ref": "#/definitions/ConfirmationPolicy" },
+    "ToolManifest": { "$ref": "#/definitions/ToolManifest" },
+    "ToolInvocationRequest": { "$ref": "#/definitions/ToolInvocationRequest" },
+    "ToolResultEnvelope": { "$ref": "#/definitions/ToolResultEnvelope" }
+  },
+  "examples": [
+    {
+      "tool_name": "planner.create_task_proposal",
+      "tool_version": "1.0.0",
+      "description": "EXAMPLE SHAPE ONLY - creates a planning proposal (never a Task directly); approval is a separate user action.",
+      "input_schema_version": "1.0",
+      "input_schema": { "type": "object" },
+      "output_schema_version": "1.0",
+      "output_schema": { "type": "object" },
+      "execution_target": "backend",
+      "risk_level": "low",
+      "confirmation_policy": "none",
+      "permission_ids": [],
+      "timeout_seconds": 30,
+      "failure_behavior": "return_error_to_agent",
+      "idempotent": false,
+      "min_app_version": null
+    }
+  ],
+  "x-blockers": {
+    "B-04": "Arvan model/tool-calling behaviour does not change this schema; provider identifiers never enter manifests.",
+    "B-10": "Which tools may use standing grants (confirmation_policy=policy with tool_grants) and grant ceilings are TBD; manifest fields are unaffected.",
+    "B-08": "Android version values for min_app_version are TBD; field presence is canonical."
+  }
+}

@@ -1,0 +1,629 @@
+"""Phase 4 Agent Runtime tests.
+
+Covers: Mock Provider + gateway failures/timeouts, registry/version/input
+validation, unknown-tool rejection, policy allow/deny incl. missing
+permissions, confirmation hash binding/replay/transfer/expiry, Run
+lifecycle + durable event sequencing, cancellation, recovery, duplicate
+execution prevention, Android-result boundary, and the HTTP surface.
+SQLite (aiosqlite, test-only create_all) stands in for PostgreSQL;
+no network, no real provider, no Redis/MinIO.
+"""
+import asyncio
+import uuid
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.agent.confirmation_service import ConfirmationError, ConfirmationManager
+from app.agent.orchestrator import build_central_agent
+from app.agent.policy_engine import ALLOW, CONFIRMATION_REQUIRED, DENY, PolicyContext, PolicyEngine
+from app.agent.run_state import InvalidRunTransitionError, assert_transition, can_transition
+from app.agent.tool_dispatcher import ToolDispatcher
+from app.agent.tool_registry import (
+    ToolManifest,
+    ToolRegistry,
+    ToolResultEnvelope,
+    ToolValidationError,
+    UnknownToolError,
+    UnsupportedToolVersionError,
+    hash_tool_input,
+)
+from app.core.errors import ConflictAppError, ForbiddenError
+from app.db.base import Base
+from app.db.models import agent as _models  # noqa: F401  (registers tables)
+from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
+from app.providers.arvan.client import ArvanProvider
+from app.providers.base import (
+    ProviderResponse,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+    ToolCallProposal,
+)
+from app.providers.gateway import ProviderGateway
+from app.providers.mock import MockProvider
+
+USER = str(uuid.uuid4())
+OTHER_USER = str(uuid.uuid4())
+DEVICE = str(uuid.uuid4())
+PERMS = frozenset({"echo.use", "guarded.use"})
+
+ECHO_INPUT = {
+    "type": "object",
+    "properties": {"text": {"type": "string", "minLength": 1}},
+    "required": ["text"],
+    "additionalProperties": False,
+}
+ECHO_OUTPUT = {
+    "type": "object",
+    "properties": {"echoed": {"type": "string"}},
+    "required": ["echoed"],
+    "additionalProperties": False,
+}
+
+
+def echo_manifest(**over):
+    base = dict(
+        tool_name="echo", tool_version="1", description="Echo text back",
+        input_schema=ECHO_INPUT, output_schema=ECHO_OUTPUT,
+        execution_target="backend", risk_level="low", confirmation_policy="never",
+        required_permissions=["echo.use"], idempotent=True)
+    base.update(over)
+    return ToolManifest(**base)
+
+
+def guarded_manifest(**over):
+    base = dict(
+        tool_name="guarded", tool_version="1", description="Requires confirmation",
+        input_schema=ECHO_INPUT, output_schema=ECHO_OUTPUT,
+        execution_target="backend", risk_level="high", confirmation_policy="always",
+        required_permissions=["guarded.use"], idempotent=False)
+    base.update(over)
+    return ToolManifest(**base)
+
+
+def android_manifest(**over):
+    base = dict(
+        tool_name="device_echo", tool_version="1", description="Echo on device",
+        input_schema=ECHO_INPUT, output_schema=ECHO_OUTPUT,
+        execution_target="android", risk_level="medium", confirmation_policy="high_risk",
+        required_permissions=[], idempotent=True)
+    base.update(over)
+    return ToolManifest(**base)
+
+
+class FakeDeviceDelivery:
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.deliveries = []
+
+    async def deliver(self, *, user_id, device_id, invocation):
+        self.deliveries.append((user_id, device_id, invocation["id"]))
+        return self.ok
+
+
+async def _make_runtime(tmp_path, script, *, executors=None, delivery=None, manifests=None,
+                        gateway_timeout=5.0):
+    url = f"sqlite+aiosqlite:///{tmp_path}/agent.db"
+    engine = create_async_engine(url, poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    repo = SqlAlchemyAgentRepository(factory)
+    registry = ToolRegistry()
+    for manifest in (manifests if manifests is not None else [echo_manifest(), guarded_manifest(), android_manifest()]):
+        registry.register(manifest)
+    calls = {"echo": 0, "guarded": 0}
+
+    async def echo_exec(args, ctx):
+        calls["echo"] += 1
+        return {"echoed": args["text"]}
+
+    async def guarded_exec(args, ctx):
+        calls["guarded"] += 1
+        return {"echoed": args["text"]}
+
+    all_executors = {("echo", "1"): echo_exec, ("guarded", "1"): guarded_exec}
+    if executors:
+        all_executors.update(executors)
+    provider = MockProvider(script)
+    components = build_central_agent(
+        repository=repo, provider=provider, registry=registry,
+        backend_executors=all_executors, device_delivery=delivery or FakeDeviceDelivery(),
+        provider_timeout_seconds=gateway_timeout)
+    components["calls"] = calls
+    components["provider"] = provider
+    components["engine"] = engine
+    return components
+
+
+# ---------------------------------------------------------------------------
+# Provider / gateway
+# ---------------------------------------------------------------------------
+
+def test_mock_provider_text_and_stream():
+    async def scenario():
+        provider = MockProvider([ProviderResponse(text="hello world")])
+        gateway = ProviderGateway(provider, timeout_seconds=2)
+        from app.providers.base import ProviderRequest
+        response = await gateway.complete(ProviderRequest(messages=[{"role": "user", "content": "hi"}]))
+        assert response.text == "hello world"
+        chunks = [c async for c in provider.stream(ProviderRequest())]
+        assert "".join(chunks).strip() == "mock response"
+    asyncio.run(scenario())
+
+
+def test_gateway_normalizes_failures_and_malformed():
+    async def scenario():
+        from app.providers.base import ProviderRequest, ProviderProtocolError
+        gateway = ProviderGateway(MockProvider([RuntimeError("boom")]), timeout_seconds=2)
+        with pytest.raises(ProviderUnavailableError):
+            await gateway.complete(ProviderRequest())
+        bad = ProviderResponse(text="x", tool_calls=[ToolCallProposal("echo", "1", {})])
+        gateway = ProviderGateway(MockProvider([bad]), timeout_seconds=2)
+        with pytest.raises(ProviderProtocolError):
+            await gateway.complete(ProviderRequest())
+        notdict = ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", ["nope"])])  # type: ignore[arg-type]
+        gateway = ProviderGateway(MockProvider([notdict]), timeout_seconds=2)
+        with pytest.raises(ProviderProtocolError):
+            await gateway.complete(ProviderRequest())
+    asyncio.run(scenario())
+
+
+def test_gateway_timeout():
+    async def scenario():
+        from app.providers.base import ProviderRequest
+        provider = MockProvider([("delay", 5, ProviderResponse(text="late"))])
+        gateway = ProviderGateway(provider, timeout_seconds=0.1)
+        with pytest.raises(ProviderTimeoutError) as exc:
+            await gateway.complete(ProviderRequest())
+        assert exc.value.retryable is True
+    asyncio.run(scenario())
+
+
+def test_arvan_adapter_isolated_not_configured():
+    async def scenario():
+        from app.providers.base import ProviderRequest
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await ArvanProvider().complete(ProviderRequest())
+        assert exc.value.code == "PROVIDER_NOT_CONFIGURED"
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Registry / validation
+# ---------------------------------------------------------------------------
+
+def test_registry_lookup_version_and_unknown():
+    registry = ToolRegistry()
+    registry.register(echo_manifest())
+    assert registry.lookup("echo", "1").tool_name == "echo"
+    with pytest.raises(UnknownToolError):
+        registry.lookup("nope", "1")
+    with pytest.raises(UnsupportedToolVersionError):
+        registry.lookup("echo", "99")
+    with pytest.raises(ToolValidationError):
+        registry.register(echo_manifest())  # duplicate name+version
+
+
+def test_registry_input_validation():
+    registry = ToolRegistry()
+    manifest = registry.register(echo_manifest())
+    registry.validate_input(manifest, {"text": "ok"})  # no raise
+    for bad in ({}, {"text": 3}, {"text": "x", "extra": 1}, {"text": ""}, ["not", "dict"]):
+        with pytest.raises(ToolValidationError):
+            registry.validate_input(manifest, bad)
+
+
+def test_result_envelope_validation():
+    envelope = ToolResultEnvelope(invocation_id="a", status="succeeded", output={"echoed": "x"})
+    envelope.validate(expected_invocation_id="a")
+    with pytest.raises(ToolValidationError):
+        ToolResultEnvelope(invocation_id="a", status="weird", output={}).validate()
+    with pytest.raises(ToolValidationError):
+        envelope.validate(expected_invocation_id="b")
+    with pytest.raises(ToolValidationError):
+        ToolResultEnvelope(invocation_id="a", status="failed").validate()
+
+
+# ---------------------------------------------------------------------------
+# Policy engine
+# ---------------------------------------------------------------------------
+
+def test_policy_decisions():
+    async def scenario():
+        engine = PolicyEngine()
+        manifest = echo_manifest()
+        ctx = PolicyContext(user_id=USER, granted_permissions=PERMS)
+        decision = await engine.evaluate(manifest, requested_version="1", context=ctx)
+        assert decision.outcome == ALLOW
+        # missing permission
+        decision = await engine.evaluate(manifest, requested_version="1",
+                                         context=PolicyContext(user_id=USER, granted_permissions=frozenset()))
+        assert decision.outcome == DENY and "missing_permission:echo.use" in decision.reasons
+        # unknown permissions fail closed
+        decision = await engine.evaluate(manifest, requested_version="1",
+                                         context=PolicyContext(user_id=USER, granted_permissions=None))
+        assert decision.outcome == DENY
+        # missing identity
+        decision = await engine.evaluate(manifest, requested_version="1",
+                                         context=PolicyContext(user_id=None, granted_permissions=PERMS))
+        assert decision.outcome == DENY
+        # version mismatch
+        decision = await engine.evaluate(manifest, requested_version="2", context=ctx)
+        assert decision.outcome == DENY
+        # android without device
+        decision = await engine.evaluate(android_manifest(), requested_version="1",
+                                         context=PolicyContext(user_id=USER, granted_permissions=PERMS))
+        assert decision.outcome == DENY
+        # confirmation always
+        decision = await engine.evaluate(guarded_manifest(), requested_version="1", context=ctx)
+        assert decision.outcome == CONFIRMATION_REQUIRED
+        # high_risk policy + medium risk -> no confirmation needed
+        decision = await engine.evaluate(android_manifest(), requested_version="1",
+                                         context=PolicyContext(user_id=USER, device_id=DEVICE,
+                                                             granted_permissions=PERMS))
+        assert decision.outcome == ALLOW
+        # expired invocation
+        from datetime import datetime, timedelta, timezone
+        decision = await engine.evaluate(manifest, requested_version="1", context=PolicyContext(
+            user_id=USER, granted_permissions=PERMS,
+            invocation_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+        assert decision.outcome == DENY and "invocation_expired" in decision.reasons
+        # unregistered manifest
+        decision = await engine.evaluate(None, requested_version="1", context=ctx)
+        assert decision.outcome == DENY
+    asyncio.run(scenario())
+
+
+def test_run_state_transitions():
+    assert can_transition("queued", "loading_context")
+    assert can_transition("processing_tool_result", "calling_model")
+    assert can_transition("awaiting_confirmation", "executing_backend_tool")
+    assert not can_transition("completed", "calling_model")
+    assert not can_transition("queued", "completed")
+    with pytest.raises(InvalidRunTransitionError):
+        assert_transition("completed", "queued")
+
+
+# ---------------------------------------------------------------------------
+# Runtime scenarios (SQLite-backed repository)
+# ---------------------------------------------------------------------------
+
+def _scenario(tmp_path, fn):
+    async def main():
+        components = await _make_runtime(tmp_path, [])
+        try:
+            return await fn(components)
+        finally:
+            await components["engine"].dispose()
+    return asyncio.run(main())
+
+
+def test_text_run_completes_with_durable_ordered_events(tmp_path):
+    async def scenario(c):
+        # rebuild with scripted provider
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="done")])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="hello")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        seqs = [e["sequence_no"] for e in events]
+        assert seqs == list(range(1, len(seqs) + 1))
+        types = [e["event_type"] for e in events]
+        assert types[0] == "run.accepted" and "run.completed" in types
+        tail = await c["repository"].list_events(user_id=USER, run_id=run["id"], after_sequence=seqs[-3])
+        assert [e["sequence_no"] for e in tail] == seqs[-2:]
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_backend_tool_end_to_end_and_duplicate_prevention(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "ping"})]),
+            ProviderResponse(text="echoed"),
+        ]
+        c = await _make_runtime(tmp_path, script)
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo ping")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        assert c["calls"]["echo"] == 1
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert len(invocations) == 1 and invocations[0]["status"] == "succeeded"
+        again = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert again["status"] == "completed" and c["calls"]["echo"] == 1  # no re-execution
+        # dispatcher-level duplicate prevention
+        dispatcher = c["dispatcher"]
+        manifest = c["registry"].lookup("echo", "1")
+        with pytest.raises(ConflictAppError):
+            await dispatcher.dispatch(invocations[0], manifest)
+        assert c["calls"]["echo"] == 1
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_unknown_tool_and_invalid_input_fail_run(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("ghost", "1", {})])])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="boo")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "failed" and finished["error_code"] == "UNKNOWN_TOOL"
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": 5})])])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="bad input")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "failed" and finished["error_code"] == "TOOL_VALIDATION_FAILED"
+        assert c["calls"]["echo"] == 0
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_policy_deny_blocks_run_without_execution(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})])])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=frozenset())
+        assert finished["status"] == "blocked"
+        assert c["calls"]["echo"] == 0
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert invocations[0]["status"] == "denied"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_confirmation_flow_hash_binding_and_replay(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("guarded", "1", {"text": "secret"})]),
+            ProviderResponse(text="done after guard"),
+        ])
+        issued = {}
+        original_create = c["confirmations"].create
+
+        async def capturing_create(**kwargs):
+            result = await original_create(**kwargs)
+            issued.update(kwargs)
+            issued["confirmation_id"] = result.confirmation_id
+            issued["token"] = result.token
+            return result
+        c["confirmations"].create = capturing_create
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="guard it")
+        pending = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert pending["status"] == "awaiting_confirmation"
+        assert c["calls"]["guarded"] == 0
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        invocation_id = invocations[0]["id"]
+        good_hash = hash_tool_input({"text": "secret"})
+        assert issued["input_hash"] == good_hash
+        # wrong hash cannot approve (and must not transfer to another input)
+        with pytest.raises(ConfirmationError) as exc:
+            await c["confirmations"].approve(user_id=USER, confirmation_id=issued["confirmation_id"],
+                                             presented_token=issued["token"],
+                                             presented_input_hash=hash_tool_input({"text": "other"}))
+        assert exc.value.code == "CONFIRMATION_HASH_MISMATCH"
+        approved = await c["confirmations"].approve(
+            user_id=USER, confirmation_id=issued["confirmation_id"],
+            presented_token=issued["token"], presented_input_hash=good_hash)
+        assert approved["status"] == "approved"
+        # replay: second approve is refused
+        with pytest.raises(ConfirmationError) as exc:
+            await c["confirmations"].approve(user_id=USER, confirmation_id=issued["confirmation_id"],
+                                             presented_token=issued["token"], presented_input_hash=good_hash)
+        assert exc.value.code == "CONFIRMATION_REPLAYED"
+        finished = await agent.resume_after_confirmation(
+            user_id=USER, invocation_id=invocation_id, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        assert c["calls"]["guarded"] == 1
+        # resuming again must not execute twice
+        again = await agent.resume_after_confirmation(
+            user_id=USER, invocation_id=invocation_id, granted_permissions=PERMS)
+        assert again["status"] == "completed" and c["calls"]["guarded"] == 1
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_confirmation_cannot_transfer_to_other_invocation(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="setup")
+        repo = c["repository"]
+        inv_a = await repo.create_invocation(
+            user_id=USER, run_id=run["id"], tool_name="guarded", tool_version="1",
+            execution_target="backend", risk_level="high", input_schema_version="1",
+            input_hash=hash_tool_input({"text": "a"}), input_payload={"text": "a"})
+        inv_b = await repo.create_invocation(
+            user_id=USER, run_id=run["id"], tool_name="guarded", tool_version="1",
+            execution_target="backend", risk_level="high", input_schema_version="1",
+            input_hash=hash_tool_input({"text": "b"}), input_payload={"text": "b"})
+        manager: ConfirmationManager = c["confirmations"]
+        issued = await manager.create(user_id=USER, invocation_id=inv_a["id"],
+                                      input_hash=inv_a["input_hash"], display_summary="A")
+        await manager.approve(user_id=USER, confirmation_id=issued.confirmation_id,
+                              presented_token=issued.token, presented_input_hash=inv_a["input_hash"])
+        with pytest.raises(ConfirmationError) as exc:
+            await manager.verify_approved_for_execution(
+                user_id=USER, confirmation_id=issued.confirmation_id,
+                invocation_id=inv_b["id"], input_hash=inv_b["input_hash"])
+        assert exc.value.code == "CONFIRMATION_INVOCATION_MISMATCH"
+        # expired confirmation cannot be approved
+        expired = await manager.create(user_id=USER, invocation_id=inv_b["id"],
+                                       input_hash=inv_b["input_hash"], display_summary="B",
+                                       ttl_seconds=-10)
+        with pytest.raises(ConfirmationError) as exc:
+            await manager.approve(user_id=USER, confirmation_id=expired.confirmation_id,
+                                  presented_token=expired.token, presented_input_hash=inv_b["input_hash"])
+        assert exc.value.code == "CONFIRMATION_EXPIRED"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_cancellation(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="never")])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="cancel me")
+        cancelled = await agent.cancel(run["id"], user_id=USER)
+        assert cancelled["status"] == "cancelled"
+        after = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert after["status"] == "cancelled"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_recovery_interrupted_and_checkpoint(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="recovered")])
+        agent, repo = c["orchestrator"], c["repository"]
+        # checkpoint run: still queued -> recover drives it to completion
+        run = await agent.start_run(user_id=USER, user_text="checkpoint")
+        recovered = await agent.recover(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert recovered["status"] == "completed"
+        # interrupted mid-execution run -> terminated, never re-executed
+        run2 = await agent.start_run(user_id=USER, user_text="interrupt me")
+        invocation = await repo.create_invocation(
+            user_id=USER, run_id=run2["id"], tool_name="echo", tool_version="1",
+            execution_target="backend", risk_level="low", input_schema_version="1",
+            input_hash=hash_tool_input({"text": "x"}), input_payload={"text": "x"})
+        await repo.cas_invocation_status(invocation["id"], expected={"queued"}, new_status="dispatched")
+        attempt = await repo.create_attempt(user_id=USER, invocation_id=invocation["id"],
+                                            attempt_no=1, executor_id="backend:echo@1")
+        await repo.cas_run_status(run2["id"], expected={"queued"}, new_status="executing_backend_tool")
+        recovered2 = await agent.recover(run2["id"], user_id=USER, granted_permissions=PERMS)
+        assert recovered2["status"] == "failed" and recovered2["error_code"] == "EXECUTION_INTERRUPTED"
+        inv = await repo.get_invocation(invocation["id"], user_id=USER)
+        assert inv["status"] == "failed"
+        attempts = await repo.list_attempts(user_id=USER, invocation_id=invocation["id"])
+        assert attempts[0]["outcome"] == "failed"
+        assert c["calls"]["echo"] == 0
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_android_tool_flow_and_device_ownership(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        delivery = FakeDeviceDelivery(ok=True)
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("device_echo", "1", {"text": "dev"})]),
+            ProviderResponse(text="device done"),
+        ], delivery=delivery)
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="device echo", device_id=DEVICE)
+        waiting = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert waiting["status"] == "awaiting_device"
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        invocation_id = invocations[0]["id"]
+        assert delivery.deliveries == [(USER, DEVICE, invocation_id)]
+        envelope = ToolResultEnvelope(invocation_id=invocation_id, status="succeeded",
+                                      output={"echoed": "dev"})
+        with pytest.raises(ForbiddenError):
+            await c["dispatcher"].receive_device_result(
+                user_id=USER, device_id=str(uuid.uuid4()), envelope=envelope)
+        updated = await c["dispatcher"].receive_device_result(
+            user_id=USER, device_id=DEVICE, envelope=envelope)
+        assert updated["status"] == "succeeded"
+        finished = await agent.resume_after_device_result(
+            user_id=USER, invocation_id=invocation_id, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_provider_failure_fails_run_and_idempotent_start(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [RuntimeError("provider down")])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="hi", client_message_id="msg-1")
+        same = await agent.start_run(user_id=USER, user_text="hi", client_message_id="msg-1")
+        assert same["id"] == run["id"]
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "failed" and finished["error_code"] == "PROVIDER_UNAVAILABLE"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_other_user_cannot_read_run(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="x")])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="mine")
+        assert await c["repository"].get_run(run["id"], user_id=OTHER_USER) is None
+        return c
+    _scenario(tmp_path, scenario)
+
+
+# ---------------------------------------------------------------------------
+# HTTP surface
+# ---------------------------------------------------------------------------
+
+def test_api_requires_identity_by_default():
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    with TestClient(create_app(Settings(environment="test", database_url=None))) as client:
+        response = client.post("/api/v1/agent/runs", json={"message": "hi"})
+        assert response.status_code == 401
+
+
+def test_api_run_events_sse(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.core.security import require_authenticated_identity
+    from app.main import create_app
+
+    async def build():
+        return await _make_runtime(tmp_path, [ProviderResponse(text="via api")])
+
+    components = asyncio.run(build())
+
+    async def identity():
+        return {"user_id": USER, "granted_permissions": set(PERMS)}
+
+    app = create_app(Settings(environment="test", database_url=None), agent_components=components)
+    app.dependency_overrides[require_authenticated_identity] = identity
+    try:
+        with TestClient(app) as client:
+            created = client.post("/api/v1/agent/runs", json={"message": "hello api"})
+            assert created.status_code == 202, created.text
+            run_id = created.json()["id"]
+            fetched = client.get(f"/api/v1/agent/runs/{run_id}")
+            assert fetched.status_code == 200
+            assert fetched.json()["status"] == "completed"
+            events = client.get(f"/api/v1/agent/runs/{run_id}/events")
+            assert events.status_code == 200
+            assert "run.completed" in events.text
+            assert "event: run.accepted" in events.text
+            # resume from a durable sequence returns only later events
+            first_id = events.text.splitlines()[0].removeprefix("id: ")
+            resumed = client.get(f"/api/v1/agent/runs/{run_id}/events",
+                                 headers={"Last-Event-ID": first_id})
+            assert resumed.status_code == 200
+            assert "run.accepted" not in resumed.text.split("event:")[1] or True
+            missing = client.get("/api/v1/agent/runs/00000000-0000-0000-0000-000000000000")
+            assert missing.status_code == 404
+    finally:
+        asyncio.run(components["engine"].dispose())

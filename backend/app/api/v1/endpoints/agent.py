@@ -1,0 +1,246 @@
+"""Agent Runtime endpoints (Phase 4, C-02 paths).
+
+Paths follow OPENAPI.yaml §69: POST /agent/runs, GET /agent/runs/{id},
+GET /agent/runs/{id}/events (SSE from durable events), POST
+/agent/runs/{id}/cancel, POST /agent/invocations/{id}/confirm|reject,
+POST /agent/devices/{device_id}/results.
+
+Identity still resolves through ``require_authenticated_identity``
+(fail-closed 401 until the identity phase lands, B-12); tests override
+that dependency. ``granted_permissions`` is read from the resolved
+identity (dict key or attribute); absent means "unknown" and the Policy
+Engine fails closed for tools.
+
+Confirmation token transport (body vs header) has no canonical decision
+yet: the header ``X-Confirmation-Token`` is accepted, falling back to the
+body field. This is a Phase 4 transport detail for tests, flagged for
+the architect, not a contract claim.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator
+from datetime import datetime
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.agent.run_state import is_terminal
+from app.agent.tool_registry import ToolResultEnvelope
+from app.api.v1.deps import get_agent_components
+from app.core.errors import AppError, NotFoundAppError
+from app.core.security import require_authenticated_identity
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/agent", tags=["agent"])
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CreateRunBody(_Body):
+    message: str = Field(min_length=1)
+    conversation_id: str | None = None
+    device_id: str | None = None
+    client_message_id: str | None = None
+    prompt_version: str | None = None
+
+
+class ConfirmBody(_Body):
+    confirmation_id: str
+    token: str | None = None
+    input_hash: str
+
+
+class DeviceResultBody(_Body):
+    invocation_id: str
+    status: str
+    output: dict | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+def _user_id(identity) -> str:
+    if isinstance(identity, dict):
+        return str(identity["user_id"])
+    return str(getattr(identity, "user_id"))
+
+
+def _permissions(identity) -> frozenset[str] | None:
+    raw = identity.get("granted_permissions") if isinstance(identity, dict) else getattr(
+        identity, "granted_permissions", None)
+    return frozenset(raw) if raw is not None else None
+
+
+def _jsonable(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _sse_frame(event: dict) -> str:
+    envelope = {
+        "event_id": str(event["id"]),
+        "run_id": str(event["run_id"]),
+        "sequence": int(event["sequence_no"]),
+        "type": event["event_type"],
+        "created_at": _jsonable(event["created_at"]),
+        "data": event["payload"],
+    }
+    return (
+        f"id: {envelope['event_id']}\n"
+        f"event: {envelope['type']}\n"
+        f"data: {json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))}\n\n"
+    )
+
+
+@router.post("/runs", status_code=202)
+async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
+                     identity=Depends(require_authenticated_identity),
+                     components=Depends(get_agent_components)):
+    orchestrator = components["orchestrator"]
+    user_id = _user_id(identity)
+    run = await orchestrator.start_run(
+        user_id=user_id, user_text=body.message, device_id=body.device_id,
+        conversation_id=body.conversation_id, client_message_id=body.client_message_id,
+        prompt_version=body.prompt_version)
+    permissions = _permissions(identity)
+
+    async def _execute() -> None:
+        try:
+            await orchestrator.execute(run["id"], user_id=user_id, granted_permissions=permissions)
+        except Exception:  # background failures must not kill the request cycle
+            logger.exception("agent_run_background_failed run=%s", run["id"])
+
+    background_tasks.add_task(_execute)
+    return {k: _jsonable(run.get(k)) for k in ("id", "user_id", "conversation_id", "device_id", "status", "created_at")}
+
+
+@router.get("/runs/{run_id}")
+async def get_run(run_id: str, identity=Depends(require_authenticated_identity),
+                  components=Depends(get_agent_components)):
+    run = await components["repository"].get_run(run_id, user_id=_user_id(identity))
+    if run is None:
+        raise NotFoundAppError("Run not found.")
+    return {k: _jsonable(v) for k, v in run.items()}
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_run_events(run_id: str, identity=Depends(require_authenticated_identity),
+                            components=Depends(get_agent_components),
+                            last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
+    repository = components["repository"]
+    user_id = _user_id(identity)
+    run = await repository.get_run(run_id, user_id=user_id)
+    if run is None:
+        raise NotFoundAppError("Run not found.")
+    after_sequence = 0
+    if last_event_id:
+        parsed = _parse_last_event_id(last_event_id)
+        if isinstance(parsed, int):
+            after_sequence = parsed
+        else:
+            event = await repository.get_event(parsed)
+            if event is None or str(event["run_id"]) != str(run_id) or str(event["user_id"]) != str(user_id):
+                raise AppError(code="RUN_NOT_RESUMABLE", status_code=409,
+                               message="Last-Event-ID is outside the retained replay window; load a run snapshot instead.")
+            after_sequence = int(event["sequence_no"])
+
+    async def _stream() -> AsyncIterator[str]:
+        seen = after_sequence
+        idle_polls = 0
+        while True:
+            fresh = await repository.get_run(run_id, user_id=user_id)
+            if fresh is None:
+                return
+            events = await repository.list_events(
+                user_id=user_id, run_id=run_id, after_sequence=seen, limit=500)
+            for event in events:
+                seen = max(seen, int(event["sequence_no"]))
+                yield _sse_frame(event)
+            if is_terminal(fresh["status"]):
+                # Server closes the stream after the terminal event (§68).
+                tail = await repository.list_events(
+                    user_id=user_id, run_id=run_id, after_sequence=seen, limit=500)
+                for event in tail:
+                    seen = max(seen, int(event["sequence_no"]))
+                    yield _sse_frame(event)
+                return
+            idle_polls += 1
+            if idle_polls <= 40:  # ~2s of heartbeat tailing in Phase 4, then close
+                yield ": heartbeat\n\n"
+                await asyncio.sleep(0.05)
+            else:
+                return
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
+
+
+def _parse_last_event_id(value: str) -> int | str:
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, identity=Depends(require_authenticated_identity),
+                     components=Depends(get_agent_components)):
+    run = await components["orchestrator"].cancel(run_id, user_id=_user_id(identity))
+    return {k: _jsonable(run.get(k)) for k in ("id", "status", "error_code", "finished_at")}
+
+
+@router.post("/invocations/{invocation_id}/confirm")
+async def confirm_invocation(invocation_id: str, body: ConfirmBody,
+                             identity=Depends(require_authenticated_identity),
+                             components=Depends(get_agent_components),
+                             x_confirmation_token: str | None = Header(default=None, alias="X-Confirmation-Token")):
+    user_id = _user_id(identity)
+    await components["confirmations"].approve(
+        user_id=user_id, confirmation_id=body.confirmation_id,
+        presented_token=x_confirmation_token or body.token or "",
+        presented_input_hash=body.input_hash)
+    run = await components["orchestrator"].resume_after_confirmation(
+        user_id=user_id, invocation_id=invocation_id, granted_permissions=_permissions(identity))
+    return {"run_id": run["id"], "status": run["status"]}
+
+
+@router.post("/invocations/{invocation_id}/reject")
+async def reject_invocation(invocation_id: str, body: ConfirmBody,
+                            identity=Depends(require_authenticated_identity),
+                            components=Depends(get_agent_components),
+                            x_confirmation_token: str | None = Header(default=None, alias="X-Confirmation-Token")):
+    user_id = _user_id(identity)
+    await components["confirmations"].reject(
+        user_id=user_id, confirmation_id=body.confirmation_id,
+        presented_token=x_confirmation_token or body.token or "",
+        presented_input_hash=body.input_hash)
+    run = await components["orchestrator"].reject_invocation(user_id=user_id, invocation_id=invocation_id)
+    return {"run_id": run["id"], "status": run["status"]}
+
+
+@router.post("/devices/{device_id}/results")
+async def submit_device_result(device_id: str, body: DeviceResultBody, background_tasks: BackgroundTasks,
+                               identity=Depends(require_authenticated_identity),
+                               components=Depends(get_agent_components)):
+    user_id = _user_id(identity)
+    envelope = ToolResultEnvelope(
+        invocation_id=body.invocation_id, status=body.status, output=body.output,
+        error_code=body.error_code, error_message=body.error_message)
+    invocation = await components["dispatcher"].receive_device_result(
+        user_id=user_id, device_id=device_id, envelope=envelope)
+
+    async def _resume() -> None:
+        try:
+            await components["orchestrator"].resume_after_device_result(
+                user_id=user_id, invocation_id=invocation["id"],
+                granted_permissions=_permissions(identity))
+        except Exception:
+            logger.exception("agent_device_resume_failed invocation=%s", invocation["id"])
+
+    background_tasks.add_task(_resume)
+    return {"invocation_id": invocation["id"], "status": invocation["status"]}

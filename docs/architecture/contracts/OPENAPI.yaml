@@ -1,0 +1,962 @@
+openapi: 3.1.0
+info:
+  title: Hamsafar API
+  version: 1.0.0
+  description: |
+    Canonical Phase-1 contract (C-02). Base path /api/v1. Sources by precedence (F.1):
+    Agent paths from sections 55-76 (section 69, rank 4) prevail over Appendix A (rank 5)
+    where both define the same operation; Appendix A supplies the remaining paths.
+    Superseded aliases (POST /agent/tool-invocations/{id}/result,
+    POST /agent/confirmations/{id}/decision) are NOT part of this contract - see
+    CROSS_CONTRACT_MATRIX.md. Methods for Appendix-A tree paths follow standard REST
+    (GET collection/item, POST create/action, PATCH update, DELETE delete).
+    Global rules: user_id never accepted from body (auth context only); RFC 3339 timestamps
+    with offset; cursor pagination (limit default 30 max 100, opaque cursor);
+    every response carries request_id correlation; mutable resources return ETag/resource_version.
+    Errors: error{code,message,details?,retryable,request_id}.
+    Base codes: VALIDATION_ERROR UNAUTHENTICATED FORBIDDEN NOT_FOUND CONFLICT
+    PRECONDITION_FAILED IDEMPOTENCY_KEY_REUSED RATE_LIMITED DEPENDENCY_UNAVAILABLE
+    RUN_NOT_RESUMABLE CURSOR_EXPIRED INTERNAL_ERROR (+ domain codes per endpoint).
+    Statuses: 400 validation, 401 unauthenticated, 403 forbidden, 404 not found
+    (also for resources of other users), 409 conflict/idempotency-reuse, 412 precondition
+    (ETag/version), 422 semantic, 429 rate-limited (+Retry-After), 5xx service.
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+tags:
+  - { name: Auth }
+  - { name: Devices }
+  - { name: Conversations }
+  - { name: Agent }
+  - { name: Planner }
+  - { name: Sync }
+  - { name: Calendar }
+  - { name: Scanner }
+  - { name: Storage }
+paths:
+  /auth/otp/request:
+    post:
+      tags: [Auth]
+      security: []
+      x-idempotency: rate-limited; anti-enumeration (uniform response)
+      summary: Request OTP (values/cooldown TBD - B-07)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequest' } } } }
+      responses:
+        '200': { $ref: '#/components/responses/UniformOk' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/otp/verify:
+    post:
+      tags: [Auth]
+      security: []
+      x-idempotency: single-use code; attempt-limited
+      summary: Verify OTP and create device-bound session
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpVerify' } } } }
+      responses:
+        '200': { description: Session tokens issued (access short-lived; refresh rotating; final strategy TBD-B12), content: { application/json: { schema: { $ref: '#/components/schemas/TokenPair' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /auth/token/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      x-idempotency: rotation; reuse of old token revokes token family
+      summary: Rotate refresh token (client must single-flight)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RefreshRequest' } } } }
+      responses:
+        '200': { description: New TokenPair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenPair' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      x-idempotency: required
+      summary: Revoke current session
+      responses: { '204': { $ref: '#/components/responses/NoContent' }, '401': { $ref: '#/components/responses/Unauthenticated' } }
+  /auth/logout-all:
+    post:
+      tags: [Auth]
+      x-idempotency: required
+      summary: Revoke all sessions of the user
+      responses: { '204': { $ref: '#/components/responses/NoContent' }, '401': { $ref: '#/components/responses/Unauthenticated' } }
+  /auth/sessions:
+    get:
+      tags: [Auth]
+      summary: List own sessions
+      responses:
+        '200': { description: Page of sessions, content: { application/json: { schema: { $ref: '#/components/schemas/SessionPage' } } } }
+  /auth/sessions/{session_id}:
+    delete:
+      tags: [Auth]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/SessionId' } ]
+      summary: Revoke another own session
+      responses: { '204': { $ref: '#/components/responses/NoContent' }, '404': { $ref: '#/components/responses/NotFound' } }
+  /devices/register:
+    post:
+      tags: [Devices]
+      x-idempotency: required (installation_id)
+      summary: Register installation/device; client-supplied hardware claims are never trusted
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DeviceRegister' } } } }
+      responses:
+        '201': { description: Device registered, content: { application/json: { schema: { $ref: '#/components/schemas/Device' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /conversations:
+    get:
+      tags: [Conversations]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      summary: List own conversations (cursor, created_at,id order)
+      responses: { '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/ConversationPage' } } } } }
+    post:
+      tags: [Conversations]
+      x-idempotency: required
+      summary: Create conversation
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ConversationCreate' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Conversation' } } } }
+        '409': { $ref: '#/components/responses/IdempotencyReused' }
+  /conversations/{conversation_id}:
+    parameters: [ { $ref: '#/components/parameters/ConversationId' } ]
+    patch:
+      tags: [Conversations]
+      x-concurrency: If-Match / expected_version required
+      summary: Update title/status with version check
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConversationPatch' } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Conversation' } } } }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+  /conversations/{conversation_id}/messages:
+    get:
+      tags: [Conversations]
+      parameters: [ { $ref: '#/components/parameters/ConversationId' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      summary: Message history, cursor-paginated, stable order
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/MessagePage' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /agent/runs:
+    post:
+      tags: [Agent]
+      x-idempotency: REQUIRED Idempotency-Key; client_message_id dedupes user message
+      x-transaction: user message + run + outbox in one transaction
+      summary: Submit user message and start run (202; AI processing async)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RunCreateRequest' } } } }
+      responses:
+        '202': { description: Run accepted, content: { application/json: { schema: { $ref: '#/components/schemas/RunAccepted' } } } }
+        '409': { $ref: '#/components/responses/IdempotencyReused' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /agent/runs/{run_id}:
+    get:
+      tags: [Agent]
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      summary: Run snapshot (status/result) - SSE fallback source
+      responses:
+        '200': { description: Run snapshot, content: { application/json: { schema: { $ref: '#/components/schemas/AgentRun' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /agent/runs/{run_id}/events:
+    get:
+      tags: [Agent]
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema: { type: string }
+          description: event_id (or sequence cursor) to resume after; mapped server-side to stored sequence. Expired retention gives replay_gap semantics - 409 RUN_NOT_RESUMABLE with snapshot fallback to GET run (section 68)
+      summary: SSE stream of durable run events (see SSE_CONTRACT.md)
+      responses:
+        '200': { description: text/event-stream, content: { text/event-stream: { schema: { $ref: '#/components/schemas/SseEvent' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/RunNotResumable' }
+  /agent/runs/{run_id}/messages:
+    post:
+      tags: [Agent]
+      x-idempotency: required (client_message_id)
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      summary: Follow-up/clarification turn on a waiting run
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RunMessageRequest' } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/RunAccepted' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /agent/runs/{run_id}/cancel:
+    post:
+      tags: [Agent]
+      x-idempotency: required; cancelling a terminal run returns current state (idempotent)
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      summary: Request run cancellation (confirmed via run.cancelled SSE event)
+      responses:
+        '200': { description: Run state, content: { application/json: { schema: { $ref: '#/components/schemas/AgentRun' } } } }
+  /agent/invocations/{invocation_id}/confirm:
+    post:
+      tags: [Agent]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/InvocationId' } ]
+      summary: Approve a pending confirmation (bound to input_hash; canonical per section 69)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConfirmationDecision' } } } }
+      responses:
+        '200': { description: Invocation state, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /agent/invocations/{invocation_id}/reject:
+    post:
+      tags: [Agent]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/InvocationId' } ]
+      summary: Reject a pending confirmation (canonical per section 69)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ConfirmationDecision' } } } }
+      responses:
+        '200': { description: Invocation state, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /agent/devices/{device_id}/results:
+    post:
+      tags: [Agent]
+      x-idempotency: required (invocation_id + attempt semantics server-side)
+      x-authorization: device must own the invocation; result for another user/device rejected
+      parameters: [ { $ref: '#/components/parameters/DeviceId' } ]
+      summary: Submit Android tool result (canonical per section 69 table)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ToolResultSubmission' } } } }
+      responses:
+        '200': { description: Invocation recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /agent/tools/capabilities:
+    get:
+      tags: [Agent]
+      summary: Client-visible tool capabilities (no internal tool disclosure)
+      responses: { '200': { description: Capabilities, content: { application/json: { schema: { $ref: '#/components/schemas/CapabilitiesResponse' } } } } }
+  /planner/proposals/{proposal_id}:
+    get:
+      tags: [Planner]
+      parameters: [ { $ref: '#/components/parameters/ProposalId' } ]
+      summary: Get proposal (items are proposals, not tasks)
+      responses:
+        '200': { description: Proposal, content: { application/json: { schema: { $ref: '#/components/schemas/Proposal' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /planner/proposals/{proposal_id}/approve:
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      x-concurrency: expected_version required
+      x-transaction: proposal approval + Task(s) + Reminder(s) atomic
+      parameters: [ { $ref: '#/components/parameters/ProposalId' } ]
+      summary: Approve proposal then creates tasks/reminders atomically
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProposalDecision' } } } }
+      responses:
+        '200': { description: Created tasks, content: { application/json: { schema: { $ref: '#/components/schemas/ProposalApproveResult' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+  /planner/proposals/{proposal_id}/reject:
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      x-concurrency: expected_version required
+      parameters: [ { $ref: '#/components/parameters/ProposalId' } ]
+      summary: Reject proposal
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ProposalDecision' } } } }
+      responses: { '200': { description: Proposal, content: { application/json: { schema: { $ref: '#/components/schemas/Proposal' } } } } }
+  /planner/proposals/{proposal_id}/revise:
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      x-concurrency: expected_version required
+      parameters: [ { $ref: '#/components/parameters/ProposalId' } ]
+      summary: Revise proposal payload (new version; still no Task until approval)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProposalRevise' } } } }
+      responses: { '200': { description: Proposal, content: { application/json: { schema: { $ref: '#/components/schemas/Proposal' } } } } }
+  /planner/tasks:
+    get:
+      tags: [Planner]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      summary: List own tasks (cursor)
+      responses: { '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/TaskPage' } } } } }
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      summary: Create task directly (user-originated)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TaskCreate' } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } } }
+  /planner/tasks/{task_id}:
+    parameters: [ { $ref: '#/components/parameters/TaskId' } ]
+    get:
+      tags: [Planner]
+      summary: Get task
+      responses: { '200': { description: Task, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } }, '404': { $ref: '#/components/responses/NotFound' } }
+    patch:
+      tags: [Planner]
+      x-concurrency: If-Match / expected_version required
+      summary: Update task (versioned)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TaskPatch' } } } }
+      responses:
+        '200': { description: Task, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [Planner]
+      x-concurrency: expected_version required
+      summary: Delete task (tombstone, propagates via sync)
+      responses: { '204': { $ref: '#/components/responses/NoContent' }, '412': { $ref: '#/components/responses/PreconditionFailed' } }
+  /planner/tasks/{task_id}/complete:
+    post:
+      tags: [Planner]
+      x-idempotency: required (idempotent completion)
+      parameters: [ { $ref: '#/components/parameters/TaskId' } ]
+      summary: Complete task (section 6/Appendix A)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/VersionedAction' } } } }
+      responses: { '200': { description: Task, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } } }
+  /planner/tasks/{task_id}/reschedule:
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      x-concurrency: expected_version required
+      parameters: [ { $ref: '#/components/parameters/TaskId' } ]
+      summary: Reschedule task (start/due/timezone)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TaskReschedule' } } } }
+      responses: { '200': { description: Task, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } } }
+  /planner/reminders:
+    post:
+      tags: [Planner]
+      x-idempotency: required
+      summary: Create reminder for own task
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReminderCreate' } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Reminder' } } } } }
+  /planner/reminders/{reminder_id}:
+    parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+    patch:
+      tags: [Planner]
+      x-concurrency: expected_version required
+      summary: Update/dismiss/cancel reminder (status per STATE_MACHINES)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReminderPatch' } } } }
+      responses: { '200': { description: Reminder, content: { application/json: { schema: { $ref: '#/components/schemas/Reminder' } } } } }
+    delete:
+      tags: [Planner]
+      x-concurrency: expected_version required
+      summary: Delete reminder (tombstone)
+      responses: { '204': { $ref: '#/components/responses/NoContent' } }
+  /planner/agenda:
+    get:
+      tags: [Planner]
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+      summary: Tasks/reminders in window (planner read model)
+      responses: { '200': { description: Agenda, content: { application/json: { schema: { $ref: '#/components/schemas/AgendaResponse' } } } } }
+  /planner/suggestions:
+    get:
+      tags: [Planner]
+      summary: Planner suggestions read model (Appendix A; payload details provisional)
+      responses: { '200': { description: Suggestions, content: { application/json: { schema: { $ref: '#/components/schemas/SuggestionsResponse' } } } } }
+  /sync/bootstrap:
+    post:
+      tags: [Sync]
+      x-idempotency: required (device_id)
+      summary: Initial sync bootstrap/snapshot marker (see SYNC_CONTRACT.md)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SyncBootstrapRequest' } } } }
+      responses: { '200': { description: Bootstrap result, content: { application/json: { schema: { $ref: '#/components/schemas/SyncBootstrapResponse' } } } } }
+  /sync/push:
+    post:
+      tags: [Sync]
+      x-idempotency: per-operation operation_id (unique per user+device); batch partial success per operation
+      summary: Push outbox operations (idempotent)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SyncPushRequest' } } } }
+      responses: { '200': { description: Per-operation results, content: { application/json: { schema: { $ref: '#/components/schemas/SyncPushResponse' } } } } }
+  /sync/pull:
+    post:
+      tags: [Sync]
+      summary: Pull changes after cursor (cursor advances only after client commits page)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SyncPullRequest' } } } }
+      responses:
+        '200': { description: Change page, content: { application/json: { schema: { $ref: '#/components/schemas/SyncPullResponse' } } } }
+        '409': { $ref: '#/components/responses/CursorExpired' }
+  /sync/conflicts/{conflict_id}/resolve:
+    post:
+      tags: [Sync]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ConflictId' } ]
+      summary: Resolve conflict (keep_server/keep_client/manual_merge) as versioned mutation
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConflictResolveRequest' } } } }
+      responses: { '200': { description: Resolved entity, content: { application/json: { schema: { $ref: '#/components/schemas/ConflictResolveResponse' } } } } }
+  /calendar/connections:
+    get:
+      tags: [Calendar]
+      summary: List own calendar connections (no tokens exposed)
+      responses: { '200': { description: Connections, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarConnectionPage' } } } } }
+  /calendar/oauth/start:
+    post:
+      tags: [Calendar]
+      x-blocker: B-06 Google OAuth project/scopes/redirect TBD
+      summary: Begin OAuth linking (boundary only; provider config TBD)
+      responses: { '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartResponse' } } } } }
+  /calendar/oauth/callback:
+    post:
+      tags: [Calendar]
+      x-blocker: B-06
+      summary: OAuth callback (boundary only)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthCallbackRequest' } } } }
+      responses: { '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarConnection' } } } } }
+  /calendar/connections/{connection_id}/sync:
+    post:
+      tags: [Calendar]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      summary: Trigger calendar sync for connection (internal task model stays canonical)
+      responses: { '202': { description: Sync accepted, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarSyncAccepted' } } } } }
+  /calendar/connections/{connection_id}/disconnect:
+    post:
+      tags: [Calendar]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      summary: Disconnect calendar and revoke stored tokens
+      responses: { '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarConnection' } } } } }
+  /scanner/sessions:
+    get:
+      tags: [Scanner]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      summary: Synced scan session history summaries (Appendix B.10)
+      responses: { '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSessionPage' } } } } }
+    post:
+      tags: [Scanner]
+      x-idempotency: required
+      summary: Register scan start/end metadata or summary (no arbitrary code/query/path execution)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSessionCreate' } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSession' } } } } }
+  /scanner/sessions/{session_id}:
+    get:
+      tags: [Scanner]
+      parameters: [ { $ref: '#/components/parameters/ScannerSessionId' } ]
+      summary: Session summary and job states
+      responses: { '200': { description: Session, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSession' } } } } }
+  /scanner/sessions/{session_id}/sync:
+    post:
+      tags: [Scanner]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ScannerSessionId' } ]
+      summary: Incremental sync of findings/status for a session
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSyncRequest' } } } }
+      responses: { '200': { description: Sync result, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerSyncResponse' } } } } }
+  /scanner/findings:
+    get:
+      tags: [Scanner]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      summary: Findings allowed for sync (minimal/redacted evidence only)
+      responses: { '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerFindingPage' } } } } }
+  /scanner/findings/{finding_id}:
+    get:
+      tags: [Scanner]
+      parameters: [ { $ref: '#/components/parameters/FindingId' } ]
+      summary: Synced finding detail (redacted)
+      responses: { '200': { description: Finding, content: { application/json: { schema: { $ref: '#/components/schemas/ScannerFinding' } } } } }
+  /storage/usage:
+    get:
+      tags: [Storage]
+      x-status: PROVISIONAL - only wildcard /storage/* is canonical (line 1378); detailed storage flows BLOCKED by C-11/B-01/B-03
+      summary: Quota usage read model (provisional path)
+      responses: { '200': { description: Usage, content: { application/json: { schema: { $ref: '#/components/schemas/StorageUsage' } } } } }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: TBD-B12 (JWT or opaque; see DECISION_REGISTER)
+  parameters:
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+    Cursor: { name: cursor, in: query, schema: { type: string }, description: opaque cursor }
+    ConversationId: { name: conversation_id, in: path, required: true, schema: { type: string, format: uuid } }
+    RunId: { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+    InvocationId: { name: invocation_id, in: path, required: true, schema: { type: string, format: uuid } }
+    DeviceId: { name: device_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ProposalId: { name: proposal_id, in: path, required: true, schema: { type: string, format: uuid } }
+    TaskId: { name: task_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ReminderId: { name: reminder_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ConflictId: { name: conflict_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ConnectionId: { name: connection_id, in: path, required: true, schema: { type: string, format: uuid } }
+    SessionId: { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ScannerSessionId: { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
+    FindingId: { name: finding_id, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    NoContent: { description: No content }
+    UniformOk: { description: Uniform success (anti-enumeration), content: { application/json: { schema: { type: object, properties: { status: { type: string, example: accepted } } } } } }
+    NotFound: { description: Not found (also when owned by another user), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    Unauthenticated: { description: Unauthenticated, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    Forbidden: { description: Forbidden, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    Conflict: { description: Domain/version conflict, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    IdempotencyReused: { description: IDEMPOTENCY_KEY_REUSED (same key, different payload), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    PreconditionFailed: { description: PRECONDITION_FAILED (ETag/expected_version mismatch), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    Validation: { description: VALIDATION_ERROR / semantic 422, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    RateLimited: { description: RATE_LIMITED with Retry-After header, headers: { 'Retry-After': { schema: { type: integer } } }, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    RunNotResumable: { description: RUN_NOT_RESUMABLE - fall back to run snapshot, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    CursorExpired: { description: CURSOR_EXPIRED - re-bootstrap per SYNC_CONTRACT, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable, request_id]
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: { type: array, items: { type: object, properties: { field: { type: string }, reason: { type: string } } } }
+            retryable: { type: boolean }
+            request_id: { type: string, format: uuid }
+    Uuid: { type: string, format: uuid }
+    Timestamp: { type: string, format: date-time, description: RFC 3339 with offset; naive values rejected }
+    IanaTimezone: { type: string, example: Europe/Zurich }
+    OtpRequest:
+      type: object
+      required: [phone_e164]
+      properties: { phone_e164: { type: string, example: '+989120000000' } }
+      x-blocker: B-07 SMS provider/cooldown values TBD
+    OtpVerify:
+      type: object
+      required: [phone_e164, code, installation_id]
+      properties:
+        phone_e164: { type: string }
+        code: { type: string, description: OTP value; never logged }
+        installation_id: { $ref: '#/components/schemas/Uuid' }
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties: { refresh_token: { type: string } }
+    TokenPair:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, example: Bearer }
+        expires_in: { type: integer, description: access TTL seconds; final value TBD-B12 }
+        session_id: { $ref: '#/components/schemas/Uuid' }
+    SessionPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Session' } }
+        next_cursor: { type: ["string", "null"] }
+    Session:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        device_id: { type: ["string", "null"], format: uuid, description: nullable per data dictionary (sessions.device_id Y) }
+        status: { type: string, enum: [active, rotated, revoked, expired] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+        last_used_at: { type: ["string", "null"], format: date-time }
+    DeviceRegister:
+      type: object
+      required: [installation_id, platform]
+      properties:
+        installation_id: { $ref: '#/components/schemas/Uuid' }
+        platform: { type: string, enum: [android] }
+        app_version: { type: string }
+        os_version: { type: string }
+        device_label: { type: string, maxLength: 120 }
+    Device:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        user_id: { $ref: '#/components/schemas/Uuid' }
+        installation_id: { $ref: '#/components/schemas/Uuid' }
+        platform: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    ConversationCreate:
+      type: object
+      properties: { title: { type: string, maxLength: 200 } }
+    ConversationPatch:
+      type: object
+      properties:
+        title: { type: string, maxLength: 200 }
+        status: { type: string, enum: [active, archived, deleted] }
+        expected_version: { type: integer, minimum: 1 }
+    Conversation:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        title: { type: ["string", "null"] }
+        status: { type: string, enum: [active, archived, deleted] }
+        last_message_at: { type: ["string", "null"], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+        resource_version: { type: integer }
+    ConversationPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/Conversation' } }, next_cursor: { type: ["string", "null"] } }
+    Message:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        conversation_id: { $ref: '#/components/schemas/Uuid' }
+        sequence_no: { type: integer, format: int64 }
+        role: { type: string, enum: [user, assistant, tool, system] }
+        content: { type: ["string", "null"], description: null after retention purge }
+        content_type: { type: string, enum: [text, mixed, structured] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    MessagePage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/Message' } }, next_cursor: { type: ["string", "null"] } }
+    RunCreateRequest:
+      type: object
+      required: [client_message_id, message]
+      properties:
+        conversation_id: { type: ["string", "null"], format: uuid }
+        client_message_id: { $ref: '#/components/schemas/Uuid' }
+        message:
+          type: object
+          required: [type, text]
+          properties:
+            type: { type: string, enum: [text] }
+            text: { type: string, minLength: 1 }
+        client_context:
+          type: object
+          description: timezone/locale are hints; stored profile timezone prevails unless user explicitly sets one here
+          properties:
+            timezone: { $ref: '#/components/schemas/IanaTimezone' }
+            locale: { type: string }
+        attachments: { type: array, items: { $ref: '#/components/schemas/Uuid' } }
+    RunMessageRequest:
+      type: object
+      required: [client_message_id, message]
+      properties:
+        client_message_id: { $ref: '#/components/schemas/Uuid' }
+        message: { type: object, properties: { type: { type: string, enum: [text] }, text: { type: string } } }
+    RunAccepted:
+      type: object
+      required: [run_id, status]
+      properties:
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        conversation_id: { $ref: '#/components/schemas/Uuid' }
+        user_message_id: { $ref: '#/components/schemas/Uuid' }
+        status: { $ref: '#/components/schemas/RunStatus' }
+        events_url: { type: string }
+    RunStatus: { type: string, enum: [queued, loading_context, calling_model, parsing_model_output, validating_tool_call, policy_evaluation, awaiting_confirmation, awaiting_device, executing_backend_tool, processing_tool_result, completed, failed, cancelled, timed_out, rejected, blocked, needs_user_input], description: Canonical pipeline states per section 58.1; terminal alternatives are failed/cancelled/timed_out/rejected/blocked/needs_user_input plus completed }
+    AgentRun:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        conversation_id: { $ref: '#/components/schemas/Uuid' }
+        status: { $ref: '#/components/schemas/RunStatus' }
+        provider_name: { type: ["string", "null"] }
+        model_name: { type: ["string", "null"] }
+        error_code: { type: ["string", "null"] }
+        safe_error_message: { type: ["string", "null"] }
+        started_at: { type: ["string", "null"], format: date-time }
+        finished_at: { type: ["string", "null"], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    SseEvent:
+      type: object
+      description: Canonical envelope per section 68.1 (wire names type/sequence/data; DB columns sequence_no/event_type/payload are the persistence mapping)
+      required: [event_id, run_id, sequence, type, created_at, data]
+      properties:
+        event_id: { type: string, description: opaque event id; equals SSE id line }
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        sequence: { type: integer, format: int64, minimum: 1 }
+        type: { type: string, enum: [run.accepted, run.started, run.progress, assistant.delta, assistant.message.completed, agent.clarification.required, tool.proposed, tool.awaiting_confirmation, tool.dispatched, tool.awaiting_device, tool.started, tool.completed, tool.failed, run.completed, run.failed, run.cancelled, run.waiting_for_user, run.heartbeat] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        data: { type: object }
+    ConfirmationDecision:
+      type: object
+      properties:
+        confirmation_id: { $ref: '#/components/schemas/Uuid', description: canonical binding is by invocation path; if supplied must match the pending confirmation }
+        bound_input_hash: { type: string, pattern: '^[0-9a-f]{64}$', description: client-echoed hash; server compares with stored input_hash }
+    ToolInvocation:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        tool_name: { type: string }
+        tool_version: { type: string }
+        execution_target: { type: string, enum: [backend, android] }
+        status: { type: string, enum: [queued, dispatched, accepted, running, awaiting_confirmation, succeeded, failed, denied, expired, cancelled] }
+        risk_level: { type: string, enum: [low, medium, high, critical] }
+        error_code: { type: ["string", "null"] }
+    ToolResultSubmission:
+      type: object
+      required: [invocation_id, status, output, output_schema_version, started_at, finished_at]
+      description: Mirrors TOOL_JSON_SCHEMA ToolResultEnvelope; validated against output schema before acceptance
+      properties:
+        invocation_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [succeeded, failed, denied, expired, cancelled] }
+        output: { description: object on success; null/minimal error object otherwise }
+        output_schema_version: { type: string }
+        error_code: { type: ["string", "null"] }
+        safe_error_message: { type: ["string", "null"] }
+        started_at: { $ref: '#/components/schemas/Timestamp' }
+        finished_at: { $ref: '#/components/schemas/Timestamp' }
+    CapabilitiesResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              tool_name: { type: string }
+              tool_version: { type: string }
+              execution_target: { type: string, enum: [backend, android] }
+              risk_level: { type: string, enum: [low, medium, high, critical] }
+              requires_confirmation: { type: boolean }
+    Proposal:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [draft, pending_approval, approved, rejected, expired, cancelled] }
+        summary: { type: string }
+        version: { type: integer, format: int64 }
+        items: { type: array, items: { $ref: '#/components/schemas/ProposalItem' } }
+        expires_at: { type: ["string", "null"], format: date-time }
+    ProposalItem:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        item_type: { type: string, enum: [task, reminder] }
+        payload: { type: object }
+        schema_version: { type: string }
+        position: { type: integer, minimum: 0 }
+        validation_status: { type: string, enum: [valid, invalid, needs_clarification] }
+    ProposalDecision:
+      type: object
+      required: [expected_version]
+      properties: { expected_version: { type: integer, format: int64, minimum: 1 } }
+    ProposalRevise:
+      type: object
+      required: [expected_version, items]
+      properties:
+        expected_version: { type: integer, format: int64, minimum: 1 }
+        items: { type: array, items: { $ref: '#/components/schemas/ProposalItem' } }
+    ProposalApproveResult:
+      type: object
+      properties:
+        proposal: { $ref: '#/components/schemas/Proposal' }
+        tasks: { type: array, items: { $ref: '#/components/schemas/Task' } }
+        reminders: { type: array, items: { $ref: '#/components/schemas/Reminder' } }
+    TaskCreate:
+      type: object
+      required: [title, timezone]
+      properties:
+        title: { type: string, maxLength: 240 }
+        description: { type: string }
+        priority: { type: integer, minimum: 1, maximum: 5, default: 3 }
+        start_at: { $ref: '#/components/schemas/Timestamp' }
+        due_at: { $ref: '#/components/schemas/Timestamp' }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        all_day: { type: boolean, default: false }
+    TaskPatch:
+      type: object
+      properties:
+        title: { type: string, maxLength: 240 }
+        description: { type: string }
+        status: { type: string, enum: [pending, in_progress, completed, cancelled, archived] }
+        priority: { type: integer, minimum: 1, maximum: 5 }
+        start_at: { type: ["string", "null"], format: date-time }
+        due_at: { type: ["string", "null"], format: date-time }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        expected_version: { type: integer, format: int64 }
+    TaskReschedule:
+      type: object
+      required: [expected_version]
+      properties:
+        expected_version: { type: integer, format: int64 }
+        start_at: { type: ["string", "null"], format: date-time }
+        due_at: { type: ["string", "null"], format: date-time }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+    VersionedAction:
+      type: object
+      properties: { expected_version: { type: integer, format: int64 } }
+    Task:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        title: { type: string }
+        description: { type: ["string", "null"] }
+        status: { type: string, enum: [pending, in_progress, completed, cancelled, archived] }
+        priority: { type: integer, minimum: 1, maximum: 5 }
+        start_at: { type: ["string", "null"], format: date-time }
+        due_at: { type: ["string", "null"], format: date-time }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        all_day: { type: boolean }
+        source_type: { type: string, enum: [user, agent_proposal, calendar, import] }
+        version: { type: integer, format: int64 }
+        completed_at: { type: ["string", "null"], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+    TaskPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/Task' } }, next_cursor: { type: ["string", "null"] } }
+    ReminderCreate:
+      type: object
+      required: [task_id, remind_at, timezone]
+      properties:
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        remind_at: { $ref: '#/components/schemas/Timestamp' }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        delivery_channel: { type: string, enum: [android_local, push, in_app] }
+        reminder_type: { type: string, enum: [before_due, at_start, custom] }
+    ReminderPatch:
+      type: object
+      properties:
+        remind_at: { $ref: '#/components/schemas/Timestamp' }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        status: { type: string, enum: [scheduled, delivered, dismissed, cancelled, failed] }
+        expected_version: { type: integer, format: int64 }
+    Reminder:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        remind_at: { $ref: '#/components/schemas/Timestamp' }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        status: { type: string, enum: [scheduled, delivered, dismissed, cancelled, failed] }
+        delivery_channel: { type: string }
+        reminder_type: { type: string }
+        version: { type: integer, format: int64 }
+    AgendaResponse:
+      type: object
+      properties:
+        tasks: { type: array, items: { $ref: '#/components/schemas/Task' } }
+        reminders: { type: array, items: { $ref: '#/components/schemas/Reminder' } }
+    SuggestionsResponse:
+      type: object
+      x-status: PROVISIONAL payload shape
+      properties: { items: { type: array, items: { type: object, additionalProperties: true } } }
+    SyncBootstrapRequest:
+      type: object
+      required: [device_id]
+      properties:
+        device_id: { $ref: '#/components/schemas/Uuid' }
+        last_cursor: { type: ["string", "null"] }
+    SyncBootstrapResponse:
+      type: object
+      properties:
+        cursor: { type: string }
+        snapshot_required: { type: boolean }
+    SyncPushRequest:
+      type: object
+      required: [device_id, operations]
+      properties:
+        device_id: { $ref: '#/components/schemas/Uuid' }
+        operations: { type: array, items: { $ref: '#/components/schemas/SyncOperationInput' } }
+    SyncOperationInput:
+      type: object
+      required: [operation_id, entity_type, entity_id, operation, payload, payload_schema_version]
+      properties:
+        operation_id: { $ref: '#/components/schemas/Uuid' }
+        entity_type: { type: string }
+        entity_id: { $ref: '#/components/schemas/Uuid' }
+        operation: { type: string, enum: [create, update, delete] }
+        base_version: { type: ["integer", "null"], format: int64 }
+        payload: { type: object }
+        payload_schema_version: { type: string }
+    SyncPushResponse:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              operation_id: { $ref: '#/components/schemas/Uuid' }
+              status: { type: string, enum: [applied, conflict, rejected] }
+              entity_version: { type: ["integer", "null"], format: int64 }
+              conflict_id: { type: ["string", "null"], format: uuid }
+              error_code: { type: ["string", "null"] }
+    SyncPullRequest:
+      type: object
+      properties:
+        cursor: { type: ["string", "null"], description: opaque; null = from beginning/bootstrap }
+        limit: { type: integer, minimum: 1, maximum: 100, default: 30 }
+    SyncPullResponse:
+      type: object
+      properties:
+        changes: { type: array, items: { $ref: '#/components/schemas/SyncChange' } }
+        next_cursor: { type: ["string", "null"] }
+        has_more: { type: boolean }
+    SyncChange:
+      type: object
+      properties:
+        change_seq: { type: integer, format: int64 }
+        entity_type: { type: string }
+        entity_id: { $ref: '#/components/schemas/Uuid' }
+        entity_version: { type: integer, format: int64 }
+        operation: { type: string, enum: [upsert, delete] }
+        payload: { type: ["object", "null"] }
+    ConflictResolveRequest:
+      type: object
+      required: [resolution, expected_server_version]
+      properties:
+        resolution: { type: string, enum: [keep_server, keep_client, manual_merge] }
+        merged_payload: { type: ["object", "null"] }
+        expected_server_version: { type: integer, format: int64 }
+    ConflictResolveResponse:
+      type: object
+      properties:
+        entity_type: { type: string }
+        entity_id: { $ref: '#/components/schemas/Uuid' }
+        entity_version: { type: integer, format: int64 }
+        payload: { type: object }
+    CalendarConnection:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        provider: { type: string, enum: [google] }
+        status: { type: string, enum: [connected, expired, revoked, error] }
+        granted_scopes: { type: array, items: { type: string } }
+        connected_at: { type: ["string", "null"], format: date-time }
+    CalendarConnectionPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/CalendarConnection' } } }
+    CalendarOAuthStartResponse:
+      type: object
+      properties: { authorization_url: { type: string, description: 'Provider config TBD-B06' } }
+    CalendarOAuthCallbackRequest:
+      type: object
+      properties: { code: { type: string }, state: { type: string } }
+    CalendarSyncAccepted:
+      type: object
+      properties: { connection_id: { $ref: '#/components/schemas/Uuid' }, status: { type: string, enum: [pending, running] } }
+    ScannerSessionCreate:
+      type: object
+      required: [device_id, report_type]
+      properties:
+        device_id: { $ref: '#/components/schemas/Uuid' }
+        report_type: { type: string, enum: [inventory, permissions, storage, hygiene] }
+        status: { type: string, enum: [queued, running, completed, failed, cancelled] }
+        summary: { type: object }
+        started_at: { type: ["string", "null"], format: date-time }
+        completed_at: { type: ["string", "null"], format: date-time }
+    ScannerSession:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        device_id: { type: ["string", "null"], format: uuid }
+        report_type: { type: string }
+        status: { type: string, enum: [queued, running, completed, failed, cancelled] }
+        summary: { type: ["object", "null"] }
+    ScannerSessionPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/ScannerSession' } }, next_cursor: { type: ["string", "null"] } }
+    ScannerSyncRequest:
+      type: object
+      properties:
+        findings: { type: array, items: { $ref: '#/components/schemas/ScannerFinding' } }
+        status: { type: string }
+    ScannerSyncResponse:
+      type: object
+      properties: { accepted: { type: integer }, rejected: { type: integer } }
+    ScannerFinding:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        report_id: { $ref: '#/components/schemas/Uuid' }
+        category: { type: string }
+        severity: { type: string, enum: [info, low, medium, high, critical] }
+        title: { type: string }
+        description: { type: ["string", "null"] }
+        evidence: { type: ["object", "null"], description: minimal/redacted only }
+        confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+        status: { type: string, enum: [open, acknowledged, resolved, dismissed] }
+    ScannerFindingPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/ScannerFinding' } }, next_cursor: { type: ["string", "null"] } }
+    StorageUsage:
+      type: object
+      x-status: PROVISIONAL (C-11 blocked)
+      properties:
+        quota_bytes: { type: integer, format: int64, example: 5368709120 }
+        used_bytes: { type: integer, format: int64 }
+        reserved_bytes: { type: integer, format: int64 }

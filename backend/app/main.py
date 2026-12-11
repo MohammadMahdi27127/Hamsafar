@@ -1,10 +1,17 @@
-"""Application entry point and factory.
+"""FastAPI application factory + lifespan (Backend Foundation).
 
-Scaffold only (Phase: initial scaffold). Creates the FastAPI app, mounts the
-versioned API router under /api/v1, and exposes separate liveness/readiness
-probes (Architecture §27). No Agent/Planner/Scanner/Memory/auth business
-logic and no external-service connections are implemented here.
+Lifespan: validates configuration, creates the async DB runtime ONLY if
+DATABASE_URL is configured (engine creation connects nothing), and
+disposes it on shutdown. Health endpoints stay outside /api/v1:
+liveness proves the process is up; readiness proves the DB answers
+SELECT 1 — both deliberately separate (Architecture §27).
+No Agent/Planner/Scanner/Memory/auth logic and no external connections.
 """
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
@@ -12,31 +19,71 @@ from app.api.v1.router import api_v1_router
 from app.core.config import Settings
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
+from app.core.middleware import RequestCorrelationMiddleware
+from app.db.session import DatabaseNotConfiguredError, DatabaseRuntime, create_database_runtime, ping_database
 
-# Readiness in scaffold intentionally reports "not_configured" instead of
-# claiming a dependency is ready: no DB/Redis/provider is connected yet and
-# their real plans are BLOCKED in F.12 (B-01..B-03). Liveness only proves
-# the process is up.
-def create_app(settings: Settings | None = None) -> FastAPI:
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | None = None,
+               agent_components: dict | None = None) -> FastAPI:
     settings = settings or Settings()
+    settings.validate_for_startup()
     configure_logging(settings.log_level)
-    app = FastAPI(title="Hamsafar API", version="0.0.0-scaffold")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.settings = settings
+        runtime = db_runtime
+        if runtime is None and settings.database_configured:
+            try:
+                runtime = create_database_runtime(settings)
+            except DatabaseNotConfiguredError:
+                runtime = None
+        app.state.db_runtime = runtime
+        if runtime is None:
+            logger.warning("database_not_configured readiness_will_report_503")
+        try:
+            yield
+        finally:
+            if runtime is not None and db_runtime is None:
+                await runtime.dispose()
+            app.state.db_runtime = None
+
+    app = FastAPI(title="Hamsafar API", version="0.0.0-foundation", lifespan=lifespan)
+    app.add_middleware(RequestCorrelationMiddleware)
     register_error_handlers(app)
     app.include_router(api_v1_router, prefix="/api/v1")
+    app.state.settings = settings
+    app.state.db_runtime = db_runtime
+    # Phase 4 Central Agent bundle; None -> agent endpoints answer safe 503
+    # (after the fail-closed identity dependency). Wired via DI in tests /
+    # deployment composition, never constructed implicitly here.
+    app.state.agent_components = agent_components
 
     @app.get("/health/live", tags=["health"])
-    def live() -> dict[str, str]:
-        return {"status": "alive"}
+    def live() -> dict:
+        return {"status": "alive", "service": settings.service_name}
 
     @app.get("/health/ready", tags=["health"])
-    def ready() -> JSONResponse:
-        return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "dependencies_not_configured_in_scaffold"})
+    async def ready() -> JSONResponse:
+        runtime = getattr(app.state, "db_runtime", None)
+        if runtime is None:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "database_not_configured"})
+        try:
+            ok = await asyncio.wait_for(ping_database(runtime), timeout=settings.db_health_timeout_seconds)
+        except Exception:
+            ok = False
+        if ok:
+            return JSONResponse(status_code=200, content={"status": "ready", "service": settings.service_name})
+        return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "database_unreachable"})
 
-    app.state.settings = settings
     return app
+
 
 app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=False)

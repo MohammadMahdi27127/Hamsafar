@@ -9,10 +9,11 @@ from app.main import create_app
 
 def test_live_and_ready_shape():
     c = TestClient(create_app())
-    assert c.get("/health/live").json() == {"status": "alive"}
+    live = c.get("/health/live").json()
+    assert live["status"] == "alive" and live["service"]
     r = c.get("/health/ready")
     assert r.status_code == 503
-    assert r.json()["status"] == "not_ready"
+    assert r.json() == {"status": "not_ready", "reason": "database_not_configured"}
 
 def test_api_v1_mount_exists():
     c = TestClient(create_app())

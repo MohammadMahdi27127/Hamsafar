@@ -2,7 +2,7 @@
 
 Retrofit/OkHttp boundary: transport DTOs, auth interceptor, error mapping, SSE transport. No endpoints called.
 
-**Status:** scaffold boundary only — no code, no feature logic, no build file.
+**Status:** Foundation transport boundary added (`ApiTransport.kt`) — interface only, no Retrofit/OkHttp implementation, no connections, no build file.
 
 **BLOCKED/TBD:** Gradle module build file intentionally not created with invented plugin/Kotlin/AGP/Compose versions or namespace/applicationId (F.12 #5 / B-08). Add `build.gradle.kts` only after the architect finalizes namespace and versions in the Version Catalog.
 

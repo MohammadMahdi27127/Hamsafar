@@ -1,1 +1,224 @@
-"""Tool Dispatcher boundary. Dispatch NOT wired in scaffold."""
+"""Tool Dispatcher (Phase 4, §61).
+
+Executes *already-authorized* invocations only — registry lookup, input
+validation, policy evaluation and (when required) confirmation all happen
+before dispatch, in the orchestrator. The dispatcher itself:
+
+- backend tools: runs the registered executor callable with a timeout,
+  under an execution attempt record, validates the output envelope +
+  output schema, and records the outcome;
+- android tools: hands the invocation to the injected device-delivery
+  boundary (the backend never touches Android directly — §10) and later
+  accepts the device result through ``receive_device_result`` with full
+  envelope/output validation and device-ownership checks;
+- duplicate execution prevention: dispatch is gated by an invocation
+  CAS (queued/awaiting_confirmation → dispatched) so the same invocation
+  can never execute twice, even under retries/concurrency;
+- cancellation is cooperative: ``cancel_event`` is checked before and
+  after execution; a cancelled backend call that already produced output
+  is recorded as cancelled-attempt/completed-invocation race-safe via CAS.
+
+Model-generated code/SQL/shell is never executed here: executors are
+server-registered Python callables keyed by (tool_name, tool_version).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Protocol
+
+from app.agent.tool_registry import (
+    ToolManifest,
+    ToolRegistry,
+    ToolRegistryError,
+    ToolResultEnvelope,
+)
+from app.core.errors import ConflictAppError, ForbiddenError, NotFoundAppError
+from app.db.models.agent import _now
+
+logger = logging.getLogger(__name__)
+
+# Backend executor signature: (arguments, context) -> output dict
+BackendExecutor = Callable[[dict, dict], Awaitable[dict]]
+
+DISPATCHABLE_FROM = ("queued", "awaiting_confirmation")
+
+
+class DeviceDelivery(Protocol):
+    """Boundary to device push/relay transport. Phase 4 ships no real
+    transport (no FCM/APNs decision); the default implementation refuses
+    delivery, and tests inject a fake."""
+
+    async def deliver(self, *, user_id: str, device_id: str, invocation: dict) -> bool:
+        ...
+
+
+class DeviceDeliveryUnavailable:
+    async def deliver(self, *, user_id: str, device_id: str, invocation: dict) -> bool:
+        return False
+
+
+class ToolDispatcher:
+    def __init__(self, *, registry: ToolRegistry, repository,
+                 backend_executors: dict[tuple[str, str], BackendExecutor] | None = None,
+                 device_delivery: DeviceDelivery | None = None,
+                 default_timeout_seconds: float = 30.0):
+        self._registry = registry
+        self._repo = repository
+        self._executors = dict(backend_executors or {})
+        self._device_delivery = device_delivery or DeviceDeliveryUnavailable()
+        self._default_timeout = default_timeout_seconds
+
+    def register_backend_executor(self, tool_name: str, tool_version: str, executor: BackendExecutor) -> None:
+        self._executors[(tool_name, tool_version)] = executor
+
+    async def _claim(self, invocation: dict) -> bool:
+        """queued/awaiting_confirmation -> dispatched, exactly once."""
+        return await self._repo.cas_invocation_status(
+            invocation["id"], expected=set(DISPATCHABLE_FROM), new_status="dispatched",
+            fields={"started_at": _now()})
+
+    async def dispatch(self, invocation: dict, manifest: ToolManifest, *,
+                       cancel_event: asyncio.Event | None = None) -> ToolResultEnvelope:
+        """Dispatch one authorized backend invocation. Returns the envelope;
+        raises ConflictAppError if the invocation was already dispatched
+        (duplicate-execution prevention)."""
+        if not await self._claim(invocation):
+            raise ConflictAppError(
+                "Invocation has already been dispatched and will not execute again.",
+                details=[{"field": "invocation_id", "value": str(invocation["id"])}],
+            )
+        executor = self._executors.get((manifest.tool_name, manifest.tool_version))
+        attempt_no = await self._repo.next_attempt_no(invocation_id=invocation["id"])
+        attempt = await self._repo.create_attempt(
+            user_id=invocation["user_id"], invocation_id=invocation["id"],
+            attempt_no=attempt_no, executor_id=f"backend:{manifest.tool_name}@{manifest.tool_version}",
+            outcome="started")
+        if executor is None:
+            await self._repo.finish_attempt(attempt["id"], outcome="failed",
+                                            error_code="NO_EXECUTOR_REGISTERED",
+                                            safe_error="No backend executor is registered for this tool.")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": "NO_EXECUTOR_REGISTERED"})
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed",
+                                      error_code="NO_EXECUTOR_REGISTERED",
+                                      error_message="No backend executor is registered for this tool.")
+        if cancel_event is not None and cancel_event.is_set():
+            await self._repo.finish_attempt(attempt["id"], outcome="cancelled", error_code="CANCELLED")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="cancelled",
+                fields={"finished_at": _now(), "error_code": "CANCELLED"})
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed", error_code="CANCELLED")
+        timeout = manifest.timeout_seconds or self._default_timeout
+        arguments = invocation.get("input_payload") or {}
+        context = {
+            "user_id": invocation["user_id"],
+            "run_id": invocation["run_id"],
+            "invocation_id": invocation["id"],
+            "attempt_no": attempt_no,
+        }
+        try:
+            output = await asyncio.wait_for(executor(dict(arguments), context), timeout=timeout)
+        except asyncio.TimeoutError:
+            await self._repo.finish_attempt(attempt["id"], outcome="timeout", error_code="TOOL_TIMEOUT",
+                                            safe_error="Tool execution timed out.")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": "TOOL_TIMEOUT"})
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed", error_code="TOOL_TIMEOUT")
+        except Exception as exc:  # executor bug/failure -> normalized failed envelope
+            logger.warning("tool_executor_failed tool=%s type=%s", manifest.tool_name, type(exc).__name__)
+            await self._repo.finish_attempt(attempt["id"], outcome="failed", error_code="TOOL_EXECUTION_FAILED",
+                                            safe_error=f"Tool executor failed ({type(exc).__name__}).")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": "TOOL_EXECUTION_FAILED"})
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed",
+                                      error_code="TOOL_EXECUTION_FAILED")
+        # Validate output against manifest schema before recording success.
+        try:
+            assert isinstance(output, dict), "executor output must be a dict"
+            self._registry.validate_output(manifest, output)
+        except (ToolRegistryError, AssertionError) as exc:
+            await self._repo.finish_attempt(attempt["id"], outcome="failed", error_code="INVALID_TOOL_OUTPUT",
+                                            safe_error="Tool output failed schema validation.")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": "INVALID_TOOL_OUTPUT"})
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed",
+                                      error_code="INVALID_TOOL_OUTPUT",
+                                      error_message=str(getattr(exc, "message", exc)))
+        cancelled_midway = cancel_event is not None and cancel_event.is_set()
+        await self._repo.finish_attempt(attempt["id"], outcome="cancelled" if cancelled_midway else "succeeded",
+                                        error_code="CANCELLED" if cancelled_midway else None)
+        moved = await self._repo.cas_invocation_status(
+            invocation["id"], expected={"dispatched"}, new_status="succeeded" if not cancelled_midway else "cancelled",
+            fields={"finished_at": _now(), "output_payload": output,
+                    "output_schema_version": manifest.tool_version,
+                    "error_code": "CANCELLED" if cancelled_midway else None})
+        if not moved:  # lost a race (e.g. recovery marked it interrupted)
+            return ToolResultEnvelope(invocation_id=invocation["id"], status="failed",
+                                      error_code="EXECUTION_INTERRUPTED")
+        return ToolResultEnvelope(invocation_id=invocation["id"], status="succeeded", output=output)
+
+    async def dispatch_to_device(self, invocation: dict, manifest: ToolManifest, *,
+                                 device_id: str) -> bool:
+        """Claim the invocation and hand it to the device-delivery boundary.
+        Returns True if delivery was accepted by the transport boundary."""
+        if not await self._claim(invocation):
+            raise ConflictAppError("Invocation has already been dispatched and will not execute again.")
+        attempt_no = await self._repo.next_attempt_no(invocation_id=invocation["id"])
+        await self._repo.create_attempt(
+            user_id=invocation["user_id"], invocation_id=invocation["id"], attempt_no=attempt_no,
+            executor_id=f"android:{device_id}", outcome="started",
+            metadata={"tool_name": manifest.tool_name, "tool_version": manifest.tool_version})
+        delivered = await self._device_delivery.deliver(
+            user_id=invocation["user_id"], device_id=device_id, invocation=invocation)
+        if not delivered:
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": "DEVICE_UNREACHABLE"})
+            return False
+        # invocation remains 'dispatched' until the device result arrives;
+        # the run sits in awaiting_device meanwhile.
+        return True
+
+    async def receive_device_result(self, *, user_id: str, device_id: str,
+                                    envelope: ToolResultEnvelope) -> dict:
+        """Validate + record an Android tool result. Device must own the
+        invocation's run; envelope/status/output are fully validated."""
+        invocation = await self._repo.get_invocation(envelope.invocation_id, user_id=user_id)
+        if invocation is None:
+            raise NotFoundAppError("Invocation not found.")
+        run = await self._repo.get_run(invocation["run_id"], user_id=user_id)
+        if run is None or str(run.get("device_id") or "") != str(device_id):
+            raise ForbiddenError("Device does not own this invocation.")
+        if invocation["status"] != "dispatched":
+            raise ConflictAppError(
+                f"Invocation is not awaiting a device result (status={invocation['status']!r}).")
+        manifest = self._registry.lookup(invocation["tool_name"], invocation["tool_version"])
+        self._registry.validate_result_envelope(
+            manifest, envelope, expected_invocation_id=invocation["id"])
+        attempts = await self._repo.list_attempts(user_id=user_id, invocation_id=invocation["id"])
+        open_attempt = next((a for a in attempts if a["outcome"] == "started"), None)
+        if envelope.status == "succeeded":
+            if open_attempt:
+                await self._repo.finish_attempt(open_attempt["id"], outcome="succeeded")
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="succeeded",
+                fields={"finished_at": _now(), "output_payload": envelope.output,
+                        "output_schema_version": manifest.tool_version})
+        else:
+            if open_attempt:
+                await self._repo.finish_attempt(open_attempt["id"], outcome="failed",
+                                                error_code=envelope.error_code or "DEVICE_TOOL_FAILED",
+                                                safe_error=envelope.error_message)
+            await self._repo.cas_invocation_status(
+                invocation["id"], expected={"dispatched"}, new_status="failed",
+                fields={"finished_at": _now(), "error_code": envelope.error_code or "DEVICE_TOOL_FAILED"})
+        updated = await self._repo.get_invocation(invocation["id"], user_id=user_id)
+        assert updated is not None
+        return updated
+

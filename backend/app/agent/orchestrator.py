@@ -1,1 +1,548 @@
-"""Central Agent orchestrator boundary. Run lifecycle NOT implemented (C-04)."""
+"""Central Agent orchestrator (Phase 4) — the single Central Agent.
+
+Planner/Scanner are capabilities (tools), never separate agents. This
+orchestrator owns the canonical §58.1 Run lifecycle and is the only
+component allowed to: call the provider (via gateway), validate proposed
+tool calls (registry), evaluate policy, create invocations/confirmations,
+and dispatch tools. Durable run state lives only in PostgreSQL (via the
+repository); every transition is CAS-guarded and every step appends a
+durable ``agent_run_events`` record that SSE later replays — no
+in-memory source of truth (the in-process cancel-event registry is a
+cooperative hint only; the DB status always wins).
+
+Checkpoint/recovery boundary (Phase 4): runs in queued/loading_context
+restart cleanly; runs in processing_tool_result resume via the recorded
+tool result; runs in awaiting_confirmation resume via an approved
+confirmation; runs in awaiting_device resume via the device result.
+Runs interrupted mid-call/mid-execution (calling_model … executing_*)
+are marked EXECUTION_INTERRUPTED and terminated — tool execution is
+never blindly retried, so duplicate execution is impossible.
+
+ARCH-CONFLICT-12 HOLD (clarification): the architect has not yet decided
+how a clarification request relates to the canonical state machine.
+Handling is therefore isolated in ``_handle_clarification_hold``: it
+records the event and stops the run in ``needs_user_input`` WITHOUT
+implementing any continuation/resume semantics. Nothing downstream
+depends on this interpretation.
+
+ARCH-CONFLICT-14 HOLD: no conversation versioning anywhere here.
+
+One tool call is processed per model round in Phase 4 (deterministic,
+bounded by ``max_model_rounds``); additional proposals in the same
+response are ignored rather than guessing batching semantics.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import timedelta
+
+from app.agent.confirmation_service import ConfirmationManager
+from app.agent.context_builder import ContextBuilder
+from app.agent.conversation_manager import ConversationManager
+from app.agent.policy_engine import ALLOW, CONFIRMATION_REQUIRED, DENY, PolicyContext, PolicyEngine
+from app.agent.run_state import RunStatus, assert_transition, is_terminal
+from app.agent.tool_dispatcher import ToolDispatcher
+from app.agent.tool_registry import (
+    ToolRegistry,
+    ToolRegistryError,
+    ToolResultEnvelope,
+    hash_tool_input,
+)
+from app.core.errors import NotFoundAppError
+from app.db.models.agent import _now
+from app.providers.base import ProviderError
+from app.providers.gateway import ProviderGateway
+
+logger = logging.getLogger(__name__)
+
+NON_TERMINAL = {s.value for s in RunStatus if s not in (
+    RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED,
+    RunStatus.TIMED_OUT, RunStatus.REJECTED, RunStatus.BLOCKED, RunStatus.NEEDS_USER_INPUT,
+)}
+
+
+class CentralAgent:
+    def __init__(self, *, repository, gateway: ProviderGateway, registry: ToolRegistry,
+                 policy_engine: PolicyEngine, dispatcher: ToolDispatcher,
+                 confirmation_manager: ConfirmationManager,
+                 conversation_manager: ConversationManager,
+                 context_builder: ContextBuilder,
+                 max_model_rounds: int = 8, run_timeout_seconds: float = 300.0):
+        self._repo = repository
+        self._gateway = gateway
+        self._registry = registry
+        self._policy = policy_engine
+        self._dispatcher = dispatcher
+        self._confirmations = confirmation_manager
+        self._conversations = conversation_manager
+        self._context_builder = context_builder
+        self._max_rounds = max_model_rounds
+        self._run_timeout = run_timeout_seconds
+        self._cancel_events: dict[str, asyncio.Event] = {}
+
+    # -- creation ------------------------------------------------------------
+    async def start_run(self, *, user_id: str, user_text: str, device_id: str | None = None,
+                        conversation_id: str | None = None, client_message_id: str | None = None,
+                        prompt_version: str | None = None) -> dict:
+        await self._repo.ensure_user(user_id)
+        if client_message_id:
+            existing = await self._repo.get_run_by_client_key(
+                user_id=user_id, client_message_id=client_message_id)
+            if existing is not None:
+                return existing  # idempotent create: same client key, same run
+        conversation = await self._conversations.ensure_conversation(
+            user_id=user_id, conversation_id=conversation_id, device_id=device_id)
+        structured = {"client_message_id": client_message_id} if client_message_id else None
+        trigger = await self._conversations.append_message(
+            user_id=user_id, conversation_id=conversation["id"], role="user",
+            content=user_text, structured_content=structured)
+        run = await self._repo.create_run(
+            user_id=user_id, conversation_id=conversation["id"],
+            trigger_message_id=trigger["id"], device_id=device_id,
+            prompt_version=prompt_version, provider_name=self._gateway.provider_name)
+        await self._emit(run, "run.accepted", {"status": run["status"]})
+        await self._repo.cas_run_status(run["id"], expected={"queued"}, new_status="queued")  # touch updated_at
+        return await self._must_get_run(run["id"], user_id)
+
+    # -- main drive loop -------------------------------------------------------
+    async def execute(self, run_id: str, *, user_id: str,
+                      granted_permissions: frozenset[str] | None = None) -> dict:
+        run = await self._must_get_run(run_id, user_id)
+        if is_terminal(run["status"]):
+            return run
+        if run["status"] in ("awaiting_confirmation", "awaiting_device"):
+            return run  # waiting on an external decision/result; use resume_*
+        return await self._drive(run, granted_permissions=granted_permissions)
+
+    async def _drive(self, run: dict, *, granted_permissions: frozenset[str] | None,
+                     tool_results: list[dict] | None = None) -> dict:
+        user_id = run["user_id"]
+        cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
+        deadline = _now() + timedelta(seconds=self._run_timeout)
+        results: list[dict] = list(tool_results or [])
+        for _round in range(self._max_rounds + 1):
+            run = await self._must_get_run(run["id"], user_id)
+            if is_terminal(run["status"]):
+                return run
+            if cancel_event.is_set() or run["status"] == "cancelled":
+                return run
+            if _now() > deadline and run["status"] not in ("queued",):
+                await self._fail_run(run, "timed_out", "RUN_TIMEOUT", "timed_out")
+                return await self._must_get_run(run["id"], user_id)
+            # --- context ---
+            if run["status"] == "queued":
+                await self._transition(run, "loading_context", "run.started",
+                                       {"status": "loading_context"}, fields={"started_at": _now()})
+                continue
+            if run["status"] == "loading_context":
+                await self._transition(run, "calling_model", "run.progress", {"status": "calling_model"})
+                continue
+            if run["status"] == "processing_tool_result":
+                await self._transition(run, "calling_model", "run.progress", {"status": "calling_model"})
+                continue
+            if run["status"] != "calling_model":
+                # Mid-pipeline states are only reached via recover(); execute()
+                # from a fresh run never lands here. Fail closed if it does.
+                await self._fail_run(run, "failed", "EXECUTION_INTERRUPTED", "run.failed")
+                return await self._must_get_run(run["id"], user_id)
+            # --- model round ---
+            history = await self._history_for(run)
+            trigger_text = await self._trigger_text(run)
+            request = self._context_builder.build(
+                manifests=self._registry.list_tools(), history=history,
+                user_message=trigger_text, tool_results=results,
+                prompt_version=run.get("prompt_version"), run_id=run["id"], user_id=user_id)
+            results = []
+            try:
+                response = await self._gateway.complete(request)
+            except ProviderError as exc:
+                await self._fail_run(run, "failed", exc.code, "run.failed", message=exc.message)
+                return await self._must_get_run(run["id"], user_id)
+            run = await self._must_get_run(run["id"], user_id)
+            if is_terminal(run["status"]):
+                return run
+            await self._transition(run, "parsing_model_output", "run.progress", {"status": "parsing_model_output"})
+            outcome = response.primary_outcome()
+            if outcome == "clarification":
+                return await self._handle_clarification_hold(run, response.clarification or "")
+            if outcome == "text":
+                await self._conversations.append_message(
+                    user_id=user_id, conversation_id=run["conversation_id"],
+                    role="assistant", content=response.text)
+                await self._emit(run, "assistant.message.completed", {"status": "completed"})
+                await self._transition(run, "completed", "run.completed", {"status": "completed"},
+                                       fields={"finished_at": _now()})
+                return await self._must_get_run(run["id"], user_id)
+            # tool_calls outcome (gateway guarantees exactly one proposal kind)
+            proposal = response.tool_calls[0]
+            run = await self._must_get_run(run["id"], user_id)
+            await self._transition(run, "validating_tool_call", "run.progress", {"status": "validating_tool_call"})
+            try:
+                manifest = self._registry.lookup(proposal.tool_name, proposal.tool_version)
+                self._registry.validate_input(manifest, proposal.arguments)
+            except ToolRegistryError as exc:
+                await self._fail_run(run, "failed", exc.code, "run.failed", message=exc.message)
+                return await self._must_get_run(run["id"], user_id)
+            input_hash = hash_tool_input(proposal.arguments)
+            idempotency_key = f"run:{run['id']}:{input_hash[:24]}:{manifest.tool_name}@{manifest.tool_version}"
+            invocation = await self._repo.get_invocation_by_idempotency(
+                user_id=user_id, idempotency_key=idempotency_key)
+            if invocation is None:
+                invocation = await self._repo.create_invocation(
+                    user_id=user_id, run_id=run["id"], tool_name=manifest.tool_name,
+                    tool_version=manifest.tool_version, execution_target=manifest.execution_target,
+                    risk_level=manifest.risk_level, input_schema_version=manifest.tool_version,
+                    input_hash=input_hash, input_payload=dict(proposal.arguments),
+                    idempotency_key=idempotency_key)
+                await self._emit(run, "tool.proposed", {
+                    "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
+                    "tool_version": manifest.tool_version,
+                    "execution_target": manifest.execution_target, "risk_level": manifest.risk_level})
+            elif invocation["status"] == "succeeded":
+                # Already executed (retry after crash): feed recorded output
+                # back instead of executing again.
+                results = [self._envelope_dict(invocation)]
+                await self._transition(run, "processing_tool_result", "run.progress",
+                                       {"status": "processing_tool_result"})
+                continue
+            run = await self._must_get_run(run["id"], user_id)
+            await self._transition(run, "policy_evaluation", "run.progress", {"status": "policy_evaluation"})
+            decision = await self._policy.evaluate(
+                manifest, requested_version=proposal.tool_version,
+                context=PolicyContext(user_id=user_id, device_id=run.get("device_id"),
+                                      granted_permissions=granted_permissions))
+            if decision.outcome == DENY:
+                await self._repo.cas_invocation_status(
+                    invocation["id"], expected={"queued"}, new_status="denied",
+                    fields={"finished_at": _now(), "error_code": "POLICY_DENIED"})
+                await self._emit(run, "tool.failed", {
+                    "invocation_id": invocation["id"], "status": "denied",
+                    "error_code": "POLICY_DENIED", "reasons": list(decision.reasons)})
+                await self._transition(run, "blocked", None, {},
+                                       fields={"finished_at": _now(), "error_code": "POLICY_DENIED",
+                                               "safe_error_message": "Tool invocation denied by policy."})
+                return await self._must_get_run(run["id"], user_id)
+            if decision.outcome == CONFIRMATION_REQUIRED:
+                await self._repo.cas_invocation_status(
+                    invocation["id"], expected={"queued"}, new_status="awaiting_confirmation")
+                summary = f"Run {manifest.tool_name}@{manifest.tool_version} on {manifest.execution_target}"
+                issued = await self._confirmations.create(
+                    user_id=user_id, invocation_id=invocation["id"], input_hash=input_hash,
+                    display_summary=summary)
+                await self._transition(run, "awaiting_confirmation", "tool.awaiting_confirmation", {
+                    "invocation_id": invocation["id"], "confirmation_id": issued.confirmation_id,
+                    "display_summary": summary, "expires_at": issued.expires_at.isoformat()}, )
+                return await self._must_get_run(run["id"], user_id)
+            # ALLOW
+            if manifest.execution_target == "android":
+                await self._transition(run, "awaiting_device", "tool.awaiting_device", {
+                    "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
+                    "device_id": run.get("device_id")})
+                delivered = await self._dispatcher.dispatch_to_device(
+                    invocation, manifest, device_id=str(run["device_id"]))
+                if not delivered:
+                    await self._emit(run, "tool.failed", {
+                        "invocation_id": invocation["id"], "status": "failed",
+                        "error_code": "DEVICE_UNREACHABLE"})
+                    await self._fail_run(await self._must_get_run(run["id"], user_id),
+                                         "failed", "DEVICE_UNREACHABLE", "run.failed")
+                return await self._must_get_run(run["id"], user_id)
+            await self._transition(run, "executing_backend_tool", "tool.dispatched", {
+                "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
+                "execution_target": "backend", "risk_level": manifest.risk_level})
+            envelope = await self._dispatcher.dispatch(invocation, manifest, cancel_event=cancel_event)
+            run = await self._must_get_run(run["id"], user_id)
+            if is_terminal(run["status"]):
+                return run  # cancelled/timed out concurrently — DB state wins
+            if envelope.status == "succeeded":
+                await self._emit(run, "tool.completed", {
+                    "invocation_id": invocation["id"], "status": "succeeded"})
+            else:
+                await self._emit(run, "tool.failed", {
+                    "invocation_id": invocation["id"], "status": "failed",
+                    "error_code": envelope.error_code})
+            await self._conversations.append_message(
+                user_id=user_id, conversation_id=run["conversation_id"], role="tool",
+                content=None, structured_content=self._envelope_dict(envelope))
+            await self._transition(run, "processing_tool_result", "run.progress",
+                                   {"status": "processing_tool_result"})
+            results = [self._envelope_dict(envelope)]
+        run = await self._must_get_run(run["id"], user_id)
+        if not is_terminal(run["status"]):
+            await self._fail_run(run, "failed", "MAX_MODEL_ROUNDS_EXCEEDED", "run.failed")
+        return await self._must_get_run(run["id"], user_id)
+
+    # -- confirmation / device resumes ------------------------------------------
+    async def resume_after_confirmation(self, *, user_id: str, invocation_id: str,
+                                        granted_permissions: frozenset[str] | None = None) -> dict:
+        invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
+        if invocation is None:
+            raise NotFoundAppError("Invocation not found.")
+        run = await self._must_get_run(invocation["run_id"], user_id)
+        if is_terminal(run["status"]):
+            return run
+        if run["status"] != "awaiting_confirmation":
+            return run  # already resumed (idempotent)
+        confirmation = await self._repo.get_confirmation_by_invocation(invocation_id)
+        if confirmation is None:
+            raise NotFoundAppError("Confirmation not found.")
+        await self._confirmations.verify_approved_for_execution(
+            user_id=user_id, confirmation_id=confirmation["id"], invocation_id=invocation_id,
+            input_hash=invocation["input_hash"])
+        manifest = self._registry.lookup(invocation["tool_name"], invocation["tool_version"])
+        cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
+        if manifest.execution_target == "android":
+            await self._transition(run, "awaiting_device", "tool.awaiting_device", {
+                "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
+                "device_id": run.get("device_id")})
+            delivered = await self._dispatcher.dispatch_to_device(
+                invocation, manifest, device_id=str(run["device_id"]))
+            if not delivered:
+                await self._emit(run, "tool.failed", {
+                    "invocation_id": invocation["id"], "status": "failed",
+                    "error_code": "DEVICE_UNREACHABLE"})
+                await self._fail_run(await self._must_get_run(run["id"], user_id),
+                                     "failed", "DEVICE_UNREACHABLE", "run.failed")
+            return await self._must_get_run(run["id"], user_id)
+        await self._transition(run, "executing_backend_tool", "tool.dispatched", {
+            "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
+            "execution_target": "backend", "risk_level": manifest.risk_level})
+        envelope = await self._dispatcher.dispatch(invocation, manifest, cancel_event=cancel_event)
+        run = await self._must_get_run(run["id"], user_id)
+        if is_terminal(run["status"]):
+            return run
+        if envelope.status == "succeeded":
+            await self._emit(run, "tool.completed", {"invocation_id": invocation["id"], "status": "succeeded"})
+        else:
+            await self._emit(run, "tool.failed", {"invocation_id": invocation["id"], "status": "failed",
+                                                  "error_code": envelope.error_code})
+        await self._conversations.append_message(
+            user_id=user_id, conversation_id=run["conversation_id"], role="tool",
+            content=None, structured_content=self._envelope_dict(envelope))
+        await self._transition(run, "processing_tool_result", "run.progress",
+                               {"status": "processing_tool_result"})
+        return await self._drive(run, granted_permissions=granted_permissions,
+                                 tool_results=[self._envelope_dict(envelope)])
+
+    async def reject_invocation(self, *, user_id: str, invocation_id: str) -> dict:
+        invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
+        if invocation is None:
+            raise NotFoundAppError("Invocation not found.")
+        run = await self._must_get_run(invocation["run_id"], user_id)
+        if is_terminal(run["status"]):
+            return run
+        await self._repo.cas_invocation_status(
+            invocation_id, expected={"awaiting_confirmation"}, new_status="denied",
+            fields={"finished_at": _now(), "error_code": "CONFIRMATION_REJECTED"})
+        await self._emit(run, "tool.failed", {"invocation_id": invocation_id, "status": "denied",
+                                              "error_code": "CONFIRMATION_REJECTED"})
+        await self._transition(run, "rejected", None, {},
+                               fields={"finished_at": _now(), "error_code": "CONFIRMATION_REJECTED"})
+        return await self._must_get_run(run["id"], user_id)
+
+    async def resume_after_device_result(self, *, user_id: str, invocation_id: str,
+                                         granted_permissions: frozenset[str] | None = None) -> dict:
+        invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
+        if invocation is None:
+            raise NotFoundAppError("Invocation not found.")
+        run = await self._must_get_run(invocation["run_id"], user_id)
+        if is_terminal(run["status"]) or run["status"] != "awaiting_device":
+            return run
+        if invocation["status"] == "succeeded":
+            await self._emit(run, "tool.completed", {"invocation_id": invocation_id, "status": "succeeded"})
+        else:
+            await self._emit(run, "tool.failed", {"invocation_id": invocation_id, "status": "failed",
+                                                  "error_code": invocation.get("error_code")})
+        envelope = ToolResultEnvelope(
+            invocation_id=invocation_id,
+            status="succeeded" if invocation["status"] == "succeeded" else "failed",
+            output=invocation.get("output_payload"), error_code=invocation.get("error_code"))
+        await self._conversations.append_message(
+            user_id=user_id, conversation_id=run["conversation_id"], role="tool",
+            content=None, structured_content=self._envelope_dict(envelope))
+        await self._transition(run, "processing_tool_result", "run.progress",
+                               {"status": "processing_tool_result"})
+        return await self._drive(run, granted_permissions=granted_permissions,
+                                 tool_results=[self._envelope_dict(envelope)])
+
+    # -- cancel / recovery ---------------------------------------------------------
+    async def cancel(self, run_id: str, *, user_id: str) -> dict:
+        run = await self._must_get_run(run_id, user_id)
+        if is_terminal(run["status"]):
+            return run
+        event = self._cancel_events.get(run_id)
+        if event is not None:
+            event.set()
+        moved = await self._repo.cas_run_status(
+            run_id, expected=set(NON_TERMINAL), new_status="cancelled",
+            fields={"finished_at": _now(), "error_code": "CANCELLED"})
+        if moved:
+            for invocation in await self._repo.list_invocations_for_run(user_id=user_id, run_id=run_id):
+                if invocation["status"] == "awaiting_confirmation":
+                    await self._repo.cas_invocation_status(
+                        invocation["id"], expected={"awaiting_confirmation"}, new_status="cancelled",
+                        fields={"finished_at": _now(), "error_code": "CANCELLED"})
+                    await self._confirmations.invalidate_for_invocation(invocation["id"])
+            await self._emit(run, "run.cancelled", {"status": "cancelled"})
+        return await self._must_get_run(run_id, user_id)
+
+    async def recover(self, run_id: str, *, user_id: str,
+                      granted_permissions: frozenset[str] | None = None) -> dict:
+        """Crash/interruption recovery for a persisted run (Phase 4 boundary).
+
+        Resumable checkpoints: queued/loading_context (restart drive),
+        processing_tool_result (continue), awaiting_* (left untouched).
+        Everything else was interrupted mid-flight: open attempts and
+        in-flight invocations are marked failed EXECUTION_INTERRUPTED and
+        the run terminates failed — never blindly re-executed."""
+        run = await self._must_get_run(run_id, user_id)
+        if is_terminal(run["status"]):
+            return run
+        if run["status"] in ("awaiting_confirmation", "awaiting_device"):
+            return run
+        if run["status"] in ("queued", "loading_context", "processing_tool_result"):
+            return await self._drive(run, granted_permissions=granted_permissions)
+        for invocation in await self._repo.list_invocations_for_run(user_id=user_id, run_id=run_id):
+            if invocation["status"] in ("queued", "dispatched", "awaiting_confirmation"):
+                for attempt in await self._repo.list_attempts(user_id=user_id, invocation_id=invocation["id"]):
+                    if attempt["outcome"] == "started":
+                        await self._repo.finish_attempt(
+                            attempt["id"], outcome="failed", error_code="EXECUTION_INTERRUPTED",
+                            safe_error="Execution was interrupted; outcome unknown, not retried.")
+                await self._confirmations.invalidate_for_invocation(invocation["id"])
+                await self._repo.cas_invocation_status(
+                    invocation["id"], expected={"queued", "dispatched", "awaiting_confirmation"},
+                    new_status="failed",
+                    fields={"finished_at": _now(), "error_code": "EXECUTION_INTERRUPTED"})
+        await self._fail_run(run, "failed", "EXECUTION_INTERRUPTED", "run.failed",
+                             message="Run was interrupted and cannot be safely resumed.")
+        return await self._must_get_run(run_id, user_id)
+
+    # -- ARCH-CONFLICT-12 isolated hold ---------------------------------------------
+    async def _handle_clarification_hold(self, run: dict, question: str) -> dict:
+        """ISOLATED HOLD — ARCH-CONFLICT-12 (clarification semantics undecided).
+
+        Records the clarification event and stops the run. No continuation,
+        no new state invented, no assumption that the answer resumes this
+        run. Behavior stays unimplemented until the architect decides.
+        """
+        await self._emit(run, "agent.clarification.required", {"question": question})
+        await self._emit(run, "run.waiting_for_user", {"status": "needs_user_input"})
+        await self._transition(run, "needs_user_input", None, {},
+                               fields={"finished_at": _now()})
+        return await self._must_get_run(run["id"], run["user_id"])
+
+    # -- helpers ---------------------------------------------------------------------
+    async def _must_get_run(self, run_id: str, user_id: str | None) -> dict:
+        run = await self._repo.get_run(run_id, user_id=user_id)
+        if run is None:
+            raise NotFoundAppError("Run not found.")
+        return run
+
+    async def _emit(self, run: dict, event_type: str, payload: dict) -> dict:
+        return await self._repo.append_event(
+            user_id=run["user_id"], run_id=run["id"], event_type=event_type, payload=payload)
+
+    async def _transition(self, run: dict, target: str, event_type: str | None,
+                          payload: dict, fields: dict | None = None) -> dict:
+        assert_transition(run["status"], target)
+        moved = await self._repo.cas_run_status(
+            run["id"], expected={run["status"]}, new_status=target, fields=fields)
+        if not moved:
+            fresh = await self._must_get_run(run["id"], run["user_id"])
+            if is_terminal(fresh["status"]):
+                run.clear(); run.update(fresh)
+                return run
+            raise AssertionError(f"Run {run['id']} status changed concurrently: {run['status']} -> {fresh['status']}")
+        if event_type:
+            await self._emit(run, event_type, payload)
+        fresh = await self._must_get_run(run["id"], run["user_id"])
+        run.clear(); run.update(fresh)  # callers reuse this dict; keep it current
+        return run
+
+    async def _fail_run(self, run: dict, target: str, error_code: str, event_type: str,
+                        message: str | None = None) -> dict:
+        fields: dict = {"finished_at": _now(), "error_code": error_code}
+        if message:
+            fields["safe_error_message"] = message[:500]
+        try:
+            return await self._transition(run, target, event_type, {"error_code": error_code}, fields=fields)
+        except Exception:
+            logger.warning("run_fail_transition_failed run=%s from=%s to=%s", run["id"], run["status"], target)
+            return await self._must_get_run(run["id"], run["user_id"])
+
+    async def _history_for(self, run: dict) -> list[dict]:
+        messages = await self._conversations.history(
+            user_id=run["user_id"], conversation_id=run["conversation_id"], limit=200)
+        return [m for m in messages if str(m["id"]) != str(run.get("trigger_message_id") or "")
+                and m.get("role") in ("user", "assistant")]
+
+    async def _trigger_text(self, run: dict) -> str:
+        if not run.get("trigger_message_id"):
+            return ""
+        messages = await self._conversations.history(
+            user_id=run["user_id"], conversation_id=run["conversation_id"], limit=200)
+        for message in messages:
+            if str(message["id"]) == str(run["trigger_message_id"]):
+                return message.get("content") or ""
+        return ""
+
+    @staticmethod
+    def _envelope_dict(envelope) -> dict:
+        if isinstance(envelope, ToolResultEnvelope):
+            return {"invocation_id": envelope.invocation_id, "status": envelope.status,
+                    "output": envelope.output, "error_code": envelope.error_code,
+                    "error_message": envelope.error_message}
+        return {"invocation_id": envelope["id"], "status": envelope["status"],
+                "output": envelope.get("output_payload"),
+                "error_code": envelope.get("error_code"), "error_message": None}
+
+
+def build_central_agent(*, repository, provider, registry: ToolRegistry,
+                        backend_executors: dict | None = None, device_delivery=None,
+                        grant_checker=None, confirmation_ttl_seconds: int = 300,
+                        max_model_rounds: int = 8, run_timeout_seconds: float = 300.0,
+                        provider_timeout_seconds: float = 60.0) -> dict:
+    """Compose the Phase 4 runtime components around one repository.
+
+    Returns the components bundle stored on ``app.state.agent_components``
+    and consumed by ``app.api.v1.deps.get_agent_components``. The provider
+    is injected (MockProvider locally/tests; Arvan stays isolated until
+    B-04). Grant checking defaults to the tool_grants-table boundary
+    (empty by default — no grant policy invented, B-10).
+    """
+    from app.agent.context_builder import ContextBuilder
+    from app.agent.conversation_manager import ConversationManager
+    from app.agent.policy_engine import PolicyEngine
+    from app.agent.prompt_manager import PromptManager
+    from app.db.repositories.agent_repository import SqlAlchemyGrantChecker
+    from app.providers.gateway import ProviderGateway
+
+    gateway = ProviderGateway(provider, timeout_seconds=provider_timeout_seconds)
+    checker = grant_checker
+    if checker is None and hasattr(repository, "has_standing_grant"):
+        checker = SqlAlchemyGrantChecker(repository)
+    policy = PolicyEngine(checker)
+    confirmations = ConfirmationManager(repository, ttl_seconds=confirmation_ttl_seconds)
+    dispatcher = ToolDispatcher(registry=registry, repository=repository,
+                                backend_executors=backend_executors,
+                                device_delivery=device_delivery)
+    conversations = ConversationManager(repository)
+    context_builder = ContextBuilder(PromptManager())
+    orchestrator = CentralAgent(
+        repository=repository, gateway=gateway, registry=registry,
+        policy_engine=policy, dispatcher=dispatcher,
+        confirmation_manager=confirmations, conversation_manager=conversations,
+        context_builder=context_builder, max_model_rounds=max_model_rounds,
+        run_timeout_seconds=run_timeout_seconds)
+    return {
+        "orchestrator": orchestrator,
+        "repository": repository,
+        "confirmations": confirmations,
+        "dispatcher": dispatcher,
+        "registry": registry,
+        "policy": policy,
+        "gateway": gateway,
+    }
+

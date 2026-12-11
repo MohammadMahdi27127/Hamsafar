@@ -2,7 +2,7 @@
 
 Sync engine boundary: Outbox/Inbox, cursor, idempotency, conflict engine. No sync implemented.
 
-**Status:** scaffold boundary only — no code, no feature logic, no build file.
+**Status:** Foundation boundary added (`SyncEngine.kt`) — interface only, no sync behavior, no build file.
 
 **BLOCKED/TBD:** Gradle module build file intentionally not created with invented plugin/Kotlin/AGP/Compose versions or namespace/applicationId (F.12 #5 / B-08). Add `build.gradle.kts` only after the architect finalizes namespace and versions in the Version Catalog.
 
