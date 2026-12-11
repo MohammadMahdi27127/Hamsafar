@@ -1,0 +1,2 @@
+# Copy to local.properties on the dev machine only (git-ignored). Do not commit real paths/secrets.
+# sdk.dir=<Android SDK path>

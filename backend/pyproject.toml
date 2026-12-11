@@ -1,0 +1,30 @@
+# Hamsafar backend — scaffold only.
+# Dependency *names* are those selected in the architecture (FastAPI,
+# SQLAlchemy 2.x + Alembic proposed, Pydantic). Exact versions are NOT
+# pinned here: the architecture does not finalize them for this scaffold,
+# and inventing/pinning versions is prohibited by the task rules.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hamsafar-backend"
+version = "0.0.0"
+description = "Hamsafar backend (Modular Monolith) — initial scaffold, no features"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi",
+  "uvicorn",
+  "pydantic",
+  "sqlalchemy",
+  "alembic",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
