@@ -10,7 +10,7 @@ import java.util.UUID
  * (free-space percent, size tier, counts). Names, labels, package
  * names, paths and MediaStore ids never enter evidence — a file
  * finding keeps only an opaque [ScannerFinding.localOnlyRef] for the
- * local UI/remediation flow (remediation execution itself is out of
+ * local UI/recommendation flow (destructive action execution itself is out of
  * Phase 7 scope and stays disabled).
  *
  * Rules are intentionally conservative: a finding asserts only what
@@ -52,7 +52,7 @@ object ScannerFindingFactory {
                             "free_percent" to freePercent,
                         ),
                         confidence = 0.95,
-                        remediation = mapOf("action" to "review_large_files"),
+                        recommendation = mapOf("action" to "review_large_files"),
                     )
                 }
             }
@@ -68,7 +68,7 @@ object ScannerFindingFactory {
                     description = "More than $MANY_APPS_THRESHOLD apps are visible to Hamsafar.",
                     evidence = mapOf("visible_app_count" to apps.size),
                     confidence = 0.9,
-                    remediation = mapOf("action" to "review_apps"),
+                    recommendation = mapOf("action" to "review_apps"),
                 )
             }
             val maxDangerous = bundle.appPermissions.orEmpty()
@@ -82,7 +82,7 @@ object ScannerFindingFactory {
                     description = "At least one visible app has $maxDangerous granted dangerous permissions.",
                     evidence = mapOf("max_dangerous_granted" to maxDangerous),
                     confidence = 0.8,
-                    remediation = mapOf("action" to "review_permissions"),
+                    recommendation = mapOf("action" to "review_permissions"),
                 )
             }
         }
@@ -99,7 +99,7 @@ object ScannerFindingFactory {
                     "shared_scope" to "mediastore",
                 ),
                 confidence = 0.99,
-                remediation = mapOf("action" to "review_file"),
+                recommendation = mapOf("action" to "review_file"),
                 localOnlyRef = "mediastore:${file.mediaStoreId}",
             )
         }
@@ -117,7 +117,7 @@ object ScannerFindingFactory {
                     "shared_scope" to "mediastore",
                 ),
                 confidence = 0.8,
-                remediation = mapOf("action" to "review_file"),
+                recommendation = mapOf("action" to "review_file"),
                 localOnlyRef = "mediastore:${file.mediaStoreId}",
             )
         }

@@ -131,7 +131,10 @@ data class ScannerFinding(
     val description: String? = null,
     val evidence: Map<String, Any?>? = null,
     val confidence: Double? = null,
-    val remediation: Map<String, Any?>? = null,
+    /** Canonical name (Appendix B.6): versioned suggested-action guidance.
+     *  Execution requests are the separate ScannerActionRequest concept;
+     *  a recommendation is never an applied fix. */
+    val recommendation: Map<String, Any?>? = null,
     val status: String = "open",
     val localOnlyRef: String? = null,
 )
@@ -150,3 +153,70 @@ data class ScannerSession(
 
 /** Outcome of one sync attempt against the backend scanner endpoints. */
 data class ScanSyncOutcome(val accepted: Int, val rejected: Int)
+
+// ---- Jobs & permission states (Phase 7 completion, Appendix B.6/B.7) -------
+
+/** Independent scan-job categories (B.7). Each runs and fails on its own. */
+enum class ScanJobKind(val wire: String) {
+    DEVICE_OVERVIEW("device_overview"),
+    APP_INVENTORY("app_inventory"),
+    PERMISSION_AUDIT("permission_audit"),
+    USAGE_ANALYSIS("usage_analysis"),
+    STORAGE_ANALYSIS("storage_analysis"),
+    SECURITY_CHECKS("security_checks");
+
+    companion object {
+        fun fromWire(wire: String?): ScanJobKind? = entries.firstOrNull { it.wire == wire }
+    }
+}
+
+/** B.6 job status vocabulary. */
+enum class ScanJobStatus(val wire: String) {
+    QUEUED("queued"), RUNNING("running"), COMPLETED("completed"),
+    PARTIAL("partial"), BLOCKED_BY_PERMISSION("blocked_by_permission"),
+    FAILED("failed"), CANCELLED("cancelled"), UNKNOWN("unknown");
+
+    companion object {
+        fun fromWire(wire: String?): ScanJobStatus = entries.firstOrNull { it.wire == wire } ?: UNKNOWN
+    }
+}
+
+data class ScannerJob(
+    val id: String,
+    val sessionId: String,
+    val kind: ScanJobKind,
+    val reportType: ScanReportType,
+    val status: ScanJobStatus,
+    val progressPercent: Int? = null,
+    val errorCode: String? = null,
+    val updatedAtEpochMs: Long = 0L,
+)
+
+/**
+ * Persisted OS-permission state for one collection area (B.6
+ * ScannerPermissionState). [state] vocabulary: `available`, `limited`,
+ * `permission_required`, `unavailable`, `unknown`. This is a record
+ * of the last observed state only — collectors re-check the real OS
+ * permission on every execution and never trust this cache.
+ */
+data class ScannerPermissionState(
+    val area: String,
+    val state: String,
+    val reason: String? = null,
+    val observedAtEpochMs: Long = 0L,
+)
+
+/**
+ * LOCAL-ONLY snapshot persisted next to a session for the Scanner UI
+ * (device/apps/volumes detail). Stored only in the on-device Room
+ * database; sync payloads are built exclusively from
+ * [ScannerSession.summary] and finding evidence aggregates.
+ */
+data class ScannerLocalSnapshot(
+    val device: DeviceSnapshot? = null,
+    val memory: MemorySnapshot? = null,
+    val volumes: List<VolumeSnapshot> = emptyList(),
+    val visibleApps: List<AppSummary> = emptyList(),
+    val maxDangerousGranted: Int? = null,
+    val coverages: List<ScanCoverage> = emptyList(),
+)

@@ -136,7 +136,7 @@ def finding_wire(finding: ScannerFinding) -> dict:
         "description": finding.description,
         "evidence": finding.evidence,
         "confidence": float(finding.confidence) if finding.confidence is not None else None,
-        "remediation": finding.remediation,
+        "recommendation": finding.recommendation,
         "status": finding.status,
         "created_at": _iso(finding.created_at),
         "updated_at": _iso(finding.updated_at),
@@ -247,13 +247,19 @@ class ScannerService:
         started_at = _parse_dt(data.get("started_at"), "started_at")
         completed_at = _parse_dt(data.get("completed_at"), "completed_at")
         uid = _uid(user_id)
-        device_id = None
-        if data.get("device_id"):
-            try:
-                device_id = _uid(data["device_id"])
-            except (ValueError, TypeError):
-                raise ValidationAppError("device_id must be a UUID.",
-                                         details=[{"field": "device_id", "value": str(data["device_id"])[:80]}])
+        # Phase 7 completion (architect decision): a session must belong
+        # to a valid registered device. Clients without authenticated
+        # device identity keep results locally (deferred sync) and
+        # never send null/fabricated ids.
+        if not data.get("device_id"):
+            raise ValidationAppError(
+                "device_id is required and must reference a registered device.",
+                details=[{"field": "device_id", "type": "missing"}])
+        try:
+            device_id = _uid(data["device_id"])
+        except (ValueError, TypeError):
+            raise ValidationAppError("device_id must be a UUID.",
+                                     details=[{"field": "device_id", "value": str(data["device_id"])[:80]}])
         async with self._factory() as session:
             if device_id is not None:
                 if await repository.get_owned_device(session, uid, device_id) is None:
@@ -315,9 +321,9 @@ class ScannerService:
         evidence = raw.get("evidence")
         if not _evidence_ok(evidence):
             return None
-        remediation = raw.get("remediation")
-        if remediation is not None and (not isinstance(remediation, dict)
-                                        or _canonical_size(remediation) > EVIDENCE_MAX_BYTES):
+        recommendation = raw.get("recommendation")
+        if recommendation is not None and (not isinstance(recommendation, dict)
+                                        or _canonical_size(recommendation) > EVIDENCE_MAX_BYTES):
             return None
         if raw.get("report_id"):
             try:
@@ -335,7 +341,7 @@ class ScannerService:
             "id": finding_id, "category": category, "severity": severity,
             "title": title, "description": description, "evidence": evidence,
             "confidence": float(confidence) if confidence is not None else None,
-            "remediation": remediation, "status": status,
+            "recommendation": recommendation, "status": status,
         }
 
     async def sync_session(self, user_id, session_id, data: dict) -> dict:

@@ -96,7 +96,7 @@ class ScannerFinding(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
     confidence: Mapped[float | None] = mapped_column(Numeric(4, 3), nullable=True)
-    remediation: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
+    recommendation: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False,

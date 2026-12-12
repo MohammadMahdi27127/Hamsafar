@@ -4,7 +4,7 @@ Canonical shapes: DATA_DICTIONARY §Scanner (architecture §47.4,
 Appendix B). Composite ownership FKs follow the locked (user_id, id)
 pattern: scanner_reports carries UQ(user_id, id); findings reference
 (user_id, report_id); device_id is a composite FK to
-devices(user_id, id). Summary/evidence/remediation are JSONB on
+devices(user_id, id). Summary/evidence/recommendation are JSONB on
 PostgreSQL (JSON variant on SQLite, matching Phases 2/5/6 migrations).
 
 Report status includes `partial` (Appendix B.6 job/session outcome for
@@ -72,7 +72,7 @@ def upgrade() -> None:
         sa.Column('description', sa.Text(), nullable=True),
         sa.Column('evidence', _JSON, nullable=True),
         sa.Column('confidence', sa.Numeric(4, 3), nullable=True),
-        sa.Column('remediation', _JSON, nullable=True),
+        sa.Column('recommendation', _JSON, nullable=True),
         sa.Column('status', sa.String(length=16), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),

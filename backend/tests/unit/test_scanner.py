@@ -61,6 +61,7 @@ def _good_finding(**overrides):
         "title": "Storage space is low",
         "evidence": {"free_percent": 7},
         "confidence": 0.95,
+        "recommendation": {"action": "review_large_files"},
     }
     finding.update(overrides)
     return finding
@@ -90,6 +91,15 @@ def test_create_session_validation_and_device_ownership(tmp_path):
         svc = ScannerService(factory)
         with pytest.raises(ValidationAppError):
             await svc.create_session(USER, {"report_type": "nonsense"})
+        # device_id is required (registered device); null/missing never accepted.
+        with pytest.raises(ValidationAppError):
+            await svc.create_session(USER, {"report_type": "hygiene"})
+        with pytest.raises(ValidationAppError):
+            await svc.create_session(USER, {"report_type": "hygiene", "device_id": None})
+        # partial is a valid session status (degraded scan, never completed).
+        partial = await svc.create_session(
+            USER, {"device_id": str(DEVICE), "report_type": "hygiene", "status": "partial"})
+        assert partial["status"] == "partial"
         with pytest.raises(ValidationAppError):
             await svc.create_session(USER, {"report_type": "hygiene", "status": "bogus"})
         with pytest.raises(NotFoundAppError):
@@ -108,7 +118,7 @@ def test_create_session_validation_and_device_ownership(tmp_path):
 def test_sync_accepts_valid_and_rejects_local_only_evidence(tmp_path):
     async def scenario(factory):
         svc = ScannerService(factory)
-        session = await svc.create_session(USER, {"report_type": "storage"})
+        session = await svc.create_session(USER, {"device_id": str(DEVICE), "report_type": "storage"})
         outcome = await svc.sync_session(USER, session["id"], {
             "status": "completed",
             "findings": [
@@ -128,6 +138,7 @@ def test_sync_accepts_valid_and_rejects_local_only_evidence(tmp_path):
         listed = await svc.list_findings(USER, report_id=session["id"])
         assert len(listed["items"]) == 1
         assert listed["items"][0]["evidence"] == {"free_percent": 7}
+        assert listed["items"][0]["recommendation"] == {"action": "review_large_files"}
 
     _run(tmp_path, scenario)
 
@@ -135,8 +146,8 @@ def test_sync_accepts_valid_and_rejects_local_only_evidence(tmp_path):
 def test_sync_upsert_by_client_id_and_cross_report_reuse(tmp_path):
     async def scenario(factory):
         svc = ScannerService(factory)
-        first = await svc.create_session(USER, {"report_type": "hygiene"})
-        second = await svc.create_session(USER, {"report_type": "hygiene"})
+        first = await svc.create_session(USER, {"device_id": str(DEVICE), "report_type": "hygiene"})
+        second = await svc.create_session(USER, {"device_id": str(DEVICE), "report_type": "hygiene"})
         finding_id = str(uuid.uuid4())
         outcome = await svc.sync_session(USER, first["id"],
                                          {"findings": [_good_finding(id=finding_id)]})
@@ -158,7 +169,7 @@ def test_sync_upsert_by_client_id_and_cross_report_reuse(tmp_path):
 def test_cross_user_access_is_not_found(tmp_path):
     async def scenario(factory):
         svc = ScannerService(factory)
-        session = await svc.create_session(USER, {"report_type": "hygiene"})
+        session = await svc.create_session(USER, {"device_id": str(DEVICE), "report_type": "hygiene"})
         await svc.sync_session(USER, session["id"], {"findings": [_good_finding()]})
         with pytest.raises(NotFoundAppError):
             await svc.get_session(OTHER, session["id"])
@@ -175,7 +186,7 @@ def test_cross_user_access_is_not_found(tmp_path):
 def test_create_session_idempotent_replay(tmp_path):
     async def scenario(factory):
         svc = ScannerService(factory)
-        body = {"report_type": "storage", "status": "queued"}
+        body = {"device_id": str(DEVICE), "report_type": "storage", "status": "queued"}
 
         async def producer(session):
             return 201, await svc.create_session(USER, body)
@@ -191,7 +202,7 @@ def test_create_session_idempotent_replay(tmp_path):
         with pytest.raises(ConflictAppError):
             await svc.run_idempotent(
                 USER, scope="scanner.sessions.create", key="key-1",
-                request_obj={"report_type": "hygiene"}, producer=producer)
+                request_obj={"device_id": str(DEVICE), "report_type": "hygiene"}, producer=producer)
 
     _run(tmp_path, scenario)
 
@@ -240,15 +251,15 @@ def test_scanner_endpoints_require_key_and_replay(tmp_path):
             lambda: {"user_id": USER})
         with TestClient(app, raise_server_exceptions=False) as client:
             missing = client.post("/api/v1/scanner/sessions",
-                                  json={"report_type": "hygiene"})
+                                  json={"device_id": str(DEVICE), "report_type": "hygiene"})
             assert missing.status_code == 422
             assert missing.json()["error"]["code"] == "VALIDATION_ERROR"
             created = client.post(
-                "/api/v1/scanner/sessions", json={"report_type": "hygiene"},
+                "/api/v1/scanner/sessions", json={"device_id": str(DEVICE), "report_type": "hygiene"},
                 headers={"Idempotency-Key": "http-key-1"})
             assert created.status_code == 201, created.text
             replay = client.post(
-                "/api/v1/scanner/sessions", json={"report_type": "hygiene"},
+                "/api/v1/scanner/sessions", json={"device_id": str(DEVICE), "report_type": "hygiene"},
                 headers={"Idempotency-Key": "http-key-1"})
             assert replay.json()["id"] == created.json()["id"]
             sid = created.json()["id"]
@@ -262,3 +273,44 @@ def test_scanner_endpoints_require_key_and_replay(tmp_path):
             assert len(listing.json()["items"]) == 1
 
     _run(tmp_path, scenario)
+
+
+# -- contract consistency (Android/Backend/DATA_DICTIONARY/OPENAPI) --------------
+
+def test_scanner_contract_consistency():
+    """Canonical Scanner vocabulary must agree across the ratified
+    contracts and the backend constants (partial status, required
+    device_id, recommendation field name)."""
+    from pathlib import Path
+
+    import yaml
+
+    from app.db.models.scanner import (
+        FINDING_SEVERITIES,
+        REPORT_STATUSES,
+        REPORT_TYPES,
+    )
+
+    root = Path(__file__).resolve().parents[3]
+    spec = yaml.safe_load(
+        (root / "docs/architecture/contracts/OPENAPI.yaml").read_text(encoding="utf-8"))
+    schemas = spec["components"]["schemas"]
+    for schema_name in ("ScannerSessionCreate", "ScannerSession"):
+        enum = schemas[schema_name]["properties"]["status"]["enum"]
+        assert enum == list(REPORT_STATUSES), schema_name
+    assert schemas["ScannerSessionCreate"]["required"] == ["device_id", "report_type"]
+    finding_props = schemas["ScannerFinding"]["properties"]
+    assert "recommendation" in finding_props
+    assert "remediation" not in finding_props
+    assert finding_props["severity"]["enum"] == list(FINDING_SEVERITIES)
+
+    dictionary = (root / "docs/architecture/contracts/DATA_DICTIONARY.md").read_text(encoding="utf-8")
+    reports_section = dictionary.split("### scanner_reports")[1].split("###")[0]
+    findings_section = dictionary.split("### scanner_findings")[1].split("###")[0]
+    for status in REPORT_STATUSES:
+        assert status in reports_section
+    for report_type in REPORT_TYPES:
+        assert report_type in reports_section
+    assert "device_id UUID NN" in reports_section
+    assert "recommendation JSONB" in findings_section
+    assert "remediation" not in findings_section

@@ -87,10 +87,10 @@ Invariant: a selected `calendar_id` must have a corresponding `calendar_sync_sta
 ## Scanner, storage, sync, operations
 
 ### scanner_reports
-`id UUID NN PK` · `user_id UUID NN FK` · `device_id UUID Y` composite FK · `report_type VARCHAR(32) NN` inventory/permissions/storage/hygiene · `status VARCHAR(16) NN` queued/running/completed/failed/cancelled · `summary JSONB Y` schema-versioned · `started_at, completed_at Y` · `created_at NN`
+`id UUID NN PK` · `user_id UUID NN FK` · `device_id UUID NN` composite FK (required: valid registered device) · `report_type VARCHAR(32) NN` inventory/permissions/storage/hygiene · `status VARCHAR(16) NN` queued/running/completed/partial/failed/cancelled (`partial` = degraded/incomplete scan, Appendix B.6 — never reported as completed) · `summary JSONB Y` schema-versioned · `started_at, completed_at Y` · `created_at NN`
 
 ### scanner_findings
-`id UUID NN PK` · `user_id, report_id UUID NN` composite FK · `category VARCHAR(32) NN` · `severity VARCHAR(16) NN` info/low/medium/high/critical · `title VARCHAR(240) NN` · `description TEXT Y` · `evidence JSONB Y` minimal/redacted · `confidence NUMERIC(4,3) Y` · `remediation JSONB Y` versioned · `status VARCHAR(16) NN` open/acknowledged/resolved/dismissed · `created_at, updated_at NN`
+`id UUID NN PK` · `user_id, report_id UUID NN` composite FK · `category VARCHAR(32) NN` · `severity VARCHAR(16) NN` info/low/medium/high/critical · `title VARCHAR(240) NN` · `description TEXT Y` · `evidence JSONB Y` minimal/redacted · `confidence NUMERIC(4,3) Y` · `recommendation JSONB Y` versioned suggested-action guidance (canonical name per Appendix B.6 ScannerFinding; execution requests are the separate ScannerActionRequest concept) · `status VARCHAR(16) NN` open/acknowledged/resolved/dismissed · `created_at, updated_at NN`
 
 ### storage_quotas
 `user_id UUID NN PK FK→users` · `quota_bytes BIGINT NN` default 5,368,709,120 (5 GiB, LOCKED) · `used_bytes, reserved_bytes BIGINT NN ≥0`, sum ≤ quota · `updated_at NN`

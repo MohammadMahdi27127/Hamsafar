@@ -236,12 +236,18 @@ interface SyncOutboxDao {
         LocalSyncConflictEntity::class,
         AppliedChangeEntity::class,
         SyncCursorEntity::class,
+        ScannerSessionEntity::class,
+        ScannerJobEntity::class,
+        ScannerFindingEntity::class,
+        ScannerPermissionStateEntity::class,
+        ScannerOutboxEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun plannerTasks(): PlannerTaskDao
+    abstract fun scannerDao(): ScannerDao
     abstract fun planningProposals(): PlanningProposalDao
     abstract fun syncOutbox(): SyncOutboxDao
 }

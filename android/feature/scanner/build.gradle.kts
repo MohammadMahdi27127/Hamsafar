@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.compose)
 }
 
 android {
@@ -18,10 +19,25 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    buildFeatures {
+        compose = true
+    }
 }
 
 dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:tool-api"))
     implementation(project(":core:network"))
+    // Room-backed local store (entities/DAO/migration in :core:database)
+    // and WorkManager jobs (Phase 7 completion).
+    implementation(project(":core:database"))
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.work.runtime.ktx)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.material3)
+
+    testImplementation(libs.junit)
+    // JVM org.json: android.jar's org.json is stubbed in unit tests.
+    testImplementation(libs.org.json)
 }

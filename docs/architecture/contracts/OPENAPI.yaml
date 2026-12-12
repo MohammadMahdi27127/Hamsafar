@@ -1033,7 +1033,7 @@ components:
       properties:
         device_id: { $ref: '#/components/schemas/Uuid' }
         report_type: { type: string, enum: [inventory, permissions, storage, hygiene] }
-        status: { type: string, enum: [queued, running, completed, failed, cancelled] }
+        status: { type: string, enum: [queued, running, completed, partial, failed, cancelled] }
         summary: { type: object }
         started_at: { type: ["string", "null"], format: date-time }
         completed_at: { type: ["string", "null"], format: date-time }
@@ -1043,7 +1043,7 @@ components:
         id: { $ref: '#/components/schemas/Uuid' }
         device_id: { type: ["string", "null"], format: uuid }
         report_type: { type: string }
-        status: { type: string, enum: [queued, running, completed, failed, cancelled] }
+        status: { type: string, enum: [queued, running, completed, partial, failed, cancelled] }
         summary: { type: ["object", "null"] }
     ScannerSessionPage:
       type: object
@@ -1067,6 +1067,7 @@ components:
         description: { type: ["string", "null"] }
         evidence: { type: ["object", "null"], description: minimal/redacted only }
         confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+        recommendation: { type: ["object", "null"], description: versioned suggested-action guidance (canonical per Appendix B.6; not an executed action) }
         status: { type: string, enum: [open, acknowledged, resolved, dismissed] }
     ScannerFindingPage:
       type: object
