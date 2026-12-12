@@ -1,6 +1,11 @@
 package app.hamsafar.android.feature.scanner
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Freshness window for [ScannerController]'s coalesced latest-record cache. */
+private const val LOAD_TTL_MS = 1_000L
 
 /**
  * Scanner UI state models (Phase 7 completion, B.12). Pure mappers
@@ -245,7 +250,29 @@ class ScannerController(private val store: ScannerLocalStore) {
         val pendingSyncCount: Int,
     )
 
+    // Section loads arrive concurrently (one produceState per section),
+    // but all of them read the SAME latest record. Coalesce them:
+    // serialized loads under [loadMutex] with a short TTL cache, so one
+    // refresh cycle costs one set of store reads instead of seven.
+    // Staleness is bounded by the TTL (UI polls at a longer interval).
+    private val loadMutex = Mutex()
+    private var cachedLatest: Latest? = null
+    private var cachedAtMs: Long = 0L
+
     private suspend fun latest(): Latest {
+        loadMutex.withLock {
+            val cached = cachedLatest
+            if (cached != null && System.currentTimeMillis() - cachedAtMs < LOAD_TTL_MS) {
+                return cached
+            }
+            val loaded = loadLatest()
+            cachedLatest = loaded
+            cachedAtMs = System.currentTimeMillis()
+            return loaded
+        }
+    }
+
+    private suspend fun loadLatest(): Latest {
         val session = store.sessions()
             .maxByOrNull { it.startedAt ?: it.createdAt ?: "" }
         if (session == null) {

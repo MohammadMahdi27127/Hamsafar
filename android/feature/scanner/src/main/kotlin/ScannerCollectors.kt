@@ -32,7 +32,7 @@ fun interface InstalledAppsCollector {
     suspend fun collectPage(offset: Int, limit: Int): Pair<List<AppSummary>, ScanCoverage>
 }
 
-fun interface AppPermissionsCollector {
+interface AppPermissionsCollector {
     suspend fun collect(packageName: String): Pair<AppPermissionsSnapshot?, ScanCoverage>
     suspend fun collectForVisibleApps(apps: List<AppSummary>): List<AppPermissionsSnapshot>
 }
@@ -41,7 +41,7 @@ fun interface UsageStatsCollector {
     suspend fun collect(windowHours: Int): Pair<UsageSnapshot?, ScanCoverage>
 }
 
-fun interface MediaFilesCollector {
+interface MediaFilesCollector {
     suspend fun findLarge(minSizeBytes: Long, limit: Int): Pair<List<FileCandidate>, ScanCoverage>
     suspend fun findOld(olderThanEpochMs: Long, limit: Int): Pair<List<FileCandidate>, ScanCoverage>
 }

@@ -5,6 +5,8 @@ import app.hamsafar.android.core.network.ApiRequest
 import app.hamsafar.android.core.network.HamsafarApiTransport
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Local Scanner store boundary (Phase 7 completion, B.8/B.6).
@@ -70,6 +72,10 @@ class InMemoryScannerLocalStore(
     /** Account/device isolation key this instance is bound to. */
     val ownerKey: String,
 ) : ScannerLocalStore {
+    // Coroutine-safe mutual exclusion (`@Synchronized` is illegal on
+    // suspend functions): every operation runs under the same mutex,
+    // preserving the reference store's atomicity guarantees.
+    private val mutex = Mutex()
     private val sessionsById = LinkedHashMap<String, ScannerSession>()
     private val findingsBySession = LinkedHashMap<String, MutableList<ScannerFinding>>()
     private val jobsBySession = LinkedHashMap<String, MutableMap<String, ScannerJob>>()
@@ -77,77 +83,73 @@ class InMemoryScannerLocalStore(
     private val snapshotsBySession = LinkedHashMap<String, ScannerLocalSnapshot>()
     private val outbox = LinkedHashMap<String, PendingSync>()
 
-    @Synchronized
     override suspend fun saveSession(session: ScannerSession) {
-        sessionsById[session.id] = session
+        mutex.withLock { sessionsById[session.id] = session }
     }
 
-    @Synchronized
-    override suspend fun session(id: String): ScannerSession? = sessionsById[id]
+    override suspend fun session(id: String): ScannerSession? =
+        mutex.withLock { sessionsById[id] }
 
-    @Synchronized
-    override suspend fun sessions(): List<ScannerSession> = sessionsById.values.toList()
+    override suspend fun sessions(): List<ScannerSession> =
+        mutex.withLock { sessionsById.values.toList() }
 
-    @Synchronized
     override suspend fun saveFindings(findings: List<ScannerFinding>) {
-        // Replace-for-session (grouped by reportId): a resumed scan
-        // re-derives the same deterministic ids and replaces, never duplicates.
-        findings.groupBy { it.reportId }.forEach { (reportId, sessionFindings) ->
-            findingsBySession[reportId] = sessionFindings.toMutableList()
+        mutex.withLock {
+            // Replace-for-session (grouped by reportId): a resumed scan
+            // re-derives the same deterministic ids and replaces, never duplicates.
+            findings.groupBy { it.reportId }.forEach { (reportId, sessionFindings) ->
+                findingsBySession[reportId] = sessionFindings.toMutableList()
+            }
         }
     }
 
-    @Synchronized
     override suspend fun findingsFor(sessionId: String): List<ScannerFinding> =
-        findingsBySession[sessionId].orEmpty().toList()
+        mutex.withLock { findingsBySession[sessionId].orEmpty().toList() }
 
-    @Synchronized
     override suspend fun saveJobs(jobs: List<ScannerJob>) {
-        jobs.forEach { job ->
-            val byKind = jobsBySession.getOrPut(job.sessionId) { LinkedHashMap() }
-            byKind[job.kind.wire] = job
+        mutex.withLock {
+            jobs.forEach { job ->
+                val byKind = jobsBySession.getOrPut(job.sessionId) { LinkedHashMap() }
+                byKind[job.kind.wire] = job
+            }
         }
     }
 
-    @Synchronized
     override suspend fun jobsFor(sessionId: String): List<ScannerJob> =
-        jobsBySession[sessionId].orEmpty().values.toList()
+        mutex.withLock { jobsBySession[sessionId].orEmpty().values.toList() }
 
-    @Synchronized
     override suspend fun savePermissionStates(sessionId: String, states: List<ScannerPermissionState>) {
-        permissionStatesBySession[sessionId] = states
+        mutex.withLock { permissionStatesBySession[sessionId] = states }
     }
 
-    @Synchronized
     override suspend fun permissionStatesFor(sessionId: String): List<ScannerPermissionState> =
-        permissionStatesBySession[sessionId].orEmpty()
+        mutex.withLock { permissionStatesBySession[sessionId].orEmpty() }
 
-    @Synchronized
     override suspend fun saveLocalSnapshot(sessionId: String, snapshot: ScannerLocalSnapshot) {
-        snapshotsBySession[sessionId] = snapshot
+        mutex.withLock { snapshotsBySession[sessionId] = snapshot }
     }
 
-    @Synchronized
     override suspend fun localSnapshot(sessionId: String): ScannerLocalSnapshot? =
-        snapshotsBySession[sessionId]
+        mutex.withLock { snapshotsBySession[sessionId] }
 
-    @Synchronized
     override suspend fun enqueueSync(entry: PendingSync) {
-        // Idempotent: the same deterministic entry id is enqueued once.
-        if (entry.id !in outbox) outbox[entry.id] = entry
+        mutex.withLock {
+            // Idempotent: the same deterministic entry id is enqueued once.
+            if (entry.id !in outbox) outbox[entry.id] = entry
+        }
     }
 
-    @Synchronized
-    override suspend fun pendingSyncs(): List<PendingSync> = outbox.values.toList()
+    override suspend fun pendingSyncs(): List<PendingSync> =
+        mutex.withLock { outbox.values.toList() }
 
-    @Synchronized
     override suspend fun removeSync(id: String) {
-        outbox.remove(id)
+        mutex.withLock { outbox.remove(id) }
     }
 
-    @Synchronized
     override suspend fun bumpSyncAttempt(id: String) {
-        outbox[id]?.let { outbox[id] = it.copy(attempts = it.attempts + 1) }
+        mutex.withLock {
+            outbox[id]?.let { outbox[id] = it.copy(attempts = it.attempts + 1) }
+        }
     }
 }
 

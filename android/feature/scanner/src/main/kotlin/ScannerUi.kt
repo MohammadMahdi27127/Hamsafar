@@ -104,8 +104,9 @@ fun ScannerScreen(
         }
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
             when (selected) {
-                ScannerSection.OVERVIEW -> SectionView(overview) { ui ->
-                    OverviewContent(ui, onRunScan, onCancelScan)
+                ScannerSection.OVERVIEW -> Column {
+                    SectionView(overview) { ui -> OverviewContent(ui) }
+                    ScanControls(overview, onRunScan, onCancelScan)
                 }
                 ScannerSection.DEVICE -> SectionView(device) { ui -> DeviceContent(ui) }
                 ScannerSection.APPS -> SectionView(apps) { ui -> AppsContent(ui) }
@@ -172,11 +173,7 @@ private fun <T> SectionView(
 }
 
 @Composable
-private fun OverviewContent(
-    ui: OverviewUi,
-    onRunScan: (ScanReportType) -> Unit,
-    onCancelScan: () -> Unit,
-) {
+private fun OverviewContent(ui: OverviewUi) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Status: ${ui.status.wire}")
         Text("Report type: ${ui.reportType.wire}")
@@ -202,6 +199,25 @@ private fun OverviewContent(
                 "No device identity yet — results are stored on this device only and will sync after registration."
             }
         )
+    }
+}
+
+/**
+ * Scan start/cancel controls at screen level (not inside the Content
+ * state): they must be reachable in EVERY overview state — above all
+ * the Empty first-run state ("No scan yet"), where no OverviewContent
+ * exists to host them. Cancel is shown only while a Content overview
+ * reports a RUNNING session. Both actions delegate to the existing
+ * enqueue/cancel flows wired by the host (WorkManager).
+ */
+@Composable
+private fun ScanControls(
+    overview: ScannerSectionState<OverviewUi>,
+    onRunScan: (ScanReportType) -> Unit,
+    onCancelScan: () -> Unit,
+) {
+    if (overview is ScannerSectionState.Loading) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { onRunScan(ScanReportType.INVENTORY) }) { Text("Run inventory scan") }
             Button(onClick = { onRunScan(ScanReportType.PERMISSIONS) }) { Text("Run permissions scan") }
@@ -210,7 +226,8 @@ private fun OverviewContent(
             Button(onClick = { onRunScan(ScanReportType.STORAGE) }) { Text("Run storage scan") }
             Button(onClick = { onRunScan(ScanReportType.HYGIENE) }) { Text("Run hygiene scan") }
         }
-        if (ui.status == ScanStatus.RUNNING) {
+        val isRunning = (overview as? ScannerSectionState.Content)?.value?.status == ScanStatus.RUNNING
+        if (isRunning) {
             Button(onClick = onCancelScan) { Text("Cancel running scan") }
         }
     }

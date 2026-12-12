@@ -74,10 +74,10 @@ class ScannerScanWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val ownerKey = inputData.getString(KEY_OWNER_KEY) ?: return Result.failure()
-        val sessionId = inputData.getString(KEY_SESSION_ID) ?: return Result.failure()
+        val ownerKey = inputData.getString(ScannerScheduler.KEY_OWNER_KEY) ?: return Result.failure()
+        val sessionId = inputData.getString(ScannerScheduler.KEY_SESSION_ID) ?: return Result.failure()
         val reportType = ScanReportType.entries.firstOrNull {
-            it.wire == inputData.getString(KEY_REPORT_TYPE)
+            it.wire == inputData.getString(ScannerScheduler.KEY_REPORT_TYPE)
         } ?: return Result.failure()
 
         val store = dependencies.storeFactory(ownerKey)
@@ -89,7 +89,7 @@ class ScannerScanWorker(
                 sessionId = sessionId,
                 onProgress = { progress ->
                     setProgressAsync(
-                        Data.Builder().putInt(KEY_PROGRESS_PERCENT, progress).build()
+                        Data.Builder().putInt(ScannerScheduler.KEY_PROGRESS_PERCENT, progress).build()
                     )
                 },
                 isCancelled = { isStopped },
@@ -99,6 +99,11 @@ class ScannerScanWorker(
             // for recovery (interruptedSessions -> re-enqueue). Never
             // swallow coroutine cancellation.
             throw e
+        } catch (e: Exception) {
+            // Unexpected failure outside per-step collector handling:
+            // retry bounded by backoff policy, never crash the worker
+            // silently into an inconsistent state.
+            return if (runAttemptCount < MAX_SCAN_ATTEMPTS) Result.retry() else Result.failure()
         }
         return when {
             session.status == ScanStatus.FAILED && runAttemptCount < MAX_SCAN_ATTEMPTS ->
@@ -119,11 +124,18 @@ class ScannerSyncWorker(
 
     override suspend fun doWork(): Result {
         if (dependencies.transport == null) return Result.success()
-        val ownerKey = inputData.getString(KEY_OWNER_KEY) ?: return Result.failure()
+        val ownerKey = inputData.getString(ScannerScheduler.KEY_OWNER_KEY) ?: return Result.failure()
         val store = dependencies.storeFactory(ownerKey)
         val collectors = dependencies.collectorsFactory(applicationContext)
         val repository = dependencies.repository(store, collectors)
-        repository.flushSync()
+        try {
+            repository.flushSync()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Outbox entries remain persisted; retry within the bound.
+            return if (runAttemptCount >= MAX_SYNC_ATTEMPTS) Result.success() else Result.retry()
+        }
         val remaining = store.pendingSyncs()
         return if (remaining.isEmpty() || runAttemptCount >= MAX_SYNC_ATTEMPTS) {
             Result.success()

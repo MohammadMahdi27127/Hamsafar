@@ -105,7 +105,7 @@ object ScannerFindingFactory {
         }
 
         bundle.oldFiles.filter { nowEpochMs - it.modifiedAtEpochMs >= OLD_FILE_MS }.forEach { file ->
-            val ageYears = ((nowEpochMs - it.modifiedAtEpochMs) / OLD_FILE_MS).toInt()
+            val ageYears = ((nowEpochMs - file.modifiedAtEpochMs) / OLD_FILE_MS).toInt()
             out += ScannerFinding(
                 id = idFactory(), reportId = reportId,
                 category = "old_file",

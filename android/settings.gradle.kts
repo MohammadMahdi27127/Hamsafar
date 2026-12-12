@@ -10,6 +10,17 @@ pluginManagement {
     }
 }
 
+// Central dependency repositories for all modules. FAIL_ON_PROJECT_REPOS
+// keeps modules from declaring their own repositories (none do), so
+// resolution is governed solely from here.
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
 rootProject.name = "Hamsafar"
 include(
     ":app",

@@ -8,6 +8,8 @@ import app.hamsafar.android.core.database.ScannerOutboxEntity
 import app.hamsafar.android.core.database.ScannerPermissionStateEntity
 import app.hamsafar.android.core.database.ScannerSessionEntity
 import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Room-backed [ScannerLocalStore] (Phase 7 completion; entities and
@@ -19,10 +21,14 @@ import java.time.Instant
  * to [ownerKey] (account isolation); the store instance itself is
  * bound to one account at construction.
  *
- * Blocking DAO calls run inside the suspending contract — callers
- * must invoke off the main thread (WorkManager / repository scope),
- * following the Planner store adapter precedent. No destructive
- * migration fallback is used anywhere.
+ * Threading: the DAO methods are blocking Room calls, so every
+ * operation is dispatched to [Dispatchers.IO] here, at the store
+ * boundary. Callers (Compose `produceState` on the main thread,
+ * WorkManager workers, repository) may therefore invoke the
+ * suspending contract from any dispatcher — Room's main-thread
+ * guard is never tripped and no `allowMainThreadQueries()` is used.
+ * Multi-step operations (read-then-write, transactional replaces)
+ * stay inside a single IO block to preserve their atomicity.
  */
 class RoomScannerLocalStore(
     private val database: HamsafarDatabase,
@@ -33,117 +39,135 @@ class RoomScannerLocalStore(
 
     private val dao get() = database.scannerDao()
 
+    private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+
     override suspend fun saveSession(session: ScannerSession) {
-        val existing = dao.getSession(ownerKey, session.id)
-        dao.upsertSession(
-            ScannerSessionEntity(
-                ownerKey = ownerKey,
-                id = session.id,
-                deviceId = session.deviceId,
-                reportType = session.reportType.wire,
-                status = session.status.wire,
-                summaryJson = session.summary?.let { ScannerJson.toJsonObject(it).toString() },
-                startedAtEpochMs = session.startedAt?.let { parseIsoOrNull(it) },
-                completedAtEpochMs = session.completedAt?.let { parseIsoOrNull(it) },
-                createdAtEpochMs = session.createdAt?.let { parseIsoOrNull(it) }
-                    ?: existing?.createdAtEpochMs
-                    ?: clock.nowEpochMs(),
-                // The local snapshot is saved separately; a plain
-                // session upsert must never wipe it.
-                localSnapshotJson = existing?.localSnapshotJson,
+        io {
+            val existing = dao.getSession(ownerKey, session.id)
+            dao.upsertSession(
+                ScannerSessionEntity(
+                    ownerKey = ownerKey,
+                    id = session.id,
+                    deviceId = session.deviceId,
+                    reportType = session.reportType.wire,
+                    status = session.status.wire,
+                    summaryJson = session.summary?.let { ScannerJson.toJsonObject(it).toString() },
+                    startedAtEpochMs = session.startedAt?.let { parseIsoOrNull(it) },
+                    completedAtEpochMs = session.completedAt?.let { parseIsoOrNull(it) },
+                    createdAtEpochMs = session.createdAt?.let { parseIsoOrNull(it) }
+                        ?: existing?.createdAtEpochMs
+                        ?: clock.nowEpochMs(),
+                    // The local snapshot is saved separately; a plain
+                    // session upsert must never wipe it.
+                    localSnapshotJson = existing?.localSnapshotJson,
+                )
             )
-        )
+        }
     }
 
     override suspend fun session(id: String): ScannerSession? =
-        dao.getSession(ownerKey, id)?.toModel()
+        io { dao.getSession(ownerKey, id)?.toModel() }
 
     override suspend fun sessions(): List<ScannerSession> =
-        dao.sessionsForOwner(ownerKey).map { it.toModel() }
+        io { dao.sessionsForOwner(ownerKey).map { it.toModel() } }
 
     override suspend fun saveFindings(findings: List<ScannerFinding>) {
-        findings.groupBy { it.reportId }.forEach { (sessionId, sessionFindings) ->
-            dao.replaceFindings(ownerKey, sessionId, sessionFindings.map { it.toEntity() })
+        io {
+            findings.groupBy { it.reportId }.forEach { (sessionId, sessionFindings) ->
+                dao.replaceFindings(ownerKey, sessionId, sessionFindings.map { it.toEntity() })
+            }
         }
     }
 
     override suspend fun findingsFor(sessionId: String): List<ScannerFinding> =
-        dao.findingsFor(ownerKey, sessionId).map { it.toModel() }
+        io { dao.findingsFor(ownerKey, sessionId).map { it.toModel() } }
 
     override suspend fun saveJobs(jobs: List<ScannerJob>) {
         if (jobs.isEmpty()) return
-        dao.upsertJobs(jobs.map { it.toEntity() })
+        io { dao.upsertJobs(jobs.map { it.toEntity() }) }
     }
 
     override suspend fun jobsFor(sessionId: String): List<ScannerJob> =
-        dao.jobsFor(ownerKey, sessionId).mapNotNull { it.toModel() }
+        io { dao.jobsFor(ownerKey, sessionId).mapNotNull { it.toModel() } }
 
     override suspend fun savePermissionStates(sessionId: String, states: List<ScannerPermissionState>) {
-        dao.replacePermissionStates(
-            ownerKey, sessionId,
-            states.map { state ->
-                ScannerPermissionStateEntity(
-                    id = "$sessionId|${state.area}",
-                    ownerKey = ownerKey,
-                    sessionId = sessionId,
-                    area = state.area,
-                    state = state.state,
-                    reason = state.reason,
-                    observedAtEpochMs = state.observedAtEpochMs,
-                )
-            },
-        )
+        io {
+            dao.replacePermissionStates(
+                ownerKey, sessionId,
+                states.map { state ->
+                    ScannerPermissionStateEntity(
+                        id = "$sessionId|${state.area}",
+                        ownerKey = ownerKey,
+                        sessionId = sessionId,
+                        area = state.area,
+                        state = state.state,
+                        reason = state.reason,
+                        observedAtEpochMs = state.observedAtEpochMs,
+                    )
+                },
+            )
+        }
     }
 
     override suspend fun permissionStatesFor(sessionId: String): List<ScannerPermissionState> =
-        dao.permissionStatesFor(ownerKey, sessionId).map { entity ->
-            ScannerPermissionState(
-                area = entity.area, state = entity.state, reason = entity.reason,
-                observedAtEpochMs = entity.observedAtEpochMs,
-            )
+        io {
+            dao.permissionStatesFor(ownerKey, sessionId).map { entity ->
+                ScannerPermissionState(
+                    area = entity.area, state = entity.state, reason = entity.reason,
+                    observedAtEpochMs = entity.observedAtEpochMs,
+                )
+            }
         }
 
     override suspend fun saveLocalSnapshot(sessionId: String, snapshot: ScannerLocalSnapshot) {
-        val existing = dao.getSession(ownerKey, sessionId) ?: return
-        dao.upsertSession(existing.copy(localSnapshotJson = ScannerJson.snapshotToJson(snapshot)))
+        io {
+            val existing = dao.getSession(ownerKey, sessionId) ?: return@io
+            dao.upsertSession(existing.copy(localSnapshotJson = ScannerJson.snapshotToJson(snapshot)))
+        }
     }
 
     override suspend fun localSnapshot(sessionId: String): ScannerLocalSnapshot? =
-        dao.getSession(ownerKey, sessionId)?.localSnapshotJson?.let { ScannerJson.snapshotFromJson(it) }
+        io { dao.getSession(ownerKey, sessionId)?.localSnapshotJson?.let { ScannerJson.snapshotFromJson(it) } }
 
     override suspend fun enqueueSync(entry: PendingSync) {
-        // Idempotent: deterministic entry ids enqueue exactly once;
-        // the ABORT insert below is the backstop, never the mechanism.
-        if (dao.outboxById(ownerKey, entry.id) != null) return
-        dao.insertOutbox(
-            ScannerOutboxEntity(
-                id = entry.id,
-                ownerKey = ownerKey,
-                sessionId = entry.sessionId,
-                stage = entry.stage,
-                bodyJson = entry.bodyJson,
-                idempotencyKey = entry.idempotencyKey,
-                attemptCount = entry.attempts,
-                createdAtEpochMs = clock.nowEpochMs(),
+        io {
+            // Idempotent: deterministic entry ids enqueue exactly once;
+            // the ABORT insert below is the backstop, never the mechanism.
+            // Check + insert stay in one IO block so concurrent callers
+            // cannot both pass the check.
+            if (dao.outboxById(ownerKey, entry.id) != null) return@io
+            dao.insertOutbox(
+                ScannerOutboxEntity(
+                    id = entry.id,
+                    ownerKey = ownerKey,
+                    sessionId = entry.sessionId,
+                    stage = entry.stage,
+                    bodyJson = entry.bodyJson,
+                    idempotencyKey = entry.idempotencyKey,
+                    attemptCount = entry.attempts,
+                    createdAtEpochMs = clock.nowEpochMs(),
+                )
             )
-        )
+        }
     }
 
     override suspend fun pendingSyncs(): List<PendingSync> =
-        dao.outboxForOwner(ownerKey).map { entity ->
-            PendingSync(
-                id = entity.id, sessionId = entity.sessionId, stage = entity.stage,
-                bodyJson = entity.bodyJson, idempotencyKey = entity.idempotencyKey,
-                attempts = entity.attemptCount,
-            )
+        io {
+            dao.outboxForOwner(ownerKey).map { entity ->
+                PendingSync(
+                    id = entity.id, sessionId = entity.sessionId, stage = entity.stage,
+                    bodyJson = entity.bodyJson, idempotencyKey = entity.idempotencyKey,
+                    attempts = entity.attemptCount,
+                )
+            }
         }
 
     override suspend fun removeSync(id: String) {
-        dao.deleteOutbox(ownerKey, id)
+        io { dao.deleteOutbox(ownerKey, id) }
     }
 
     override suspend fun bumpSyncAttempt(id: String) {
-        dao.bumpAttempt(ownerKey, id)
+        io { dao.bumpAttempt(ownerKey, id) }
     }
 
     // ---- mapping ------------------------------------------------------------

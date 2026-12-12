@@ -137,7 +137,7 @@ class AndroidAppPermissionsCollector(private val context: Context) : AppPermissi
 
     private fun snapshotOf(pm: PackageManager, info: PackageInfo): AppPermissionsSnapshot {
         val requested = info.requestedPermissions?.toList().orEmpty()
-        val flags = info.requestPermissionsFlags ?: IntArray(0)
+        val flags = info.requestedPermissionsFlags ?: IntArray(0)
         var dangerousGranted = 0
         requested.forEachIndexed { index, permission ->
             val granted = index < flags.size && (flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
