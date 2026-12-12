@@ -128,7 +128,7 @@ class CentralAgent:
             if cancel_event.is_set() or run["status"] == "cancelled":
                 return run
             if _now() > deadline and run["status"] not in ("queued",):
-                await self._fail_run(run, "timed_out", "RUN_TIMEOUT", "timed_out")
+                await self._fail_run(run, "timed_out", "RUN_TIMEOUT", "run.failed")
                 return await self._must_get_run(run["id"], user_id)
             # --- context ---
             if run["status"] == "queued":
@@ -467,7 +467,7 @@ class CentralAgent:
         if message:
             fields["safe_error_message"] = message[:500]
         try:
-            return await self._transition(run, target, event_type, {"error_code": error_code}, fields=fields)
+            return await self._transition(run, target, event_type, {"error_code": error_code, "status": target}, fields=fields)
         except Exception:
             logger.warning("run_fail_transition_failed run=%s from=%s to=%s", run["id"], run["status"], target)
             return await self._must_get_run(run["id"], run["user_id"])
@@ -519,7 +519,7 @@ def build_central_agent(*, repository, provider, registry: ToolRegistry,
     from app.db.repositories.agent_repository import SqlAlchemyGrantChecker
     from app.providers.gateway import ProviderGateway
 
-    gateway = ProviderGateway(provider, timeout_seconds=provider_timeout_seconds)
+    gateway = ProviderGateway(provider, timeout_seconds=max(60.0, float(provider_timeout_seconds)))
     checker = grant_checker
     if checker is None and hasattr(repository, "has_standing_grant"):
         checker = SqlAlchemyGrantChecker(repository)

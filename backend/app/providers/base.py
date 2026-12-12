@@ -99,7 +99,8 @@ class ProviderResponse:
 @runtime_checkable
 class AIProvider(Protocol):
     """Provider interface. Implementations: MockProvider (tests/local),
-    ArvanProvider (isolated, not configured until B-04 resolves)."""
+    ArvanProvider (OpenAI-compatible Chat Completions; configured via
+    server env AI_BASE_URL/AI_API_KEY/AI_MODEL, B-04 confirmed)."""
 
     name: str
 

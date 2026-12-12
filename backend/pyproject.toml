@@ -19,6 +19,7 @@ dependencies = [
   "sqlalchemy",  # asyncio requires greenlet at runtime (app/db/session.py)
   "greenlet",
   "alembic",
+  "tzdata",  # IANA database on Windows (no system zoneinfo database)
 ]
 
 [project.optional-dependencies]

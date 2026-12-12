@@ -627,3 +627,24 @@ def test_api_run_events_sse(tmp_path):
             assert missing.status_code == 404
     finally:
         asyncio.run(components["engine"].dispose())
+
+
+def test_run_timeout_emits_canonical_run_failed_event(tmp_path):
+    """Audit regression: timeout terminal event must be in the closed SSE
+    set (run.failed with status=timed_out), never a bare 'timed_out'."""
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="late")])
+        agent = c["orchestrator"]
+        agent._run_timeout = -1  # deadline already passed (test-only)
+        run = await agent.start_run(user_id=USER, user_text="slow")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "timed_out"
+        assert finished["error_code"] == "RUN_TIMEOUT"
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        types = [e["event_type"] for e in events]
+        assert "timed_out" not in types
+        failed = [e for e in events if e["event_type"] == "run.failed"]
+        assert failed and failed[-1]["payload"]["status"] == "timed_out"
+        return c
+    _scenario(tmp_path, scenario)

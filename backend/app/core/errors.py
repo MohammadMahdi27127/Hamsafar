@@ -52,8 +52,15 @@ class NotFoundAppError(AppError):
 
 
 class ConflictAppError(AppError):
-    def __init__(self, message="Conflict.", details=None):
-        super().__init__(code="CONFLICT", status_code=409, message=message, details=details)
+    def __init__(self, message="Conflict.", details=None, code="CONFLICT"):
+        super().__init__(code=code, status_code=409, message=message, details=details)
+
+
+class PreconditionFailedError(AppError):
+    """412 — expected_version/If-Match mismatch (OPENAPI PreconditionFailed)."""
+
+    def __init__(self, message="Precondition failed.", details=None):
+        super().__init__(code="PRECONDITION_FAILED", status_code=412, message=message, details=details)
 
 
 class DependencyUnavailableError(AppError):

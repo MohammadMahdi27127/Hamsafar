@@ -34,10 +34,31 @@ class Settings:
     database_url: str | None = field(default_factory=lambda: _env("DATABASE_URL"))
     database_echo: bool = field(default_factory=lambda: (_env("DATABASE_ECHO", "false") or "false").lower() in {"1", "true", "yes"})
     db_health_timeout_seconds: float = field(default_factory=lambda: float(_env("HAMSAFAR_DB_HEALTH_TIMEOUT_SECONDS", "5") or "5"))
+    # AI provider (Arvan Cloud AI, OpenAI-compatible Chat Completions).
+    # Values come only from the server environment (AI_BASE_URL / AI_API_KEY /
+    # AI_MODEL per architecture §6); the key stays server-side only and is
+    # excluded from reprs — never log it, never send it to clients/Android.
+    ai_base_url: str | None = field(default_factory=lambda: _env("AI_BASE_URL"))
+    ai_model: str | None = field(default_factory=lambda: _env("AI_MODEL"))
+    ai_api_key: str | None = field(default=None, repr=False)
+    ai_timeout_seconds: float = field(default_factory=lambda: float(_env("AI_TIMEOUT_SECONDS", "60") or "60"))
+    ai_max_retries: int = field(default_factory=lambda: int(_env("AI_MAX_RETRIES", "2") or "2"))
+    ai_native_tool_calling_enabled: bool = field(
+        default_factory=lambda: (_env("AI_NATIVE_TOOL_CALLING_ENABLED", "false") or "false").lower() in {"1", "true", "yes"}
+    )
+
+    def __post_init__(self) -> None:
+        # frozen dataclass: set via object.__setattr__ during construction only.
+        if self.ai_api_key is None:
+            object.__setattr__(self, "ai_api_key", _env("AI_API_KEY"))
 
     @property
     def database_configured(self) -> bool:
         return bool(self.database_url)
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self.ai_base_url and self.ai_model and self.ai_api_key)
 
     def validate_for_startup(self) -> None:
         if self.log_level not in ALLOWED_LOG_LEVELS:
@@ -58,4 +79,10 @@ REQUIRED_ENVIRONMENT_VARIABLES = {
     "DATABASE_URL": "PostgreSQL SQLAlchemy URL (driver TBD with B-01, e.g. postgresql+asyncpg://...).",
     "HAMSAFAR_ENV": "local|production (production requires DATABASE_URL).",
     "LOG_LEVEL": "DEBUG|INFO|WARNING|ERROR|CRITICAL.",
+    "AI_BASE_URL": "Arvan Chat Completions base URL (server env only; confirmed https://api.arvancloudai.ir/v1).",
+    "AI_MODEL": "Arvan model identifier (server env only; confirmed Gemini-2.5-Flash).",
+    "AI_API_KEY": "SECRET: Arvan API key, server environment only — never commit/log/Android.",
+    "AI_TIMEOUT_SECONDS": "Provider request timeout, minimum 60 (default 60).",
+    "AI_MAX_RETRIES": "Bounded retries for 429/5xx/network failures (default 2).",
+    "AI_NATIVE_TOOL_CALLING_ENABLED": "false until Arvan tool calling is verified (default false).",
 }

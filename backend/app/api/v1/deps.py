@@ -20,4 +20,31 @@ def get_agent_components(request: Request) -> dict:
     return components
 
 
-__all__ = ["get_settings", "get_db_session", "get_agent_components"]
+def _service_from_state(request: Request, state_name: str, cls):
+    service = getattr(request.app.state, state_name, None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    service = cls(runtime.session_factory)
+    setattr(request.app.state, state_name, service)
+    return service
+
+
+def get_planner_service(request: Request):
+    """Phase 5 PlannerService; DI-overridable in tests, else built from
+    the configured DB runtime. Absent DB -> safe 503."""
+    from app.domains.planner.service import PlannerService
+    return _service_from_state(request, "planner_service", PlannerService)
+
+
+def get_sync_service(request: Request):
+    """Phase 5 SyncService; same wiring rule as the planner service."""
+    from app.domains.planner.sync_service import SyncService
+    return _service_from_state(request, "sync_service", SyncService)
+
+
+__all__ = ["get_settings", "get_db_session", "get_agent_components",
+           "get_planner_service", "get_sync_service"]

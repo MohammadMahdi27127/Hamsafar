@@ -21,9 +21,9 @@ app/
     v1/router.py     /api/v1 mount (domain routers land with contracts C-02)
   db/                base.py (DeclarativeBase, no models yet) ·
                      session.py (async engine/session_scope/ping)
-  domains/           identity · conversation · planner · memory · calendar ·
-                     scanner · storage · analytics — service/repository
-                     boundaries only, no business logic
+  domains/           identity · conversation · planner (Phase 5: proposals,
+                     tasks, reminders, sync) · memory · calendar ·
+                     scanner · storage · analytics
   agent/             single Central Agent component boundaries (no logic)
   providers/         provider-neutral boundary + arvan/ stubs (not connected)
   workers/           Celery boundary (broker not configured; B-02 blocked)
@@ -60,4 +60,6 @@ python -m pytest -q                      # foundation unit tests (fake DB, no se
   token strategy is approved, B-12/C-10).
 - DB: `session_scope` commits on success / rolls back on error; engine
   creation opens no connection; nothing connects at import time.
-- No migrations, tables, microservices, or external connections in this stage.
+- Migrations: Alembic baseline `0001_initial_schema` (Phase 4 agent +
+  Phase 5 planner/sync tables) — see `migrations/README.md`. `create_all`
+  is test-only, never a production substitute.

@@ -1,8 +1,9 @@
 """ORM models package.
 
 Phase 4 imports the Agent Runtime subset models so ``Base.metadata`` is
-populated for test ``create_all`` and future migrations. No migration is
-created in Phase 4.
+populated for test ``create_all`` and future migrations. Phase 5 adds
+Planner/Sync models; the approved migration strategy is Alembic
+(``migrations/``) — ``create_all`` remains test-only.
 """
 from app.db.models.agent import (  # noqa: F401
     AgentRun,
@@ -16,6 +17,16 @@ from app.db.models.agent import (  # noqa: F401
     ToolInvocation,
     User,
 )
+from app.db.models.planner import (  # noqa: F401
+    IdempotencyRecord,
+    PlanningProposal,
+    PlanningProposalItem,
+    SyncChange,
+    SyncConflict,
+    SyncOperation,
+    Task,
+    TaskReminder,
+)
 
 __all__ = [
     "AgentRun",
@@ -23,7 +34,15 @@ __all__ = [
     "Conversation",
     "ConversationMessage",
     "Device",
+    "IdempotencyRecord",
     "PendingConfirmation",
+    "PlanningProposal",
+    "PlanningProposalItem",
+    "SyncChange",
+    "SyncConflict",
+    "SyncOperation",
+    "Task",
+    "TaskReminder",
     "ToolExecutionAttempt",
     "ToolGrant",
     "ToolInvocation",

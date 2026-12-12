@@ -1,0 +1,318 @@
+"""Arvan adapter tests — fully mocked HTTP (httpx.MockTransport).
+
+No live Arvan connectivity is exercised here. A fake key
+("test-key-not-real") proves header wiring and that the key never leaks
+into exceptions, reprs, or Settings repr.
+"""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from app.core.config import Settings
+from app.providers.arvan.client import ArvanProvider, provider_from_settings
+from app.providers.base import (
+    PROVIDER_NOT_CONFIGURED,
+    ProviderProtocolError,
+    ProviderRequest,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+)
+from app.providers.gateway import ProviderGateway
+
+BASE = "https://api.arvancloudai.ir/v1"
+MODEL = "Gemini-2.5-Flash"
+KEY = "test-key-not-real"
+
+
+def _provider(handler, *, sleep=None, **over):
+    kwargs = dict(
+        base_url=BASE, api_key=KEY, model=MODEL,
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        sleep=sleep,
+    )
+    kwargs.update(over)
+    return ArvanProvider(**kwargs)
+
+
+def _text_body(text="hello from arvan"):
+    return {"choices": [{"message": {"role": "assistant", "content": text}}],
+            "usage": {"total_tokens": 7}}
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_unconfigured_fails_closed_without_network():
+    async def scenario():
+        provider = ArvanProvider()
+        assert not provider.configured
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await provider.complete(ProviderRequest())
+        assert exc.value.code == PROVIDER_NOT_CONFIGURED
+        assert exc.value.retryable is False
+        # partial config is also unconfigured
+        with pytest.raises(ProviderUnavailableError):
+            await ArvanProvider(base_url=BASE, model=MODEL).complete(ProviderRequest())
+        chunks = []
+        try:
+            async for chunk in provider.stream(ProviderRequest()):
+                chunks.append(chunk)
+        except ProviderUnavailableError as exc2:
+            assert exc2.code == PROVIDER_NOT_CONFIGURED
+        assert chunks == []
+    _run(scenario())
+
+
+def test_complete_text_request_shape_and_headers():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("Authorization")
+        seen["ctype"] = request.headers.get("Content-Type")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_text_body())
+
+    async def scenario():
+        provider = _provider(handler)
+        response = await provider.complete(ProviderRequest(
+            messages=[{"role": "system", "content": "be brief"},
+                      {"role": "user", "content": "hi"}],
+            tools=[{"tool_name": "echo", "tool_version": "1", "input_schema": {"type": "object"}}],
+        ))
+        assert response.text == "hello from arvan"
+        assert response.model_ref == MODEL
+        assert response.usage == {"total_tokens": 7}
+        assert seen["url"] == "https://api.arvancloudai.ir/v1/chat/completions"
+        assert seen["auth"] == f"Bearer {KEY}"
+        assert seen["ctype"] == "application/json"
+        assert seen["body"]["model"] == MODEL
+        assert seen["body"]["stream"] is False
+        assert seen["body"]["messages"][1]["content"] == "hi"
+        # native tool calling unverified upstream -> tools NOT sent by default
+        assert "tools" not in seen["body"]
+    _run(scenario())
+
+
+def test_complete_tool_call_parsing_when_enabled():
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["tools"][0]["function"]["name"] == "echo@1"
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "echo@1", "arguments": '{"text": "ping"}'}}]}}]})
+
+    async def scenario():
+        provider = _provider(handler, native_tool_calling=True)
+        response = await provider.complete(ProviderRequest(
+            messages=[{"role": "user", "content": "echo ping"}],
+            tools=[{"tool_name": "echo", "tool_version": "1", "description": "echo",
+                    "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}}}],
+        ))
+        assert response.primary_outcome() == "tool_calls"
+        call = response.tool_calls[0]
+        assert (call.tool_name, call.tool_version, call.arguments) == ("echo", "1", {"text": "ping"})
+    _run(scenario())
+
+
+def test_malformed_bodies_are_protocol_errors():
+    cases = [
+        httpx.Response(200, content=b"not json"),
+        httpx.Response(200, json={"choices": []}),
+        httpx.Response(200, json={"choices": [{"message": {"content": ""}}]}),
+        httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
+            {"function": {"name": "echo", "arguments": "{}"}}]}}]}),  # no @version
+        httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
+            {"function": {"name": "echo@1", "arguments": "not-json"}}]}}]}),
+    ]
+    for resp in cases:
+        def handler(request, _resp=resp):
+            return _resp
+
+        async def scenario():
+            with pytest.raises(ProviderProtocolError):
+                await _provider(handler).complete(ProviderRequest())
+        _run(scenario())
+
+
+def test_401_never_retried_and_key_not_leaked():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(401, json={"error": f"bad key {KEY}"})
+
+    async def scenario():
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await _provider(handler).complete(ProviderRequest())
+        assert exc.value.retryable is False
+        assert calls["n"] == 1
+        assert KEY not in str(exc.value)
+        assert KEY not in repr(_provider(handler))
+    _run(scenario())
+
+
+def test_429_honors_retry_after_then_succeeds():
+    calls = {"n": 0}
+    sleeps = []
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, json={"error": "slow down"})
+        return httpx.Response(200, json=_text_body("after wait"))
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    async def scenario():
+        response = await _provider(handler, sleep=fake_sleep).complete(ProviderRequest())
+        assert response.text == "after wait"
+        assert calls["n"] == 2
+        assert sleeps == [3.0]
+    _run(scenario())
+
+
+def test_429_exhausted_is_retryable():
+    def handler(request):
+        return httpx.Response(429, headers={"Retry-After": "0"})
+
+    async def scenario():
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await _provider(handler, max_retries=1).complete(ProviderRequest())
+        assert exc.value.retryable is True
+    _run(scenario())
+
+
+def test_5xx_backoff_then_success_and_exhaustion():
+    calls = {"n": 0}
+
+    def flaky(request):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(503, json={"error": "upstream"})
+        return httpx.Response(200, json=_text_body("recovered"))
+
+    async def scenario():
+        response = await _provider(flaky, max_retries=2).complete(ProviderRequest())
+        assert response.text == "recovered" and calls["n"] == 3
+
+        def always_500(request):
+            return httpx.Response(500)
+
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await _provider(always_500, max_retries=1).complete(ProviderRequest())
+        assert exc.value.retryable is True and "500" in str(exc.value)
+    _run(scenario())
+
+
+def test_other_4xx_is_protocol_error_not_retried():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(400, json={"error": "bad request"})
+
+    async def scenario():
+        with pytest.raises(ProviderProtocolError):
+            await _provider(handler).complete(ProviderRequest())
+        assert calls["n"] == 1
+    _run(scenario())
+
+
+def test_timeout_normalized_after_retries():
+    def handler(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    async def scenario():
+        with pytest.raises(ProviderTimeoutError) as exc:
+            await _provider(handler, max_retries=1).complete(ProviderRequest())
+        assert exc.value.retryable is True
+        assert KEY not in str(exc.value)
+    _run(scenario())
+
+
+def test_network_error_retryable():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    async def scenario():
+        with pytest.raises(ProviderUnavailableError) as exc:
+            await _provider(handler, max_retries=0).complete(ProviderRequest())
+        assert exc.value.retryable is True
+    _run(scenario())
+
+
+def test_stream_sse_parsing_until_done():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        lines = [
+            'data: {"choices":[{"delta":{"content":"Hel"}}]}',
+            ": keepalive comment",
+            'data: {"choices":[{"delta":{"content":"lo"}}]}',
+            "data: [DONE]",
+            'data: {"choices":[{"delta":{"content":"NEVER"}}]}',
+        ]
+        return httpx.Response(200, content="\n".join(lines), headers={"Content-Type": "text/event-stream"})
+
+    async def scenario():
+        provider = _provider(handler)
+        chunks = [c async for c in provider.stream(ProviderRequest(
+            messages=[{"role": "user", "content": "hi"}]))]
+        assert "".join(chunks) == "Hello"
+        assert seen["body"]["stream"] is True
+        # through the gateway as well
+        gateway = ProviderGateway(provider, timeout_seconds=60)
+        chunks = [c async for c in gateway.stream(ProviderRequest())]
+        assert "".join(chunks) == "Hello"
+    _run(scenario())
+
+
+def test_stream_malformed_data_is_protocol_error():
+    def handler(request):
+        return httpx.Response(200, content="data: {broken\n")
+
+    async def scenario():
+        with pytest.raises(ProviderProtocolError):
+            async for _ in _provider(handler).stream(ProviderRequest()):
+                pass
+    _run(scenario())
+
+
+def test_stream_401_not_retryable():
+    def handler(request):
+        return httpx.Response(401)
+
+    async def scenario():
+        with pytest.raises(ProviderUnavailableError) as exc:
+            async for _ in _provider(handler).stream(ProviderRequest()):
+                pass
+        assert exc.value.retryable is False
+    _run(scenario())
+
+
+def test_timeout_floor_is_60_seconds():
+    provider = _provider(lambda r: httpx.Response(200, json=_text_body()), timeout_seconds=5)
+    assert provider._timeout == 60.0
+
+
+def test_settings_env_and_key_redaction(monkeypatch):
+    monkeypatch.setenv("AI_BASE_URL", BASE)
+    monkeypatch.setenv("AI_MODEL", MODEL)
+    monkeypatch.setenv("AI_API_KEY", KEY)
+    settings = Settings(environment="test", database_url=None)
+    assert settings.ai_configured is True
+    assert KEY not in repr(settings)
+    provider = provider_from_settings(settings)
+    assert provider.configured and provider.model == MODEL
+    assert KEY not in repr(provider)
+    monkeypatch.delenv("AI_API_KEY")
+    settings2 = Settings(environment="test", database_url=None)
+    assert settings2.ai_configured is False
+    assert not provider_from_settings(settings2).configured

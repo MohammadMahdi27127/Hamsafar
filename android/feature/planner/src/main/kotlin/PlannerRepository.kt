@@ -1,0 +1,494 @@
+// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
+// No package declaration until the architect finalizes the namespace;
+// do not invent or reuse an old package name. See android/README.md.
+
+import java.util.UUID
+
+/**
+ * Planner repository: local-first writes, approval flow boundaries and
+ * the SYNC_CONTRACT push/pull coordinator.
+ *
+ * Rules enforced here (Phase 5 brief + SYNC_CONTRACT):
+ * - Tasks are NEVER created locally from a proposal; approval is a
+ *   server transaction (Task+Reminder atomically) whose response is
+ *   then applied to the local store. The approval Idempotency-Key is
+ *   derived deterministically from (proposal id, version) so retries
+ *   and double-taps cannot duplicate.
+ * - Local mutations write entity + outbox atomically, then best-effort
+ *   [syncNow]; failure to sync never rolls back the local write.
+ * - Push keeps each operation_id stable across retries. Conflicts are
+ *   surfaced as [PlannerConflict]s (outbox op -> blocked_conflict);
+ *   nothing is overwritten silently. Resolution is an explicit user
+ *   choice: keep-server applies the stored server snapshot;
+ *   keep-client enqueues a NEW operation_id with
+ *   base_version = server version (the old op is cancelled).
+ * - Pull applies a full page before advancing the cursor; each change
+ *   is applied at most once (store dedupe).
+ */
+class PlannerRepository(
+    private val store: PlannerLocalStore,
+    private val transport: HamsafarApiTransport,
+    private val clock: HamsafarClock,
+    private val deviceId: DeviceId,
+    private val idFactory: () -> String = { UUID.randomUUID().toString() },
+) {
+    // ---- reads (local-first snapshots) -----------------------------------
+
+    fun tasks(): AppResult<List<PlannerTask>> = AppResult.Success(store.tasks())
+    fun proposals(): AppResult<List<PlanningProposal>> = AppResult.Success(store.proposals())
+    fun conflicts(): AppResult<List<PlannerConflict>> = AppResult.Success(store.conflicts())
+
+    // ---- local writes (entity + outbox atomically) ------------------------
+
+    suspend fun createTask(draft: PlannerTask): AppResult<PlannerTask> {
+        val operation = SyncOutboxOperation(
+            operationId = idFactory(),
+            deviceId = deviceId,
+            entityType = "task",
+            entityId = draft.id,
+            operation = "create",
+            baseVersion = null,
+            payload = taskWirePayload(draft),
+        )
+        store.putTaskWithOutbox(draft, operation)
+        syncNowBestEffort()
+        return AppResult.Success(draft)
+    }
+
+    suspend fun updateTask(updated: PlannerTask): AppResult<PlannerTask> {
+        val existing = store.task(updated.id)
+            ?: return AppResult.Failure(AppError(code = "task_not_found", message = "Task not found locally."))
+        val operation = if (existing.version == 0L && !existing.isDeleted) {
+            // Never synced: fold the edit into the original create op if
+            // it is still pending, else enqueue a fresh create.
+            val pendingCreate = store.pendingOutbox().firstOrNull {
+                it.entityId == updated.id && it.operation == "create" && it.state == OutboxState.PENDING
+            }
+            if (pendingCreate != null) {
+                store.updateOutbox(pendingCreate.operationId) { it.copy(payload = taskWirePayload(updated)) }
+                null
+            } else {
+                SyncOutboxOperation(
+                    operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                    entityId = updated.id, operation = "create", baseVersion = null,
+                    payload = taskWirePayload(updated),
+                )
+            }
+        } else {
+            SyncOutboxOperation(
+                operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                entityId = updated.id, operation = "update", baseVersion = existing.version,
+                payload = taskWirePayload(updated),
+            )
+        }
+        store.putTaskWithOutbox(updated, operation)
+        syncNowBestEffort()
+        return AppResult.Success(updated)
+    }
+
+    suspend fun completeTask(taskId: String): AppResult<PlannerTask> {
+        val existing = store.task(taskId)
+            ?: return AppResult.Failure(AppError(code = "task_not_found", message = "Task not found locally."))
+        return updateTask(existing.copy(status = TaskStatus.COMPLETED, completedAtEpochMs = clock.nowEpochMs()))
+    }
+
+    suspend fun deleteTask(taskId: String): AppResult<Unit> {
+        val existing = store.task(taskId)
+            ?: return AppResult.Failure(AppError(code = "task_not_found", message = "Task not found locally."))
+        val tombstone = existing.copy(deletedAtEpochMs = clock.nowEpochMs())
+        val operation = if (existing.version == 0L) {
+            // Never synced: cancel the pending create and drop locally —
+            // the server never knew this task (SYNC_CONTRACT §7).
+            store.pendingOutbox().filter { it.entityId == taskId }
+                .forEach { store.updateOutbox(it.operationId) { op -> op.copy(state = OutboxState.CANCELLED) } }
+            null
+        } else {
+            SyncOutboxOperation(
+                operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                entityId = taskId, operation = "delete", baseVersion = existing.version,
+                payload = emptyMap(),
+            )
+        }
+        store.putTaskWithOutbox(tombstone, operation)
+        syncNowBestEffort()
+        return AppResult.Success(Unit)
+    }
+
+    // ---- proposal lifecycle (server-owned; never create tasks locally) ----
+
+    suspend fun approveProposal(proposal: PlanningProposal): AppResult<PlanningProposal> {
+        val response = transport.execute(
+            ApiRequest(
+                method = "POST",
+                path = "/planner/proposals/${proposal.id}/approve",
+                headers = mapOf(
+                    "Idempotency-Key" to "approve:${proposal.id}:${proposal.version}",
+                    "If-Match" to "\"v${proposal.version}\"",
+                ),
+                bodyJson = PlannerJson.write(mapOf("expected_version" to proposal.version)),
+            )
+        )
+        val body = when (response) {
+            is AppResult.Failure -> return response
+            is AppResult.Success -> response.value.bodyJson
+        }
+        val parsed = PlannerJson.readObject(body)
+            ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed approval response."))
+        val approved = parseProposal(parsed) ?: return AppResult.Failure(
+            AppError(code = "malformed_response", message = "Malformed approval response."))
+        store.putProposal(approved)
+        // Server is authoritative for created entities: apply its
+        // Task+Reminder creations (they arrive via the approval result
+        // and, redundantly, via the next pull — dedupe makes it safe).
+        (parsed["created_tasks"] as? List<*>)?.forEach { raw ->
+            val map = raw as? Map<*, *> ?: return@forEach
+            @Suppress("UNCHECKED_CAST") val task = parseTask(map as Map<String, Any?>)
+            if (task != null) store.putTaskWithOutbox(task, null)
+        }
+        (parsed["created_reminders"] as? List<*>)?.forEach { raw ->
+            val map = raw as? Map<*, *> ?: return@forEach
+            @Suppress("UNCHECKED_CAST") val reminder = parseReminder(map as Map<String, Any?>)
+            if (reminder != null) store.putReminder(reminder)
+        }
+        return AppResult.Success(approved)
+    }
+
+    suspend fun rejectProposal(proposal: PlanningProposal, reason: String?): AppResult<PlanningProposal> {
+        val payload = mutableMapOf<String, Any?>("expected_version" to proposal.version)
+        if (reason != null) payload["reason"] = reason
+        val response = transport.execute(
+            ApiRequest(
+                method = "POST",
+                path = "/planner/proposals/${proposal.id}/reject",
+                headers = mapOf(
+                    "Idempotency-Key" to "reject:${proposal.id}:${proposal.version}",
+                    "If-Match" to "\"v${proposal.version}\"",
+                ),
+                bodyJson = PlannerJson.write(payload),
+            )
+        )
+        val body = when (response) {
+            is AppResult.Failure -> return response
+            is AppResult.Success -> response.value.bodyJson
+        }
+        val parsed = PlannerJson.readObject(body)
+        val rejected = parsed?.let { parseProposal(it) }
+            ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed rejection response."))
+        store.putProposal(rejected)
+        return AppResult.Success(rejected)
+    }
+
+    suspend fun reviseProposal(proposal: PlanningProposal, items: List<ProposalItem>): AppResult<PlanningProposal> {
+        val wireItems = items.map { item ->
+            mapOf<String, Any?>(
+                "id" to item.id,
+                "item_type" to item.itemType.wire,
+                "payload" to itemPayloadWire(item.payload),
+                "schema_version" to item.schemaVersion,
+                "position" to item.position,
+            )
+        }
+        val response = transport.execute(
+            ApiRequest(
+                method = "PATCH",
+                path = "/planner/proposals/${proposal.id}",
+                headers = mapOf("If-Match" to "\"v${proposal.version}\""),
+                bodyJson = PlannerJson.write(
+                    mapOf("expected_version" to proposal.version, "items" to wireItems)
+                ),
+            )
+        )
+        val body = when (response) {
+            is AppResult.Failure -> return response
+            is AppResult.Success -> response.value.bodyJson
+        }
+        val parsed = PlannerJson.readObject(body)
+        val revised = parsed?.let { parseProposal(it) }
+            ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed revision response."))
+        store.putProposal(revised)
+        return AppResult.Success(revised)
+    }
+
+    // ---- conflict resolution (explicit user choice only) ------------------
+
+    suspend fun resolveConflict(conflictId: String, keepClient: Boolean): AppResult<Unit> {
+        val conflict = store.conflicts().firstOrNull { it.id == conflictId }
+            ?: return AppResult.Failure(AppError(code = "conflict_not_found", message = "Conflict not found."))
+        if (!keepClient) {
+            val server = store.serverPayloadForConflict(conflictId)
+            if (server != null && conflict.entityType == "task") {
+                parseTask(server)?.let { store.putTaskWithOutbox(it, null) }
+            }
+            store.pendingOutbox().filter { it.entityId == conflict.entityId }
+                .forEach { store.updateOutbox(it.operationId) { op -> op.copy(state = OutboxState.CANCELLED) } }
+            store.clearConflict(conflictId)
+            return AppResult.Success(Unit)
+        }
+        val local = if (conflict.entityType == "task") store.task(conflict.entityId) else null
+            ?: return AppResult.Failure(AppError(code = "conflict_local_missing", message = "Local entity missing for force-push."))
+        val operation = SyncOutboxOperation(
+            operationId = idFactory(), deviceId = deviceId,
+            entityType = conflict.entityType, entityId = conflict.entityId,
+            operation = "update", baseVersion = conflict.serverVersion,
+            payload = taskWirePayload(local),
+        )
+        store.putTaskWithOutbox(local, operation)
+        store.pendingOutbox().filter {
+            it.entityId == conflict.entityId && it.operationId != operation.operationId &&
+                it.state == OutboxState.BLOCKED_CONFLICT
+        }.forEach { store.updateOutbox(it.operationId) { op -> op.copy(state = OutboxState.CANCELLED) } }
+        store.clearConflict(conflictId)
+        syncNowBestEffort()
+        return AppResult.Success(Unit)
+    }
+
+    // ---- sync coordinator (push then pull; SYNC_CONTRACT §2/§5) -----------
+
+    suspend fun syncNow(): AppResult<Unit> {
+        pushPending()
+        return pullAll()
+    }
+
+    private suspend fun syncNowBestEffort() {
+        // Local write already succeeded; sync failure leaves ops pending
+        // for the next trigger (connectivity/foreground/manual retry).
+        pushPending()
+        pullAll()
+    }
+
+    private suspend fun pushPending() {
+        val pending = store.pendingOutbox().filter { it.state == OutboxState.PENDING }
+        if (pending.isEmpty()) return
+        val wireOps = pending.map { op ->
+            mapOf<String, Any?>(
+                "operation_id" to op.operationId,
+                "device_id" to op.deviceId.value,
+                "entity_type" to op.entityType,
+                "entity_id" to op.entityId,
+                "operation" to op.operation,
+                "base_version" to op.baseVersion,
+                "payload" to op.payload,
+                "payload_schema_version" to op.payloadSchemaVersion,
+            )
+        }
+        val response = transport.execute(
+            ApiRequest(
+                method = "POST", path = "/sync/push",
+                bodyJson = PlannerJson.write(mapOf("operations" to wireOps)),
+            )
+        )
+        val body = when (response) {
+            is AppResult.Failure -> {
+                // Whole-batch transport failure: back off, keep ids stable.
+                pending.forEach { op ->
+                    store.updateOutbox(op.operationId) {
+                        it.copy(state = OutboxState.RETRY_WAIT, attemptCount = it.attemptCount + 1)
+                    }
+                }
+                return
+            }
+            is AppResult.Success -> response.value.bodyJson
+        }
+        val parsed = PlannerJson.readObject(body) ?: return
+        @Suppress("UNCHECKED_CAST")
+        val results = parsed["results"] as? List<Map<String, Any?>> ?: return
+        val byId = pending.associateBy { it.operationId }
+        for (result in results) {
+            val opId = result["operation_id"] as? String ?: continue
+            val op = byId[opId] ?: continue
+            when (result["status"] as? String) {
+                "applied" -> {
+                    store.updateOutbox(opId) { it.copy(state = OutboxState.COMPLETED, attemptCount = it.attemptCount + 1) }
+                    val newVersion = (result["entity_version"] as? Number)?.toLong()
+                    if (newVersion != null && op.entityType == "task") {
+                        store.task(op.entityId)?.let { current ->
+                            store.putTaskWithOutbox(current.copy(version = newVersion), null)
+                        }
+                    }
+                }
+                "conflict" -> {
+                    store.updateOutbox(opId) {
+                        it.copy(state = OutboxState.BLOCKED_CONFLICT, attemptCount = it.attemptCount + 1)
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val fields = ((result["conflicting_fields"] as? List<*>) ?: emptyList<Any>())
+                        .map { it.toString() }
+                    @Suppress("UNCHECKED_CAST")
+                    val server = result["server_payload"] as? Map<String, Any?>
+                    store.putConflict(
+                        PlannerConflict(
+                            id = opId,
+                            entityType = op.entityType,
+                            entityId = op.entityId,
+                            baseVersion = op.baseVersion,
+                            serverVersion = ((result["server_version"] as? Number)?.toLong() ?: -1L),
+                            conflictingFields = fields,
+                        ),
+                        server,
+                    )
+                }
+                "failed" -> store.updateOutbox(opId) {
+                    it.copy(state = OutboxState.RETRY_WAIT, attemptCount = it.attemptCount + 1)
+                }
+                else -> Unit // duplicate/replayed: leave state; pull reconciles
+            }
+        }
+    }
+
+    private suspend fun pullAll(): AppResult<Unit> {
+        while (true) {
+            val cursor = store.pullCursor().value
+            val response = transport.execute(
+                ApiRequest(method = "GET", path = "/sync/pull?cursor=$cursor&limit=200")
+            )
+            val body = when (response) {
+                is AppResult.Failure -> return response
+                is AppResult.Success -> response.value.bodyJson
+            }
+            val parsed = PlannerJson.readObject(body)
+                ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed pull response."))
+            @Suppress("UNCHECKED_CAST")
+            val changes = parsed["changes"] as? List<Map<String, Any?>> ?: emptyList()
+            for (change in changes) {
+                applyChange(change)
+            }
+            // Cursor advances only after the whole page is applied.
+            val next = (parsed["next_cursor"] as? Number)?.toLong()
+            if (next != null) store.advanceCursor(SyncCursor(next.toString()))
+            val hasMore = parsed["has_more"] as? Boolean ?: false
+            if (!hasMore) return AppResult.Success(Unit)
+        }
+    }
+
+    private fun applyChange(change: Map<String, Any?>) {
+        val entityType = change["entity_type"] as? String ?: return
+        val entityId = change["entity_id"] as? String ?: return
+        val version = (change["entity_version"] as? Number)?.toLong() ?: return
+        val operation = change["operation"] as? String ?: "upsert"
+        @Suppress("UNCHECKED_CAST")
+        val payload = change["payload"] as? Map<String, Any?>
+        store.applyPulledChange(entityType, entityId, version) {
+            when (entityType) {
+                "task" -> {
+                    if (operation == "delete" || payload == null) {
+                        store.task(entityId)?.let { store.putTaskWithOutbox(it.copy(deletedAtEpochMs = clock.nowEpochMs(), version = version), null) }
+                    } else {
+                        parseTask(payload)?.let { store.putTaskWithOutbox(it, null) }
+                    }
+                }
+                "task_reminder" -> {
+                    if (payload != null) parseReminder(payload)?.let { store.putReminder(it) }
+                }
+                else -> Unit // unknown entity types are skipped, cursor still advances
+            }
+        }
+    }
+
+    // ---- wire mapping ------------------------------------------------------
+
+    private fun taskWirePayload(task: PlannerTask): Map<String, Any?> = mapOf(
+        "id" to task.id,
+        "title" to task.title,
+        "description" to task.description,
+        "status" to task.status.wire,
+        "priority" to task.priority,
+        "start_at" to PlannerWireTime.epochMsToWire(task.startAtEpochMs),
+        "due_at" to PlannerWireTime.epochMsToWire(task.dueAtEpochMs),
+        "timezone" to task.timezone,
+        "all_day" to task.allDay,
+        "completed_at" to PlannerWireTime.epochMsToWire(task.completedAtEpochMs),
+    )
+
+    private fun itemPayloadWire(payload: ProposalItemPayload): Map<String, Any?> {
+        val out = mutableMapOf<String, Any?>()
+        payload.title?.let { out["title"] = it }
+        payload.description?.let { out["description"] = it }
+        payload.priority?.let { out["priority"] = it }
+        payload.startAtEpochMs?.let { out["start_at"] = PlannerWireTime.epochMsToWire(it) }
+        payload.dueAtEpochMs?.let { out["due_at"] = PlannerWireTime.epochMsToWire(it) }
+        payload.allDay?.let { out["all_day"] = it }
+        payload.taskItemPosition?.let { out["task_item_position"] = it }
+        payload.remindAtEpochMs?.let { out["remind_at"] = PlannerWireTime.epochMsToWire(it) }
+        payload.deliveryChannel?.let { out["delivery_channel"] = it }
+        payload.reminderType?.let { out["reminder_type"] = it }
+        payload.timezone?.let { out["timezone"] = it }
+        return out
+    }
+
+    private fun parseTask(map: Map<String, Any?>): PlannerTask? {
+        val id = map["id"] as? String ?: return null
+        return PlannerTask(
+            id = id,
+            title = map["title"] as? String ?: "",
+            description = map["description"] as? String,
+            status = (map["status"] as? String)?.let { TaskStatus.fromWire(it) } ?: TaskStatus.PENDING,
+            priority = (map["priority"] as? Number)?.toInt() ?: 3,
+            startAtEpochMs = PlannerWireTime.wireToEpochMs(map["start_at"] as? String),
+            dueAtEpochMs = PlannerWireTime.wireToEpochMs(map["due_at"] as? String),
+            timezone = map["timezone"] as? String ?: "UTC",
+            allDay = map["all_day"] as? Boolean ?: false,
+            version = (map["version"] as? Number)?.toLong() ?: 0L,
+            completedAtEpochMs = PlannerWireTime.wireToEpochMs(map["completed_at"] as? String),
+            deletedAtEpochMs = PlannerWireTime.wireToEpochMs(map["deleted_at"] as? String),
+        )
+    }
+
+    private fun parseReminder(map: Map<String, Any?>): PlannerReminder? {
+        val id = map["id"] as? String ?: return null
+        val taskId = map["task_id"] as? String ?: return null
+        return PlannerReminder(
+            id = id,
+            taskId = taskId,
+            remindAtEpochMs = PlannerWireTime.wireToEpochMs(map["remind_at"] as? String) ?: 0L,
+            timezone = map["timezone"] as? String ?: "UTC",
+            status = (map["status"] as? String)?.let { ReminderStatus.fromWire(it) } ?: ReminderStatus.SCHEDULED,
+            deliveryChannel = (map["delivery_channel"] as? String)?.let { DeliveryChannel.fromWire(it) }
+                ?: DeliveryChannel.ANDROID_LOCAL,
+            reminderType = (map["reminder_type"] as? String)?.let { ReminderType.fromWire(it) } ?: ReminderType.CUSTOM,
+            version = (map["version"] as? Number)?.toLong() ?: 0L,
+        )
+    }
+
+    private fun parseProposal(map: Map<String, Any?>): PlanningProposal? {
+        val id = map["id"] as? String ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val rawItems = (map["items"] as? List<Map<String, Any?>>) ?: emptyList()
+        val items = rawItems.mapNotNull { parseItem(it) }
+        return PlanningProposal(
+            id = id,
+            status = (map["status"] as? String)?.let { ProposalStatus.fromWire(it) } ?: ProposalStatus.DRAFT,
+            summary = map["summary"] as? String ?: "",
+            version = (map["version"] as? Number)?.toLong() ?: 0L,
+            items = items,
+            expiresAtEpochMs = PlannerWireTime.wireToEpochMs(map["expires_at"] as? String),
+        )
+    }
+
+    private fun parseItem(map: Map<String, Any?>): ProposalItem? {
+        val id = map["id"] as? String ?: return null
+        val type = (map["item_type"] as? String)?.let { ProposalItemType.fromWire(it) } ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val p = (map["payload"] as? Map<String, Any?>) ?: emptyMap()
+        return ProposalItem(
+            id = id,
+            itemType = type,
+            payload = ProposalItemPayload(
+                title = p["title"] as? String,
+                description = p["description"] as? String,
+                priority = (p["priority"] as? Number)?.toInt(),
+                startAtEpochMs = PlannerWireTime.wireToEpochMs(p["start_at"] as? String),
+                dueAtEpochMs = PlannerWireTime.wireToEpochMs(p["due_at"] as? String),
+                allDay = p["all_day"] as? Boolean,
+                taskItemPosition = (p["task_item_position"] as? Number)?.toInt(),
+                remindAtEpochMs = PlannerWireTime.wireToEpochMs(p["remind_at"] as? String),
+                deliveryChannel = p["delivery_channel"] as? String,
+                reminderType = p["reminder_type"] as? String,
+                timezone = p["timezone"] as? String,
+            ),
+            schemaVersion = map["schema_version"] as? String ?: "1.0",
+            position = (map["position"] as? Number)?.toInt() ?: 0,
+            validationStatus = (map["validation_status"] as? String)?.let { ValidationStatus.fromWire(it) }
+                ?: ValidationStatus.INVALID,
+        )
+    }
+}
