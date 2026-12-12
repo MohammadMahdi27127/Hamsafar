@@ -13,9 +13,10 @@ finalizes them).
   wire-time helpers (no serialization dependency exists yet; swap
   behind the same two functions when the Version Catalog lands).
 - `PlannerLocalStore.kt` — local store boundary + in-memory
-  implementation (Room implementation lands in core:database with the
-  same contract: atomic entity+outbox writes, cursor-after-apply,
-  change dedupe).
+  implementation (tests/scaffold). Production persistence is Room:
+  `RoomPlannerLocalStore.kt` implements the same contract over
+  :core:database DAOs with real transactions (entity+outbox atomic,
+  cursor-after-apply, change dedupe via applied-changes log).
 - `PlannerRepository.kt` — local-first writes (entity+outbox in one
   step), proposal approve/reject/revise against the backend, and the
   SYNC_CONTRACT push/pull coordinator (stable operation ids, explicit

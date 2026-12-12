@@ -56,3 +56,96 @@ def test_initial_migration_upgrade_downgrade(tmp_path, monkeypatch):
 
     command.upgrade(cfg, "head")
     assert EXPECTED <= _tables(db_path)
+
+
+def test_sqlite_change_seq_global_and_checks(tmp_path, monkeypatch):
+    """After 0002: change_seq is one global monotonic sequence across
+    users (ORM-emulated on SQLite) and contract checks are enforced."""
+    import uuid as _uuid
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
+
+    import app.db.models  # noqa: F401
+    from app.db.models.planner import SyncChange, Task
+
+    cfg, db_path = _config(tmp_path, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(f"sqlite:///{db_path}")
+    u1, u2 = _uuid.uuid4(), _uuid.uuid4()
+    with Session(engine) as session:
+        rows = []
+        for user in (u1, u2, u1):
+            row = SyncChange(user_id=user, entity_type="task", entity_id=_uuid.uuid4(),
+                             entity_version=1, operation="upsert", payload={})
+            session.add(row)
+            session.flush()
+            rows.append(row.change_seq)
+        session.commit()
+    assert rows[0] < rows[1] < rows[2], rows
+
+    with Session(engine) as session:
+        session.add(Task(id=_uuid.uuid4(), user_id=u1, title="bad", priority=9,
+                         timezone="UTC"))
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HAMSAFAR_TEST_POSTGRES_URL"),
+    reason="set HAMSAFAR_TEST_POSTGRES_URL (sync URL to a throwaway server) to run",
+)
+def test_postgres_identity_jsonb_and_checks(tmp_path, monkeypatch):
+    """Real PostgreSQL verification (only when a test server is configured):
+    upgrade head -> identity column -> global seq -> downgrade/upgrade."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+
+    import app.db.models  # noqa: F401
+    from app.db.models.planner import SyncChange
+
+    base = make_url(os.environ["HAMSAFAR_TEST_POSTGRES_URL"])
+    db_name = "hamsafar_audit_" + os.urandom(4).hex()
+    admin = create_engine(base, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    url = base.set(database=db_name)
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", url.render_as_string(hide_password=False))
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("script_location", "migrations")
+    try:
+        command.upgrade(cfg, "head")
+        engine = create_engine(url)
+        with engine.connect() as conn:
+            ident = conn.execute(text(
+                "SELECT is_identity, identity_generation FROM information_schema.columns "
+                "WHERE table_name='sync_changes' AND column_name='change_seq'")).one()
+            assert ident[0] == "YES" and ident[1] == "BY DEFAULT"
+            dtype = conn.execute(text(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name='sync_changes' AND column_name='payload'")).scalar()
+            assert dtype == "jsonb"
+        import uuid as _uuid
+
+        u1, u2 = _uuid.uuid4(), _uuid.uuid4()
+        with Session(engine) as session:
+            seqs = []
+            for user in (u1, u2, u1):
+                row = SyncChange(user_id=user, entity_type="task", entity_id=_uuid.uuid4(),
+                                 entity_version=1, operation="upsert", payload={})
+                session.add(row)
+                session.flush()
+                seqs.append(row.change_seq)
+            session.commit()
+        assert seqs[0] < seqs[1] < seqs[2]
+        command.downgrade(cfg, "3d9ee3b737d1")
+        command.upgrade(cfg, "head")
+        with engine.connect() as conn:
+            count = conn.execute(text("SELECT count(*) FROM sync_changes")).scalar()
+        assert count == 3  # data preserved across 0002 down/up
+    finally:
+        with admin.connect() as conn:
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
+        admin.dispose()

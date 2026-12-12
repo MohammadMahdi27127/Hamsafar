@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.planner import (
@@ -25,24 +25,19 @@ def _uid(value: str | uuid.UUID) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
 
 
-async def next_change_seq(session: AsyncSession, user_id: str | uuid.UUID) -> int:
-    """Per-user monotonic seq. Assigned inside the caller's transaction;
-    the UQ(user_id, change_seq) constraint is the concurrency backstop
-    (a collision fails that operation's transaction, never corrupts)."""
-    result = await session.execute(
-        select(func.max(SyncChange.change_seq)).where(SyncChange.user_id == _uid(user_id)))
-    current = result.scalar_one_or_none() or 0
-    return int(current) + 1
-
-
 async def append_change(session: AsyncSession, *, user_id, entity_type: str, entity_id,
                         entity_version: int, operation: str, payload: dict | None) -> SyncChange:
+    """Append one change-log row. ``change_seq`` is DB-generated
+    (PostgreSQL IDENTITY, canonical; SQLite test/dev emulation in the
+    model listener) — never assigned by application code, so concurrent
+    writers cannot collide and rollback only leaves harmless gaps."""
     change = SyncChange(
-        user_id=_uid(user_id), change_seq=await next_change_seq(session, user_id),
+        user_id=_uid(user_id),
         entity_type=entity_type, entity_id=_uid(entity_id),
         entity_version=int(entity_version), operation=operation, payload=payload)
     session.add(change)
     await session.flush()
+    await session.refresh(change)  # pick up the DB-generated change_seq
     return change
 
 

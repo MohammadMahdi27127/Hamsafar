@@ -28,6 +28,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -94,6 +95,7 @@ class ConversationMessage(Base):
     __tablename__ = "conversation_messages"
     __table_args__ = (
         UniqueConstraint("conversation_id", "sequence_no", name="uq_messages_conversation_seq"),
+        UniqueConstraint("user_id", "id", name="uq_messages_user_id_id"),
         ForeignKeyConstraint(["user_id", "conversation_id"], ["conversations.user_id", "conversations.id"], name="fk_messages_conversation"),
     )
 
@@ -104,7 +106,7 @@ class ConversationMessage(Base):
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_type: Mapped[str] = mapped_column(String(16), nullable=False, default="text")
-    structured_content: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    structured_content: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     event_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -116,6 +118,7 @@ class ConversationMessage(Base):
 class AgentRun(Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_runs_user_id_id"),
         ForeignKeyConstraint(["user_id", "conversation_id"], ["conversations.user_id", "conversations.id"], name="fk_runs_conversation"),
         ForeignKeyConstraint(["user_id", "trigger_message_id"], ["conversation_messages.user_id", "conversation_messages.id"], name="fk_runs_trigger_message"),
         ForeignKeyConstraint(["user_id", "device_id"], ["devices.user_id", "devices.id"], name="fk_runs_device"),
@@ -152,13 +155,14 @@ class AgentRunEvent(Base):
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     sequence_no: Mapped[int] = mapped_column(BigInteger, nullable=False)
     event_type: Mapped[str] = mapped_column(String(60), nullable=False)
-    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
 
 
 class ToolInvocation(Base):
     __tablename__ = "tool_invocations"
     __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_invocations_user_id_id"),
         ForeignKeyConstraint(["user_id", "run_id"], ["agent_runs.user_id", "agent_runs.id"], name="fk_invocations_run"),
         UniqueConstraint("user_id", "idempotency_key", name="uq_invocations_user_idempotency"),
     )
@@ -173,9 +177,9 @@ class ToolInvocation(Base):
     risk_level: Mapped[str] = mapped_column(String(12), nullable=False, default="low")
     input_schema_version: Mapped[str] = mapped_column(String(40), nullable=False)
     input_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
-    input_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    input_payload: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     output_schema_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    output_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    output_payload: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now)
@@ -201,7 +205,7 @@ class ToolExecutionAttempt(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     safe_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    attempt_metadata: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    attempt_metadata: Mapped[dict | None] = mapped_column("metadata", JSON().with_variant(JSONB(), "postgresql"), nullable=True)
 
 
 class PendingConfirmation(Base):
@@ -231,7 +235,7 @@ class ToolGrant(Base):
     device_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     tool_name: Mapped[str] = mapped_column(String(160), nullable=False)
     tool_version_scope: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    scope: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    scope: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

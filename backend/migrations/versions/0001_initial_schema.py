@@ -4,6 +4,14 @@ Revision ID: 3d9ee3b737d1
 Revises: 
 Create Date: 2026-12-12 12:34:21.286626
 
+AMENDED (Phase 5 final audit, same revision id): added the missing
+UQ(user_id, id) constraints on conversation_messages, agent_runs and
+tool_invocations. The original autogenerate omitted them, so composite
+FKs referencing (user_id, id) failed DDL on PostgreSQL (the production
+dialect) — the baseline could never have applied there; SQLite dev
+databases that applied the pre-amendment shape are healed by the
+existence-guarded additions in 0002. No other change.
+
 """
 from typing import Sequence, Union
 
@@ -189,7 +197,8 @@ def upgrade() -> None:
     sa.Column('deleted_at', sa.DateTime(timezone=True), nullable=True),
     sa.ForeignKeyConstraint(['user_id', 'conversation_id'], ['conversations.user_id', 'conversations.id'], name='fk_messages_conversation'),
     sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('conversation_id', 'sequence_no', name='uq_messages_conversation_seq')
+    sa.UniqueConstraint('conversation_id', 'sequence_no', name='uq_messages_conversation_seq'),
+    sa.UniqueConstraint('user_id', 'id', name='uq_messages_user_id_id')
     )
     op.create_index(op.f('ix_conversation_messages_conversation_id'), 'conversation_messages', ['conversation_id'], unique=False)
     op.create_index(op.f('ix_conversation_messages_user_id'), 'conversation_messages', ['user_id'], unique=False)
@@ -235,7 +244,8 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['user_id', 'conversation_id'], ['conversations.user_id', 'conversations.id'], name='fk_runs_conversation'),
     sa.ForeignKeyConstraint(['user_id', 'device_id'], ['devices.user_id', 'devices.id'], name='fk_runs_device'),
     sa.ForeignKeyConstraint(['user_id', 'trigger_message_id'], ['conversation_messages.user_id', 'conversation_messages.id'], name='fk_runs_trigger_message'),
-    sa.PrimaryKeyConstraint('id')
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('user_id', 'id', name='uq_runs_user_id_id')
     )
     op.create_index(op.f('ix_agent_runs_conversation_id'), 'agent_runs', ['conversation_id'], unique=False)
     op.create_index(op.f('ix_agent_runs_status'), 'agent_runs', ['status'], unique=False)
@@ -297,7 +307,8 @@ def upgrade() -> None:
     sa.Column('error_code', sa.String(length=80), nullable=True),
     sa.ForeignKeyConstraint(['user_id', 'run_id'], ['agent_runs.user_id', 'agent_runs.id'], name='fk_invocations_run'),
     sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('user_id', 'idempotency_key', name='uq_invocations_user_idempotency')
+    sa.UniqueConstraint('user_id', 'idempotency_key', name='uq_invocations_user_idempotency'),
+    sa.UniqueConstraint('user_id', 'id', name='uq_invocations_user_id_id')
     )
     op.create_index(op.f('ix_tool_invocations_run_id'), 'tool_invocations', ['run_id'], unique=False)
     op.create_index(op.f('ix_tool_invocations_status'), 'tool_invocations', ['status'], unique=False)
