@@ -1,5 +1,8 @@
 package app.hamsafar.android
 import app.hamsafar.android.core.common.HamsafarClock
+import app.hamsafar.android.feature.planner.PlannerController
+import app.hamsafar.android.feature.planner.PlannerLocalStore
+import app.hamsafar.android.feature.planner.PlannerRepository
 import app.hamsafar.android.feature.scanner.ScannerController
 import app.hamsafar.android.feature.scanner.ScannerDependencies
 import app.hamsafar.android.feature.scanner.ScannerLocalStore
@@ -26,4 +29,13 @@ interface HamsafarAppContainer {
 
     /** UI controller bound to the current account's store. */
     val scannerController: ScannerController
+
+    /** Production Room-backed Planner store (single local account). */
+    val plannerStore: PlannerLocalStore
+
+    /** Planner repository; transport stays null until B-12 lands. */
+    val plannerRepository: PlannerRepository
+
+    /** UI controller over [plannerRepository] + [plannerStore]. */
+    val plannerController: PlannerController
 }

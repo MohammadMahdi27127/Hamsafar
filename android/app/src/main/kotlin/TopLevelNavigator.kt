@@ -19,6 +19,7 @@ interface TopLevelNavigator {
 object AppRoutes {
     const val HOME = "home"
     const val SCANNER = "scanner"
+    const val PLANNER = "planner"
 }
 
 /**

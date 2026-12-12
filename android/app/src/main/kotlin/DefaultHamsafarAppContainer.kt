@@ -5,6 +5,11 @@ import androidx.room.Room
 import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.database.HamsafarDatabase
 import app.hamsafar.android.core.database.MIGRATION_1_2_SCANNER
+import app.hamsafar.android.core.model.DeviceId
+import app.hamsafar.android.feature.planner.PlannerController
+import app.hamsafar.android.feature.planner.PlannerLocalStore
+import app.hamsafar.android.feature.planner.PlannerRepository
+import app.hamsafar.android.feature.planner.RoomPlannerLocalStore
 import app.hamsafar.android.feature.scanner.AndroidAppPermissionsCollector
 import app.hamsafar.android.feature.scanner.AndroidDeviceInfoCollector
 import app.hamsafar.android.feature.scanner.AndroidInstalledAppsCollector
@@ -77,10 +82,34 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     override val scannerController: ScannerController =
         ScannerController(scannerStoreFactory(scannerOwnerKey))
 
+    // Planner (Phase 2 integration): same production Room database, real
+    // Room store. Transport is null until B-12 (auth strategy + device
+    // registration) lands — per Phase 1 the repository then keeps local
+    // task operations fully usable and reports remote_unavailable for
+    // sync/proposal operations instead of pretending success. The
+    // deviceId below is only a local correlation stamp inside outbox
+    // rows (never transmitted while transport is null); it MUST be
+    // replaced with the registered device id when B-12 is implemented.
+    override val plannerStore: PlannerLocalStore = RoomPlannerLocalStore(database, clock)
+
+    override val plannerRepository: PlannerRepository = PlannerRepository(
+        store = plannerStore,
+        transport = null,
+        clock = clock,
+        deviceId = DeviceId(LOCAL_DEVICE_STAMP),
+        idFactory = { java.util.UUID.randomUUID().toString() },
+    )
+
+    override val plannerController: PlannerController =
+        PlannerController(plannerRepository, plannerStore, clock)
+
     companion object {
         const val DATABASE_NAME = "hamsafar.db"
 
         /** Local isolation key until real account sessions exist (B-12). */
         const val LOCAL_OWNER_KEY = "local-account"
+
+        /** Local-only outbox correlation stamp; NOT a registered device id. */
+        const val LOCAL_DEVICE_STAMP = "local-unregistered"
     }
 }

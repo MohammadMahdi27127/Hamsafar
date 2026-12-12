@@ -5,8 +5,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -15,11 +19,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.work.WorkManager
+import app.hamsafar.android.feature.planner.PlannerScreenState
+import app.hamsafar.android.feature.planner.PlannerTask
+import app.hamsafar.android.feature.planner.TaskListUiState
+import app.hamsafar.android.feature.planner.TaskStatus
 import app.hamsafar.android.feature.scanner.AccessUi
 import app.hamsafar.android.feature.scanner.AppsUi
 import app.hamsafar.android.feature.scanner.DeviceUi
@@ -31,8 +40,11 @@ import app.hamsafar.android.feature.scanner.ScannerScheduler
 import app.hamsafar.android.feature.scanner.ScannerScreen
 import app.hamsafar.android.feature.scanner.ScannerSectionState
 import app.hamsafar.android.feature.scanner.StorageUi
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Single-activity host (:app composition root consumer).
@@ -66,6 +78,10 @@ private fun HamsafarAppHost(container: DefaultHamsafarAppContainer) {
             container = container,
             onBack = { navigator.popBackStack() },
         )
+        AppRoutes.PLANNER -> PlannerRouteHost(
+            container = container,
+            onBack = { navigator.popBackStack() },
+        )
         else -> Column(modifier = Modifier.padding(16.dp)) {
             Text("Hamsafar")
             Button(
@@ -73,6 +89,12 @@ private fun HamsafarAppHost(container: DefaultHamsafarAppContainer) {
                 modifier = Modifier.padding(top = 12.dp),
             ) {
                 Text("Scanner")
+            }
+            Button(
+                onClick = { navigator.navigateTo(AppRoutes.PLANNER) },
+                modifier = Modifier.padding(top = 12.dp),
+            ) {
+                Text("Planner")
             }
         }
     }
@@ -149,5 +171,129 @@ private fun ScannerRouteHost(
                 refreshKey++
             },
         )
+    }
+}
+
+/**
+ * Planner destination (Phase 2 integration — minimal functional host,
+ * NOT final UI design). Reads go through [PlannerScreenState] via
+ * `produceState` (cancelled when leaving the route — no leaked jobs,
+ * no duplicate loads on recomposition); writes use the existing
+ * repository operations. All Room access happens inside
+ * `RoomPlannerLocalStore` on Dispatchers.IO (Phase 1), so nothing here
+ * touches the database on the Main thread. Remote proposal/sync
+ * operations stay unavailable (transport null until B-12) and the
+ * banner says so explicitly instead of implying success.
+ */
+@Composable
+private fun PlannerRouteHost(
+    container: DefaultHamsafarAppContainer,
+    onBack: () -> Unit,
+) {
+    val controller = container.plannerController
+    val repository = container.plannerRepository
+    val scope = rememberCoroutineScope()
+    var refreshKey by remember { mutableIntStateOf(0) }
+    var newTaskTitle by remember { mutableStateOf("") }
+
+    val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
+        initialValue = PlannerScreenState.Loading,
+        refreshKey,
+    ) { value = controller.taskListState() }
+
+    Column(
+        modifier = Modifier
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Button(onClick = onBack) {
+            Text("Back")
+        }
+        Text(
+            text = "Remote proposals and synchronization are unavailable " +
+                "until sign-in (B-12) is implemented. Tasks below are " +
+                "stored locally on this device.",
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        OutlinedTextField(
+            value = newTaskTitle,
+            onValueChange = { newTaskTitle = it },
+            label = { Text("New task") },
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        Button(
+            onClick = {
+                val title = newTaskTitle.trim()
+                if (title.isNotEmpty()) {
+                    newTaskTitle = ""
+                    scope.launch {
+                        repository.createTask(
+                            PlannerTask(
+                                id = UUID.randomUUID().toString(),
+                                title = title,
+                                timezone = ZoneId.systemDefault().id,
+                            ),
+                        )
+                        refreshKey++
+                    }
+                }
+            },
+            modifier = Modifier.padding(top = 8.dp),
+        ) {
+            Text("Add task")
+        }
+
+        when (val state = tasksState) {
+            is PlannerScreenState.Loading -> {
+                CircularProgressIndicator(modifier = Modifier.padding(top = 16.dp))
+                Text("Loading tasks…")
+            }
+            is PlannerScreenState.ErrorState -> {
+                Text(text = state.message, modifier = Modifier.padding(top = 16.dp))
+                Button(
+                    onClick = { refreshKey++ },
+                    modifier = Modifier.padding(top = 8.dp),
+                ) {
+                    Text("Retry")
+                }
+            }
+            is PlannerScreenState.Content -> {
+                val ui = state.value
+                if (ui.pendingSyncCount > 0) {
+                    Text(
+                        text = "${ui.pendingSyncCount} change(s) waiting to sync.",
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+                if (ui.tasks.isEmpty()) {
+                    Text("No tasks yet.", modifier = Modifier.padding(top = 16.dp))
+                }
+                ui.tasks.forEach { task ->
+                    Column(modifier = Modifier.padding(top = 12.dp)) {
+                        Text(task.title)
+                        Text("Status: ${task.status.wire} · Priority: ${task.priority}")
+                        task.dueAtEpochMs?.let { due ->
+                            val date = Instant.ofEpochMilli(due)
+                                .atZone(ZoneId.systemDefault())
+                                .toLocalDate()
+                            Text("Due: $date")
+                        }
+                        if (task.status != TaskStatus.COMPLETED) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        repository.completeTask(task.id)
+                                        refreshKey++
+                                    }
+                                },
+                                modifier = Modifier.padding(top = 4.dp),
+                            ) {
+                                Text("Complete")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
