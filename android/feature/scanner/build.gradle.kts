@@ -19,3 +19,9 @@ android {
         jvmTarget = "17"
     }
 }
+
+dependencies {
+    implementation(project(":core:common"))
+    implementation(project(":core:tool-api"))
+    implementation(project(":core:network"))
+}

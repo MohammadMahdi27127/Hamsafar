@@ -1,0 +1,147 @@
+package app.hamsafar.android.feature.scanner
+
+import java.util.UUID
+
+/**
+ * Pure finding rules (Phase 7, Appendix B.5): snapshot bundle -> minimal
+ * findings. Deterministic and unit-testable without Android.
+ *
+ * Privacy by construction: evidence contains only aggregates/buckets
+ * (free-space percent, size tier, counts). Names, labels, package
+ * names, paths and MediaStore ids never enter evidence — a file
+ * finding keeps only an opaque [ScannerFinding.localOnlyRef] for the
+ * local UI/remediation flow (remediation execution itself is out of
+ * Phase 7 scope and stays disabled).
+ *
+ * Rules are intentionally conservative: a finding asserts only what
+ * the collected numbers prove ("old" means old, not unnecessary —
+ * B.3.3; unknown coverage never becomes a finding).
+ */
+object ScannerFindingFactory {
+
+    private const val LOW_FREE_RATIO = 0.10
+    private const val CRITICAL_FREE_RATIO = 0.05
+    private const val MANY_APPS_THRESHOLD = 150
+    private const val BROAD_PERMISSIONS_THRESHOLD = 6
+    private const val LARGE_FILE_BYTES = 1_000_000_000L
+    private const val OLD_FILE_MS = 365L * 24 * 60 * 60 * 1000
+
+    fun findingsFrom(
+        bundle: ScanBundle,
+        reportId: String,
+        nowEpochMs: Long,
+        idFactory: () -> String = { UUID.randomUUID().toString() },
+    ): List<ScannerFinding> {
+        val out = mutableListOf<ScannerFinding>()
+
+        bundle.storage?.volumes.orEmpty().forEach { volume ->
+            val total = volume.totalBytes
+            val available = volume.availableBytes
+            if (total != null && available != null && total > 0) {
+                val ratio = available.toDouble() / total.toDouble()
+                val freePercent = (ratio * 100).toInt()
+                if (ratio < LOW_FREE_RATIO) {
+                    out += ScannerFinding(
+                        id = idFactory(), reportId = reportId,
+                        category = "storage_pressure",
+                        severity = if (ratio < CRITICAL_FREE_RATIO) FindingSeverity.HIGH else FindingSeverity.MEDIUM,
+                        title = "Storage space is low",
+                        description = "Less than ${freePercent}% of the ${volume.locationKey} volume is free.",
+                        evidence = mapOf(
+                            "location" to volume.locationKey,
+                            "free_percent" to freePercent,
+                        ),
+                        confidence = 0.95,
+                        remediation = mapOf("action" to "review_large_files"),
+                    )
+                }
+            }
+        }
+
+        bundle.visibleApps?.let { apps ->
+            if (apps.size > MANY_APPS_THRESHOLD) {
+                out += ScannerFinding(
+                    id = idFactory(), reportId = reportId,
+                    category = "many_apps",
+                    severity = FindingSeverity.INFO,
+                    title = "Many visible apps",
+                    description = "More than $MANY_APPS_THRESHOLD apps are visible to Hamsafar.",
+                    evidence = mapOf("visible_app_count" to apps.size),
+                    confidence = 0.9,
+                    remediation = mapOf("action" to "review_apps"),
+                )
+            }
+            val maxDangerous = bundle.appPermissions.orEmpty()
+                .maxOfOrNull { it.grantedDangerousCount } ?: 0
+            if (maxDangerous >= BROAD_PERMISSIONS_THRESHOLD) {
+                out += ScannerFinding(
+                    id = idFactory(), reportId = reportId,
+                    category = "broad_permissions",
+                    severity = FindingSeverity.LOW,
+                    title = "An app holds many dangerous permissions",
+                    description = "At least one visible app has $maxDangerous granted dangerous permissions.",
+                    evidence = mapOf("max_dangerous_granted" to maxDangerous),
+                    confidence = 0.8,
+                    remediation = mapOf("action" to "review_permissions"),
+                )
+            }
+        }
+
+        bundle.largeFiles.filter { it.sizeBytes >= LARGE_FILE_BYTES }.forEach { file ->
+            out += ScannerFinding(
+                id = idFactory(), reportId = reportId,
+                category = "large_file",
+                severity = FindingSeverity.LOW,
+                title = "Large media file",
+                description = "A media file of at least 1 GB was found in the permitted scope.",
+                evidence = mapOf(
+                    "size_tier_gb" to (file.sizeBytes / 1_000_000_000L).toInt(),
+                    "shared_scope" to "mediastore",
+                ),
+                confidence = 0.99,
+                remediation = mapOf("action" to "review_file"),
+                localOnlyRef = "mediastore:${file.mediaStoreId}",
+            )
+        }
+
+        bundle.oldFiles.filter { nowEpochMs - it.modifiedAtEpochMs >= OLD_FILE_MS }.forEach { file ->
+            val ageYears = ((nowEpochMs - it.modifiedAtEpochMs) / OLD_FILE_MS).toInt()
+            out += ScannerFinding(
+                id = idFactory(), reportId = reportId,
+                category = "old_file",
+                severity = FindingSeverity.INFO,
+                title = "Old media file",
+                description = "A media file not modified for at least $ageYears year(s) was found in the permitted scope.",
+                evidence = mapOf(
+                    "age_tier_years" to ageYears,
+                    "shared_scope" to "mediastore",
+                ),
+                confidence = 0.8,
+                remediation = mapOf("action" to "review_file"),
+                localOnlyRef = "mediastore:${file.mediaStoreId}",
+            )
+        }
+
+        return out
+    }
+
+    /** Aggregate-only summary for the session record (backend-capped). */
+    fun summaryOf(bundle: ScanBundle, findings: List<ScannerFinding>): Map<String, Any?> {
+        val summary = mutableMapOf<String, Any?>()
+        bundle.device?.let { device ->
+            summary["api_level"] = device.apiLevel
+            summary["patch_level_known"] = device.patchLevel != null
+        }
+        bundle.storage?.volumes?.firstOrNull { it.locationKey == "internal" }?.let { volume ->
+            val total = volume.totalBytes
+            val available = volume.availableBytes
+            if (total != null && available != null && total > 0) {
+                summary["internal_free_percent"] = (available * 100 / total).toInt()
+            }
+        }
+        summary["visible_app_count"] = bundle.visibleApps?.size
+        summary["findings_by_severity"] = findings.groupingBy { it.severity.wire }.eachCount()
+        summary["coverage"] = bundle.coverages.associate { it.area to it.status.wire }
+        return summary
+    }
+}

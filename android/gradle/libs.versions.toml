@@ -1,9 +1,9 @@
 # Approved B-08 versions (architect decision). Do not substitute without approval.
 [versions]
-agp = "8.7.3"
-kotlin = "2.0.21"
-ksp = "2.0.21-1.0.28"
-room = "2.6.1"
+agp = "8.7.2"
+kotlin = "2.1.21"
+ksp = "2.1.21-2.0.2"
+room = "2.7.2"
 coroutines = "1.9.0"
 okhttp = "4.12.0"
 androidx-activity = "1.9.3"

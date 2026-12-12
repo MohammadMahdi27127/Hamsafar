@@ -5,8 +5,8 @@ Modular Kotlin / Jetpack Compose app per Appendix D of
 Foundation only**: source-code architectural boundaries (interfaces and
 pure models). No feature behavior, no device scanning, no permission
 requests yet. Build configuration is finalized (B-08 approved decisions:
-applicationId `app.hamsafar.android`, Gradle 8.9 / AGP 8.7.x / Kotlin
-2.0.21 / KSP 2.0.21-1.0.28 / Room 2.6.1 / Coroutines 1.9.x, compileSdk &
+applicationId `app.hamsafar.android`, Gradle 8.9 / AGP 8.7.2 / Kotlin
+2.1.21 / KSP 2.1.21-2.0.2 (KSP2) / Room 2.7.2 / Coroutines 1.9.0, compileSdk &
 targetSdk 35, minSdk 28) — see `gradle/libs.versions.toml`. No build has
 been run yet (architect performs build validation).
 

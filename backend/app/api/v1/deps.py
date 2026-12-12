@@ -81,5 +81,12 @@ def get_calendar_service(request: Request):
     return service
 
 
+def get_scanner_service(request: Request):
+    """Phase 7 ScannerService; same wiring rule as the planner service."""
+    from app.domains.scanner.service import ScannerService
+    return _service_from_state(request, "scanner_service", ScannerService)
+
+
 __all__ = ["get_settings", "get_db_session", "get_agent_components",
-           "get_planner_service", "get_sync_service", "get_calendar_service"]
+           "get_planner_service", "get_sync_service", "get_calendar_service",
+           "get_scanner_service"]

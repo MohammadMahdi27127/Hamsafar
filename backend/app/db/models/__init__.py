@@ -32,6 +32,10 @@ from app.db.models.planner import (  # noqa: F401
     Task,
     TaskReminder,
 )
+from app.db.models.scanner import (  # noqa: F401
+    ScannerFinding,
+    ScannerReport,
+)
 
 __all__ = [
     "AgentRun",

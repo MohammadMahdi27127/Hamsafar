@@ -1,7 +1,7 @@
 // Module includes per Appendix D §D.2. Versions/namespaces finalized by the
 // architect (B-08 approved decisions): see gradle/libs.versions.toml (Gradle
-// 8.9, AGP 8.7.x, Kotlin 2.0.21, KSP 2.0.21-1.0.28, Room 2.6.1, Coroutines
-// 1.9.x; applicationId/namespace root app.hamsafar.android).
+// 8.9, AGP 8.7.2, Kotlin 2.1.21, KSP 2.1.21-2.0.2 (KSP2), Room 2.7.2, Coroutines
+// 1.9.0; applicationId/namespace root app.hamsafar.android).
 pluginManagement {
     repositories {
         google()
