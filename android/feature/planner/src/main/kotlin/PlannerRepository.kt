@@ -30,19 +30,35 @@ import java.util.UUID
  *   base_version = server version (the old op is cancelled).
  * - Pull applies a full page before advancing the cursor; each change
  *   is applied at most once (store dedupe).
+ *
+ * Deferred sync (B-12 — authentication/device registration not yet
+ * available): [transport] is nullable. With no transport, local task
+ * operations still work fully against the local store/outbox, but
+ * nothing is sent anywhere: [syncNow] and the proposal lifecycle
+ * (approve/reject/revise) return a `remote_unavailable` failure
+ * instead of pretending success, outbox entries stay durable for a
+ * later sync, and no identity is fabricated (the injected [deviceId]
+ * is the caller's real registered id, used only inside outbox ops).
+ * Unauthenticated backend calls are never attempted.
  */
 class PlannerRepository(
     private val store: PlannerLocalStore,
-    private val transport: HamsafarApiTransport,
+    private val transport: HamsafarApiTransport?,
     private val clock: HamsafarClock,
     private val deviceId: DeviceId,
     private val idFactory: () -> String = { UUID.randomUUID().toString() },
 ) {
+    private fun remoteUnavailable(action: String): AppError = AppError(
+        code = "remote_unavailable",
+        message = "Remote $action unavailable: no authenticated transport configured. " +
+            "Nothing was sent; local data is preserved for later synchronization.",
+    )
+
     // ---- reads (local-first snapshots) -----------------------------------
 
-    fun tasks(): AppResult<List<PlannerTask>> = AppResult.Success(store.tasks())
-    fun proposals(): AppResult<List<PlanningProposal>> = AppResult.Success(store.proposals())
-    fun conflicts(): AppResult<List<PlannerConflict>> = AppResult.Success(store.conflicts())
+    suspend fun tasks(): AppResult<List<PlannerTask>> = AppResult.Success(store.tasks())
+    suspend fun proposals(): AppResult<List<PlanningProposal>> = AppResult.Success(store.proposals())
+    suspend fun conflicts(): AppResult<List<PlannerConflict>> = AppResult.Success(store.conflicts())
 
     // ---- local writes (entity + outbox atomically) ------------------------
 
@@ -123,7 +139,9 @@ class PlannerRepository(
     // ---- proposal lifecycle (server-owned; never create tasks locally) ----
 
     suspend fun approveProposal(proposal: PlanningProposal): AppResult<PlanningProposal> {
-        val response = transport.execute(
+        val activeTransport = transport
+            ?: return AppResult.Failure(remoteUnavailable("proposal approval"))
+        val response = activeTransport.execute(
             ApiRequest(
                 method = "POST",
                 path = "/planner/proposals/${proposal.id}/approve",
@@ -140,18 +158,23 @@ class PlannerRepository(
         }
         val parsed = PlannerJson.readObject(body)
             ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed approval response."))
-        val approved = parseProposal(parsed) ?: return AppResult.Failure(
+        // Backend contract (OPENAPI ProposalApproveResult): the approval
+        // result nests the proposal and the created entities.
+        @Suppress("UNCHECKED_CAST")
+        val proposalMap = parsed["proposal"] as? Map<String, Any?>
+            ?: return AppResult.Failure(AppError(code = "malformed_response", message = "Malformed approval response."))
+        val approved = parseProposal(proposalMap) ?: return AppResult.Failure(
             AppError(code = "malformed_response", message = "Malformed approval response."))
         store.putProposal(approved)
         // Server is authoritative for created entities: apply its
         // Task+Reminder creations (they arrive via the approval result
         // and, redundantly, via the next pull — dedupe makes it safe).
-        (parsed["created_tasks"] as? List<*>)?.forEach { raw ->
+        (parsed["tasks"] as? List<*>)?.forEach { raw ->
             val map = raw as? Map<*, *> ?: return@forEach
             @Suppress("UNCHECKED_CAST") val task = parseTask(map as Map<String, Any?>)
             if (task != null) store.putTaskWithOutbox(task, null)
         }
-        (parsed["created_reminders"] as? List<*>)?.forEach { raw ->
+        (parsed["reminders"] as? List<*>)?.forEach { raw ->
             val map = raw as? Map<*, *> ?: return@forEach
             @Suppress("UNCHECKED_CAST") val reminder = parseReminder(map as Map<String, Any?>)
             if (reminder != null) store.putReminder(reminder)
@@ -160,9 +183,11 @@ class PlannerRepository(
     }
 
     suspend fun rejectProposal(proposal: PlanningProposal, reason: String?): AppResult<PlanningProposal> {
+        val activeTransport = transport
+            ?: return AppResult.Failure(remoteUnavailable("proposal rejection"))
         val payload = mutableMapOf<String, Any?>("expected_version" to proposal.version)
         if (reason != null) payload["reason"] = reason
-        val response = transport.execute(
+        val response = activeTransport.execute(
             ApiRequest(
                 method = "POST",
                 path = "/planner/proposals/${proposal.id}/reject",
@@ -185,6 +210,8 @@ class PlannerRepository(
     }
 
     suspend fun reviseProposal(proposal: PlanningProposal, items: List<ProposalItem>): AppResult<PlanningProposal> {
+        val activeTransport = transport
+            ?: return AppResult.Failure(remoteUnavailable("proposal revision"))
         val wireItems = items.map { item ->
             mapOf<String, Any?>(
                 "id" to item.id,
@@ -194,11 +221,17 @@ class PlannerRepository(
                 "position" to item.position,
             )
         }
-        val response = transport.execute(
+        // Backend contract (OPENAPI ProposalRevise): POST .../revise with
+        // a required Idempotency-Key and {expected_version, items}; the
+        // response is the revised proposal (still no Task until approval).
+        val response = activeTransport.execute(
             ApiRequest(
-                method = "PATCH",
-                path = "/planner/proposals/${proposal.id}",
-                headers = mapOf("If-Match" to "\"v${proposal.version}\""),
+                method = "POST",
+                path = "/planner/proposals/${proposal.id}/revise",
+                headers = mapOf(
+                    "Idempotency-Key" to "revise:${proposal.id}:${proposal.version}",
+                    "If-Match" to "\"v${proposal.version}\"",
+                ),
                 bodyJson = PlannerJson.write(
                     mapOf("expected_version" to proposal.version, "items" to wireItems)
                 ),
@@ -230,8 +263,16 @@ class PlannerRepository(
             store.clearConflict(conflictId)
             return AppResult.Success(Unit)
         }
-        val local = if (conflict.entityType == "task") store.task(conflict.entityId) else null
-            ?: return AppResult.Failure(AppError(code = "conflict_local_missing", message = "Local entity missing for force-push."))
+        // NOTE: braces + explicit type are load-bearing here. Without them,
+        // `if (...) task else null ?: return ...` parses the elvis as part
+        // of the else branch only, leaving `local` typed PlannerTask?.
+        val local: PlannerTask = if (conflict.entityType == "task") {
+            store.task(conflict.entityId)
+        } else {
+            null
+        } ?: return AppResult.Failure(
+            AppError(code = "conflict_local_missing", message = "Local entity missing for force-push."),
+        )
         val operation = SyncOutboxOperation(
             operationId = idFactory(), deviceId = deviceId,
             entityType = conflict.entityType, entityId = conflict.entityId,
@@ -251,6 +292,7 @@ class PlannerRepository(
     // ---- sync coordinator (push then pull; SYNC_CONTRACT §2/§5) -----------
 
     suspend fun syncNow(): AppResult<Unit> {
+        if (transport == null) return AppResult.Failure(remoteUnavailable("synchronization"))
         pushPending()
         return pullAll()
     }
@@ -263,6 +305,7 @@ class PlannerRepository(
     }
 
     private suspend fun pushPending() {
+        val activeTransport = transport ?: return
         val pending = store.pendingOutbox().filter { it.state == OutboxState.PENDING }
         if (pending.isEmpty()) return
         val wireOps = pending.map { op ->
@@ -277,7 +320,7 @@ class PlannerRepository(
                 "payload_schema_version" to op.payloadSchemaVersion,
             )
         }
-        val response = transport.execute(
+        val response = activeTransport.execute(
             ApiRequest(
                 method = "POST", path = "/sync/push",
                 bodyJson = PlannerJson.write(mapOf("operations" to wireOps)),
@@ -342,9 +385,11 @@ class PlannerRepository(
     }
 
     private suspend fun pullAll(): AppResult<Unit> {
+        val activeTransport = transport
+            ?: return AppResult.Failure(remoteUnavailable("synchronization"))
         while (true) {
             val cursor = store.pullCursor().value
-            val response = transport.execute(
+            val response = activeTransport.execute(
                 ApiRequest(method = "GET", path = "/sync/pull?cursor=$cursor&limit=200")
             )
             val body = when (response) {
@@ -366,7 +411,7 @@ class PlannerRepository(
         }
     }
 
-    private fun applyChange(change: Map<String, Any?>) {
+    private suspend fun applyChange(change: Map<String, Any?>) {
         val entityType = change["entity_type"] as? String ?: return
         val entityId = change["entity_id"] as? String ?: return
         val version = (change["entity_version"] as? Number)?.toLong() ?: return

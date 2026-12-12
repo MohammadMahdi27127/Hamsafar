@@ -12,6 +12,8 @@ import app.hamsafar.android.core.database.PlanningProposalEntity
 import app.hamsafar.android.core.database.ProposalItemEntity
 import app.hamsafar.android.core.model.SyncCursor
 import app.hamsafar.android.core.database.SyncCursorEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Room-backed [PlannerLocalStore] (Phase 5 audit completion).
@@ -26,9 +28,17 @@ import app.hamsafar.android.core.database.SyncCursorEntity
  *   (repository advances it post-apply, same contract as the
  *   in-memory store).
  *
- * DAO calls are blocking by design here: the repository invokes the
- * store from its IO/sync entry points, never the main thread (UI
- * observes state snapshots via `PlannerController`).
+ * Every operation is `suspend` and dispatches its blocking DAO work to
+ * Dispatchers.IO inside this store (the same boundary strategy as the
+ * Scanner Room store): callers may invoke it from any thread/coroutine
+ * context — including the Main thread — without Room's main-thread
+ * assertion firing. `allowMainThreadQueries` is never used, and
+ * multi-step operations (entity+outbox, dedupe+apply) stay inside a
+ * single IO block / transaction so their atomicity is unchanged.
+ * `applyPulledChange` marks the change applied, runs the caller's
+ * apply step, and removes the applied-row again if apply throws, so a
+ * failed pull application remains retryable (mirrors the in-memory
+ * store contract).
  *
  * Compile-blocking dependency (B-08): androidx.room runtime/compiler
  * versions in the Version Catalog — see PlannerRoom.kt header.
@@ -42,93 +52,105 @@ class RoomPlannerLocalStore(
     private val proposals get() = database.planningProposals()
     private val sync get() = database.syncOutbox()
 
-    override fun task(id: String): PlannerTask? = tasks.getById(id)?.toModel()
+    /** Run blocking DAO work off the caller's thread (Room requirement). */
+    private suspend fun <T> io(block: suspend () -> T): T =
+        withContext(Dispatchers.IO) { block() }
 
-    override fun tasks(): List<PlannerTask> = tasks.listVisible().map { it.toModel() }
+    override suspend fun task(id: String): PlannerTask? = io { tasks.getById(id)?.toModel() }
 
-    override fun remindersFor(taskId: String): List<PlannerReminder> =
-        tasks.remindersFor(taskId).map { it.toModel() }
+    override suspend fun tasks(): List<PlannerTask> = io { tasks.listVisible().map { it.toModel() } }
 
-    override fun proposal(id: String): PlanningProposal? {
-        val entity = proposals.getById(id) ?: return null
-        return entity.toModel(proposals.itemsFor(id).map { it.toModel() })
+    override suspend fun remindersFor(taskId: String): List<PlannerReminder> =
+        io { tasks.remindersFor(taskId).map { it.toModel() } }
+
+    override suspend fun proposal(id: String): PlanningProposal? = io {
+        val entity = proposals.getById(id) ?: return@io null
+        entity.toModel(proposals.itemsFor(id).map { it.toModel() })
     }
 
-    override fun proposals(): List<PlanningProposal> =
+    override suspend fun proposals(): List<PlanningProposal> = io {
         proposals.listAll().map { entity ->
             entity.toModel(proposals.itemsFor(entity.id).map { it.toModel() })
         }
+    }
 
-    override fun conflicts(): List<PlannerConflict> = sync.conflicts().map { it.toModel() }
+    override suspend fun conflicts(): List<PlannerConflict> =
+        io { sync.conflicts().map { it.toModel() } }
 
-    override fun pendingOutbox(): List<SyncOutboxOperation> =
-        sync.pending().map { it.toModel() }
+    override suspend fun pendingOutbox(): List<SyncOutboxOperation> =
+        io { sync.pending().map { it.toModel() } }
 
-    override fun pullCursor(): SyncCursor = SyncCursor(sync.cursor() ?: "0")
+    override suspend fun pullCursor(): SyncCursor = io { SyncCursor(sync.cursor() ?: "0") }
 
-    override fun putTaskWithOutbox(task: PlannerTask, operation: SyncOutboxOperation?) {
-        database.runInTransaction {
-            tasks.upsert(task.toEntity())
-            if (operation != null) {
-                sync.insert(operation.toEntity(clock.nowEpochMs()))
+    override suspend fun putTaskWithOutbox(task: PlannerTask, operation: SyncOutboxOperation?) {
+        io {
+            database.runInTransaction {
+                tasks.upsert(task.toEntity())
+                if (operation != null) {
+                    sync.insert(operation.toEntity(clock.nowEpochMs()))
+                }
             }
         }
     }
 
-    override fun putReminder(reminder: PlannerReminder) {
-        tasks.upsertReminder(reminder.toEntity())
+    override suspend fun putReminder(reminder: PlannerReminder) {
+        io { tasks.upsertReminder(reminder.toEntity()) }
     }
 
-    override fun putProposal(proposal: PlanningProposal) {
-        proposals.upsertWithItems(
-            proposal.toEntity(),
-            proposal.items.map { it.toEntity(proposal.id) },
-        )
-    }
-
-    override fun putConflict(conflict: PlannerConflict, serverPayload: Map<String, Any?>?) {
-        sync.upsertConflict(conflict.toEntity(serverPayload))
-    }
-
-    override fun updateOutbox(operationId: String, transform: (SyncOutboxOperation) -> SyncOutboxOperation) {
-        val current = sync.pending().firstOrNull { it.operationId == operationId }?.toModel()
-            ?: return
-        val updated = transform(current)
-        database.runInTransaction {
-            if (updated.payload != current.payload) {
-                sync.updatePayload(operationId, PlannerJson.write(updated.payload))
-            }
-            sync.updateState(operationId, updated.state.wire, updated.attemptCount)
+    override suspend fun putProposal(proposal: PlanningProposal) {
+        io {
+            proposals.upsertWithItems(
+                proposal.toEntity(),
+                proposal.items.map { it.toEntity(proposal.id) },
+            )
         }
     }
 
-    override fun applyPulledChange(
+    override suspend fun putConflict(conflict: PlannerConflict, serverPayload: Map<String, Any?>?) {
+        io { sync.upsertConflict(conflict.toEntity(serverPayload)) }
+    }
+
+    override suspend fun updateOutbox(operationId: String, transform: (SyncOutboxOperation) -> SyncOutboxOperation) {
+        io {
+            val current = sync.pending().firstOrNull { it.operationId == operationId }?.toModel()
+                ?: return@io
+            val updated = transform(current)
+            database.runInTransaction {
+                if (updated.payload != current.payload) {
+                    sync.updatePayload(operationId, PlannerJson.write(updated.payload))
+                }
+                sync.updateState(operationId, updated.state.wire, updated.attemptCount)
+            }
+        }
+    }
+
+    override suspend fun applyPulledChange(
         entityType: String,
         entityId: String,
         entityVersion: Long,
-        apply: () -> Unit,
-    ): Boolean {
-        var applied = false
-        database.runInTransaction {
-            val inserted = sync.insertApplied(AppliedChangeEntity(entityType, entityId, entityVersion))
-            if (inserted != -1L) {
-                apply()
-                applied = true
-            }
+        apply: suspend () -> Unit,
+    ): Boolean = io {
+        val inserted = sync.insertApplied(AppliedChangeEntity(entityType, entityId, entityVersion))
+        if (inserted == -1L) return@io false
+        try {
+            apply()
+        } catch (e: Exception) {
+            sync.deleteApplied(entityType, entityId, entityVersion)
+            throw e
         }
-        return applied
+        true
     }
 
-    override fun advanceCursor(cursor: SyncCursor) {
-        sync.setCursor(SyncCursorEntity(cursor = cursor.value))
+    override suspend fun advanceCursor(cursor: SyncCursor) {
+        io { sync.setCursor(SyncCursorEntity(cursor = cursor.value)) }
     }
 
-    override fun clearConflict(id: String) {
-        sync.deleteConflict(id)
+    override suspend fun clearConflict(id: String) {
+        io { sync.deleteConflict(id) }
     }
 
-    override fun serverPayloadForConflict(id: String): Map<String, Any?>? =
-        sync.conflictPayload(id)?.let { PlannerJson.readObject(it) }
+    override suspend fun serverPayloadForConflict(id: String): Map<String, Any?>? =
+        io { sync.conflictPayload(id)?.let { PlannerJson.readObject(it) } }
 
     // ---- entity <-> model mapping -----------------------------------------
 

@@ -212,6 +212,9 @@ interface SyncOutboxDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertApplied(change: AppliedChangeEntity): Long
 
+    @Query("DELETE FROM applied_changes WHERE entityType = :entityType AND entityId = :entityId AND entityVersion = :entityVersion")
+    fun deleteApplied(entityType: String, entityId: String, entityVersion: Long)
+
     @Query("SELECT cursor FROM sync_cursor WHERE id = 1")
     fun cursor(): String?
 

@@ -25,4 +25,9 @@ dependencies {
     implementation(project(":core:database"))
     implementation(project(":core:model"))
     implementation(project(":core:network"))
+    // Required (not transitive: core:network keeps coroutines internal):
+    // Dispatchers/Mutex in the Room/in-memory stores. Test-only junit for
+    // the JVM repository/wire-time tests.
+    implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit)
 }

@@ -47,7 +47,7 @@ class PlannerController(
     private val store: PlannerLocalStore,
     private val clock: HamsafarClock,
 ) {
-    fun taskListState(): PlannerScreenState<TaskListUiState> = when (val r = repository.tasks()) {
+    suspend fun taskListState(): PlannerScreenState<TaskListUiState> = when (val r = repository.tasks()) {
         is AppResult.Success -> PlannerScreenState.Content(
             TaskListUiState(
                 tasks = r.value.filter { !it.isDeleted },
@@ -58,7 +58,7 @@ class PlannerController(
         is AppResult.Failure -> PlannerScreenState.ErrorState(r.error.message)
     }
 
-    fun proposalDetailState(proposalId: String): PlannerScreenState<ProposalDetailUiState> {
+    suspend fun proposalDetailState(proposalId: String): PlannerScreenState<ProposalDetailUiState> {
         val proposal = store.proposal(proposalId)
             ?: return PlannerScreenState.ErrorState("Proposal not found locally.")
         val editable = proposal.status == ProposalStatus.PENDING_APPROVAL ||
@@ -86,7 +86,7 @@ class PlannerController(
 
     suspend fun refresh(): AppResult<Unit> = repository.syncNow()
 
-    fun conflictsState(): PlannerScreenState<List<PlannerConflict>> =
+    suspend fun conflictsState(): PlannerScreenState<List<PlannerConflict>> =
         PlannerScreenState.Content(store.conflicts())
 
     suspend fun resolve(conflictId: String, keepClient: Boolean): AppResult<Unit> =
