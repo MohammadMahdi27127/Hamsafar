@@ -1,15 +1,11 @@
-// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
-// No package declaration until the architect finalizes the namespace;
-// do not invent or reuse an old package name. See android/README.md.
+package app.hamsafar.android.core.database
 
 /**
  * Room persistence boundary (:core:database) — Planner schema.
  *
- * Dependency note (B-08): these sources use `androidx.room` APIs.
- * The Room runtime/compiler (KSP) versions are NOT declared anywhere
- * yet — B-08 blocks the Version Catalog. Adding the Gradle module
- * build file with room-runtime + room-compiler requires the
- * architect's version decision; no version is invented here.
+ * Dependency note (B-08, architect-approved): these sources use
+ * `androidx.room` APIs with Room 2.6.1 (runtime + KSP compiler
+ * 2.0.21-1.0.28) declared in `gradle/libs.versions.toml`.
  *
  * Device-local schema (single installed user): server `user_id` is
  * not stored; the authenticated identity is implicit to the install

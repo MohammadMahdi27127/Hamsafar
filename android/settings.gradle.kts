@@ -1,6 +1,15 @@
-// Module includes per Appendix D §D.2. Build/plugin versions and namespaces are
-// BLOCKED/TBD (F.12 #5): no version catalog entries were invented in scaffold.
-// Add pluginManagement/version catalogs only after architect finalizes versions.
+// Module includes per Appendix D §D.2. Versions/namespaces finalized by the
+// architect (B-08 approved decisions): see gradle/libs.versions.toml (Gradle
+// 8.9, AGP 8.7.x, Kotlin 2.0.21, KSP 2.0.21-1.0.28, Room 2.6.1, Coroutines
+// 1.9.x; applicationId/namespace root app.hamsafar.android).
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
 rootProject.name = "Hamsafar"
 include(
     ":app",
@@ -8,6 +17,6 @@ include(
     ":core:datastore", ":core:network", ":core:security", ":core:sync",
     ":core:notifications", ":core:tool-api", ":core:tool-runtime",
     ":core:permissions", ":core:testing",
-    ":feature:chat", ":feature:planner", ":feature:scanner",
+    ":feature:chat", ":feature:planner", ":feature:calendar", ":feature:scanner",
     ":feature:extensions", ":feature:settings",
 )

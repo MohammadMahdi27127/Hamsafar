@@ -381,6 +381,7 @@ paths:
       tags: [Calendar]
       x-blocker: B-06 Google OAuth project/scopes/redirect TBD
       summary: Begin OAuth linking (boundary only; provider config TBD)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartRequest' } } } }
       responses: { '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartResponse' } } } } }
   /calendar/oauth/callback:
     post:
@@ -403,6 +404,63 @@ paths:
       parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
       summary: Disconnect calendar and revoke stored tokens
       responses: { '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarConnection' } } } } }
+  /calendar/connections/{connection_id}/calendars:
+    get:
+      tags: [Calendar]
+      summary: List Google calendars for a connection, with the selected one marked
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: Calendars, content: { application/json: { schema: { $ref: '#/components/schemas/GoogleCalendarOptionPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /calendar/connections/{connection_id}/calendars/select:
+    post:
+      tags: [Calendar]
+      summary: Select the calendar synchronized for this connection (creates its sync state)
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarSelectRequest' } } } }
+      responses:
+        '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarConnection' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /calendar/connections/{connection_id}/enable-write:
+    post:
+      tags: [Calendar]
+      summary: Explicit user opt-in to write synchronization; returns the reauthorization URL (write is applied only if Google grants the write scope)
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /calendar/connections/{connection_id}/records:
+    get:
+      tags: [Calendar]
+      summary: List Task-to-Google-event sync records for a connection (conflicts and external deletions await an explicit user decision)
+      parameters:
+        - { $ref: '#/components/parameters/ConnectionId' }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, synced, conflict, failed, deleted] } }
+      responses:
+        '200': { description: Sync records, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarSyncRecordPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /calendar/connections/{connection_id}/records/{record_id}/resolve:
+    post:
+      tags: [Calendar]
+      x-idempotency: required
+      summary: Explicit user resolution of a conflicted or externally-deleted sync record (never overwrites silently)
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' }, { $ref: '#/components/parameters/RecordId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarResolveRequest' } } } }
+      responses:
+        '200': { description: Resolved record, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarSyncRecord' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
   /scanner/sessions:
     get:
       tags: [Scanner]
@@ -468,6 +526,7 @@ components:
     SessionId: { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
     ScannerSessionId: { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
     FindingId: { name: finding_id, in: path, required: true, schema: { type: string, format: uuid } }
+    RecordId: { name: record_id, in: path, required: true, schema: { type: string, format: uuid } }
   responses:
     NoContent: { description: No content }
     UniformOk: { description: Uniform success (anti-enumeration), content: { application/json: { schema: { type: object, properties: { status: { type: string, example: accepted } } } } } }
@@ -481,6 +540,7 @@ components:
     RateLimited: { description: RATE_LIMITED with Retry-After header, headers: { 'Retry-After': { schema: { type: integer } } }, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     RunNotResumable: { description: RUN_NOT_RESUMABLE - fall back to run snapshot, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     CursorExpired: { description: CURSOR_EXPIRED - re-bootstrap per SYNC_CONTRACT, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    DependencyUnavailable: { description: DEPENDENCY_UNAVAILABLE (provider/KMS unconfigured or provider failure; retryable), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
   schemas:
     ErrorEnvelope:
       type: object
@@ -897,6 +957,61 @@ components:
         status: { type: string, enum: [connected, expired, revoked, error] }
         granted_scopes: { type: array, items: { type: string } }
         connected_at: { type: ["string", "null"], format: date-time }
+        calendar_id: { type: ["string", "null"], description: 'Selected Google calendar id; NULL until the user selects a calendar (per-calendar sync cursor lives in calendar_sync_state)' }
+        write_enabled: { type: boolean, description: 'Explicit user opt-in to write synchronization; true only after opt-in AND Google grants the write scope' }
+    CalendarOAuthStartRequest:
+      type: object
+      properties:
+        write: { type: boolean, default: false, description: 'Only accepted together with connection_id (reauthorization); initial connect is always read-only' }
+        connection_id: { allOf: [ { $ref: '#/components/schemas/Uuid' } ], description: 'Existing connection to reauthorize (write opt-in)' }
+    GoogleCalendarOption:
+      type: object
+      properties:
+        id: { type: string }
+        summary: { type: ["string", "null"] }
+        primary: { type: boolean }
+        selected: { type: boolean }
+    GoogleCalendarOptionPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/GoogleCalendarOption' } } }
+    CalendarSyncRecord:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        task_id: { type: ["string", "null"], format: uuid }
+        remote_event_id: { type: ["string", "null"] }
+        direction: { type: string, enum: [to_google, from_google, bidirectional] }
+        status: { type: string, enum: [pending, synced, conflict, failed, deleted] }
+        provider_version: { type: ["string", "null"], description: 'Remote ETag/version' }
+        error_code: { type: ["string", "null"] }
+        last_synced_at: { type: ["string", "null"], format: date-time }
+    CalendarSyncRecordPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/CalendarSyncRecord' } } }
+    CalendarSelectRequest:
+      type: object
+      required: [calendar_id]
+      properties: { calendar_id: { type: string } }
+    CalendarResolveRequest:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [keep_local, keep_remote, delete_local, keep_deleted] }
+    CalendarSyncSummary:
+      type: object
+      description: 'Outcome of one inline sync run (MVP executes sync inline; no worker phase yet)'
+      properties:
+        inbound_created: { type: integer }
+        inbound_updated: { type: integer }
+        external_deletions: { type: integer }
+        conflicts: { type: integer }
+        pushed: { type: integer }
+        failed: { type: integer }
+        skipped_unchanged: { type: integer }
+        skipped_deleted_record: { type: integer }
+        write_blocked: { type: boolean }
+        status: { type: string }
+        error_code: { type: ["string", "null"] }
     CalendarConnectionPage:
       type: object
       properties: { items: { type: array, items: { $ref: '#/components/schemas/CalendarConnection' } } }
@@ -908,7 +1023,10 @@ components:
       properties: { code: { type: string }, state: { type: string } }
     CalendarSyncAccepted:
       type: object
-      properties: { connection_id: { $ref: '#/components/schemas/Uuid' }, status: { type: string, enum: [pending, running] } }
+      properties:
+        connection_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [pending, running] }
+        result: { $ref: '#/components/schemas/CalendarSyncSummary' }
     ScannerSessionCreate:
       type: object
       required: [device_id, report_type]

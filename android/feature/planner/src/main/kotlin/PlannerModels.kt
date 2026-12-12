@@ -1,6 +1,6 @@
-// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
-// No package declaration until the architect finalizes the namespace;
-// do not invent or reuse an old package name. See android/README.md.
+package app.hamsafar.android.feature.planner
+
+import app.hamsafar.android.core.model.DeviceId
 
 /**
  * Planner domain models (Phase 5, canonical enums — STATE_MACHINES/C-01).

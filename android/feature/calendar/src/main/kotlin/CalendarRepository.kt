@@ -1,6 +1,9 @@
-// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
-// No package declaration until the architect finalizes the namespace;
-// do not invent or reuse an old package name. See android/README.md.
+package app.hamsafar.android.feature.calendar
+
+import app.hamsafar.android.core.network.ApiRequest
+import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.common.AppResult
+import app.hamsafar.android.core.network.HamsafarApiTransport
 
 import java.util.UUID
 

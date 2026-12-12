@@ -4,16 +4,17 @@ Modular Kotlin / Jetpack Compose app per Appendix D of
 `../Hamsafar_Technical_Architecture_v2_FA.md`. This stage is **Android
 Foundation only**: source-code architectural boundaries (interfaces and
 pure models). No feature behavior, no device scanning, no permission
-requests, no backend connections, and no Gradle build files.
+requests yet. Build configuration is finalized (B-08 approved decisions:
+applicationId `app.hamsafar.android`, Gradle 8.9 / AGP 8.7.x / Kotlin
+2.0.21 / KSP 2.0.21-1.0.28 / Room 2.6.1 / Coroutines 1.9.x, compileSdk &
+targetSdk 35, minSdk 28) — see `gradle/libs.versions.toml`. No build has
+been run yet (architect performs build validation).
 
-> **Package/namespace BLOCKED:** the final namespace/applicationId and all
-> Kotlin/AGP/Gradle/Compose/library versions are unresolved (F.12 #5 / B-08).
-> Kotlin files therefore carry a header comment and **no `package`
-> declaration** instead of an invented or copied package name. When the
-> architect finalises the namespace, files are placed under that package
-> path unchanged. No `build.gradle.kts` exists yet for any module — adding
-> one requires the finalised Version Catalog first. Exception:
-> `settings.gradle.kts` only `include(...)`s the modules below.
+> **Package/namespace FINALIZED (B-08):** applicationId and every module
+> namespace/package derive from `app.hamsafar.android` (module paths;
+> `tool-api`/`tool-runtime` → `toolapi`/`toolruntime`). Every Kotlin file
+> carries its module `package` declaration. `build.gradle.kts` exists for
+> every module listed below (including `:feature:calendar`).
 
 ## Modules and responsibilities
 

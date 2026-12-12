@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".HamsafarApplication"
+        android:label="Hamsafar"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!--
+              Google OAuth return (approved fallback, architect decision D):
+              the Google-registered redirect URI points at the BACKEND
+              callback, never directly at the app. The backend then hands
+              the browser back to this custom scheme carrying code+state,
+              which MainActivity forwards to POST /api/v1/calendar/oauth/callback.
+              An HTTPS Android App Link is preferred once a production
+              domain + /.well-known/assetlinks.json + signing SHA-256 exist
+              (B-06 prerequisites, currently missing — no domain is invented).
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="hamsafar"
+                    android:host="oauth"
+                    android:path="/callback" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

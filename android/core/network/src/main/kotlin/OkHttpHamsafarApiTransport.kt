@@ -1,0 +1,78 @@
+package app.hamsafar.android.core.network
+
+import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.common.AppResult
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/**
+ * OkHttp-backed [HamsafarApiTransport] (approved B-08 decision; no
+ * Retrofit). Environment-specific base URLs are constructor-injected
+ * by the composition root in :app — never hardcoded here and never
+ * carrying credentials. Paths stay relative and under /api/v1.
+ *
+ * Transport-level failures (DNS/IO/timeout) fail as a retryable
+ * NETWORK_ERROR AppError; HTTP error statuses are returned as
+ * ApiResponse so feature repositories keep interpreting the backend
+ * error envelope (code/message/retryable) in one place.
+ */
+class OkHttpHamsafarApiTransport(
+    private val baseUrl: String,
+    private val client: OkHttpClient = OkHttpClient(),
+) : HamsafarApiTransport {
+
+    private val normalizedBaseUrl: String = baseUrl.trimEnd('/')
+
+    override suspend fun execute(request: ApiRequest): AppResult<ApiResponse> {
+        val httpRequest = buildRequest(request)
+        return try {
+            withContext(Dispatchers.IO) {
+                client.newCall(httpRequest).execute().use { response ->
+                    AppResult.Success(
+                        ApiResponse(
+                            statusCode = response.code,
+                            bodyJson = response.body?.string(),
+                        )
+                    )
+                }
+            }
+        } catch (e: IOException) {
+            AppResult.Failure(
+                AppError(
+                    code = "NETWORK_ERROR",
+                    message = e.message ?: "network request failed",
+                    retryable = true,
+                )
+            )
+        }
+    }
+
+    private fun buildRequest(request: ApiRequest): Request {
+        val builder = Request.Builder()
+            .url(normalizedBaseUrl + request.path)
+        for ((name, value) in request.headers) {
+            builder.header(name, value)
+        }
+        val method = request.method.uppercase()
+        val body = request.bodyJson
+            ?.toRequestBody("application/json".toMediaType())
+        // OkHttp requires a body for POST/PUT/PATCH; empty JSON object
+        // body preserves the backend's "empty object" semantics.
+        val effectiveBody = body ?: if (method in BODY_METHODS) {
+            "{}".toRequestBody("application/json".toMediaType())
+        } else {
+            null
+        }
+        builder.method(method, effectiveBody)
+        return builder.build()
+    }
+
+    private companion object {
+        val BODY_METHODS = setOf("POST", "PUT", "PATCH")
+    }
+}

@@ -4,4 +4,4 @@ Application/composition root boundary (Architecture Appendix D §D.2.1): Applica
 
 **Status:** Foundation source boundary added (`src/main/kotlin/HamsafarApplication.kt`, `MainActivity.kt`, `HamsafarAppContainer.kt`, `TopLevelNavigator.kt`) — no DI graph, navigation graph, or feature wiring yet; no build file.
 
-**BLOCKED/TBD:** applicationId/namespace and all plugin/dependency versions are unresolved (F.12 #5). No `build.gradle.kts`, manifest package, or version was invented in this task.
+**B-08 approved (architect decision):** namespace/package finalized under `app.hamsafar.android`; versions in `gradle/libs.versions.toml`; module build file present.

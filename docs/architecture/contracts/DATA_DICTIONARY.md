@@ -74,14 +74,15 @@ Canonical source: Architecture §47. `NN`=NOT NULL, `Y`=nullable. All ids `UUID`
 (Recurrence generation/DST expansion model beyond stored RRULE: **TBD, B-11**.)
 
 ### calendar_connections
-`id UUID NN PK` · `user_id UUID NN FK` · `provider VARCHAR(24) NN` google (current) · `provider_account_id VARCHAR(255) Y` opaque · `status VARCHAR(16) NN` connected/expired/revoked/error · `access_token_ciphertext, refresh_token_ciphertext BYTEA Y` envelope-encrypted, key outside DB · `token_key_version VARCHAR(40) Y` · `token_expires_at Y` · `granted_scopes TEXT[] NN` actually granted · `connected_at, revoked_at Y` · `created_at, updated_at NN`
+`id UUID NN PK` · `user_id UUID NN FK` · `provider VARCHAR(24) NN` google (current) · `provider_account_id VARCHAR(255) Y` opaque · `calendar_id VARCHAR(255) Y` selected-calendar pointer (architecture SS35.6); NULL until the user selects a calendar; the per-calendar sync cursor lives in calendar_sync_state.calendar_id · `status VARCHAR(16) NN` connected/expired/revoked/error · `access_token_ciphertext, refresh_token_ciphertext BYTEA Y` envelope-encrypted, key outside DB · `token_dek_ciphertext BYTEA Y` KEK-wrapped per-connection DEK of the envelope scheme (key material outside DB) · `token_key_version VARCHAR(40) Y` · `token_expires_at Y` · `granted_scopes TEXT[] NN` actually granted · `write_enabled BOOLEAN NN default false` explicit user opt-in; true only after opt-in AND Google grants the write scope · `connected_at, revoked_at Y` · `created_at, updated_at NN` · `UQ(user_id, id)` composite ownership (locked pattern).
+Invariant: a selected `calendar_id` must have a corresponding `calendar_sync_state` row before synchronization begins.
 (Google OAuth project/scopes/redirect: **TBD, B-06**.)
 
 ### calendar_sync_state
-`id UUID NN PK` · `user_id, connection_id UUID NN` composite FK · `calendar_id VARCHAR(255) NN UQ(connection_id,calendar_id)` · `sync_token_ciphertext BYTEA Y` encrypted · `last_synced_at Y` · `status VARCHAR(16) NN` idle/running/error/needs_full_sync · `updated_at NN`
+`id UUID NN PK` · `user_id, connection_id UUID NN` composite FK · `calendar_id VARCHAR(255) NN UQ(connection_id,calendar_id)` identifies the calendar this row's independent sync cursor belongs to (distinct from the selected-calendar pointer on the connection) · `sync_token_ciphertext BYTEA Y` encrypted · `last_synced_at Y` · `status VARCHAR(16) NN` idle/running/error/needs_full_sync · `last_error_code VARCHAR(80) Y` last sync failure code; NULL when healthy · `updated_at NN`
 
 ### calendar_sync_records
-`id UUID NN PK` · `user_id, connection_id UUID NN` composite FK · `task_id UUID Y` composite FK · `remote_event_id VARCHAR(255) Y` unique-partial per connection · `direction VARCHAR(12) NN` to_google/from_google/bidirectional · `status VARCHAR(16) NN` pending/synced/conflict/failed/deleted · `last_synced_at Y` · `provider_version VARCHAR(255) Y` remote ETag/version · `error_code VARCHAR(80) Y` · `created_at, updated_at NN`
+`id UUID NN PK` · `user_id, connection_id UUID NN` composite FK · `task_id UUID Y` composite FK · `remote_event_id VARCHAR(255) Y` unique-partial per connection · `UQ(connection_id, task_id)` partial WHERE `task_id IS NOT NULL` (one mapping per task per connection) · `direction VARCHAR(12) NN` to_google/from_google/bidirectional · `status VARCHAR(16) NN` pending/synced/conflict/failed/deleted · `last_synced_at Y` · `provider_version VARCHAR(255) Y` remote ETag/version · `local_version_at_sync BIGINT Y` task version at last successful sync (conflict base) · `error_code VARCHAR(80) Y` · `created_at, updated_at NN`
 
 ## Scanner, storage, sync, operations
 

@@ -1,6 +1,6 @@
-// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
-// No package declaration until the architect finalizes the namespace;
-// do not invent or reuse an old package name. See android/README.md.
+package app.hamsafar.android.core.toolapi
+
+import app.hamsafar.android.core.common.AppError
 
 /**
  * Local Tool contract (Appendix D / C-06): a versioned manifest + a request
