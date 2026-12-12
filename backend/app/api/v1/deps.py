@@ -46,5 +46,40 @@ def get_sync_service(request: Request):
     return _service_from_state(request, "sync_service", SyncService)
 
 
+def get_calendar_service(request: Request):
+    """Phase 6 CalendarService. Built from settings + DB runtime; tests
+    override the dependency (or app.state.calendar_service) with a fake
+    Google client. An invalid/absent KEK fails closed: the service is
+    constructed with encryptor=None and every entry point returns 503."""
+    service = getattr(request.app.state, "calendar_service", None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
+    from app.domains.calendar.service import CalendarService
+    from app.providers.google.client import GoogleHttpCalendarClient
+
+    settings = request.app.state.settings
+    encryptor = None
+    if settings.token_kek:
+        try:
+            encryptor = EnvelopeEncryptor(settings.token_kek,
+                                          version=settings.token_kek_version)
+        except TokenCryptoError:
+            encryptor = None
+
+    def client_factory():
+        return GoogleHttpCalendarClient(
+            client_id=settings.google_client_id or "",
+            client_secret=settings.google_client_secret or "")
+
+    service = CalendarService(runtime.session_factory, settings, encryptor, client_factory)
+    request.app.state.calendar_service = service
+    return service
+
+
 __all__ = ["get_settings", "get_db_session", "get_agent_components",
-           "get_planner_service", "get_sync_service"]
+           "get_planner_service", "get_sync_service", "get_calendar_service"]

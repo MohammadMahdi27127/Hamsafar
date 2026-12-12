@@ -37,6 +37,7 @@ EXPECTED = {
     "pending_confirmations", "tool_grants",
     "planning_proposals", "planning_proposal_items", "tasks", "task_reminders",
     "sync_operations", "sync_changes", "sync_conflicts", "idempotency_records",
+    "calendar_connections", "calendar_sync_state", "calendar_sync_records",
 }
 
 

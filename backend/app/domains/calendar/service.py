@@ -1,4 +1,1027 @@
-"""Calendar domain boundary. Google OAuth/sync NOT implemented (blocked B-06).
+"""Google Calendar service (Phase 6): OAuth, token custody, two-way sync.
 
-Scaffold placeholder: intentionally no business logic.
+Mandatory rules implemented here (Phase 6 brief + canonical §40
+transaction boundaries):
+
+- Connecting never by itself grants write: the initial authorize URL
+  requests the read-only scope only; the write scope is requested only
+  through ``enable_write`` reauthorization after the user explicitly
+  opts in, and outbound writes additionally check
+  ``connection.write_enabled`` + granted write scope on every run.
+- Google API calls happen OUTSIDE database transactions. Every sync
+  phase is: short DB read/claim transaction -> provider calls ->
+  short DB write transaction with the idempotent result (canonical
+  "Calendar sync" row, architecture §40).
+- An unapproved Proposal is never touched: only persisted Tasks
+  (which exist only after approval or manual creation) are pushed,
+  and tombstoned/completed/cancelled tasks are never pushed.
+- Inbound sync cursors (provider sync tokens) are saved ONLY in the
+  same transaction that commits the fully applied batch, after every
+  page was fetched successfully.
+- External deletion never deletes a local Task: the record is marked
+  ``deleted``/``external_deleted`` for an explicit user decision.
+- Conflicts (ETag mismatch with local edits) are recorded, never
+  silently overwritten; resolution is an explicit user action.
+- Tokens exist in plaintext only in memory; at rest they are
+  AES-256-GCM envelope ciphertexts (see app.core.token_crypto). Sync
+  tokens are likewise encrypted in calendar_sync_state.
+
+Provider configuration (client id/secret/redirect URI) is
+environment-only (B-06); without it every entry point fails closed
+with 503 — no fake connection is ever created.
 """
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.core.errors import (
+    ConflictAppError,
+    DependencyUnavailableError,
+    NotFoundAppError,
+    ValidationAppError,
+)
+from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
+from app.db.models.calendar import CalendarConnection, CalendarSyncRecord
+from app.db.models.planner import Task
+from app.domains.calendar import repository as repo
+from app.domains.planner.repository import append_change, get_task
+from app.domains.planner.timeutil import require_timezone
+from app.providers.google.client import (
+    GOOGLE_AUTH_URL,
+    SCOPE_OPENID,
+    SCOPE_READONLY,
+    SCOPE_WRITE,
+    GoogleApiError,
+    GoogleCalendarClient,
+    TokenResult,
+)
+
+_EXT_PROP = "hamsafar_task_id"
+_STATE_TTL = timedelta(minutes=10)
+_TOKEN_SKEW = timedelta(seconds=60)
+_PUSHABLE_STATUSES = {"pending", "todo", "in_progress"}
+_FULL_SYNC_WINDOW = timedelta(days=30)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _uid(value) -> uuid.UUID:
+    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _aware(value: datetime) -> datetime:
+    """SQLite returns naive datetimes in tests/dev; stored values are
+    UTC by construction, so naive means UTC here (never for wire data)."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _task_snapshot(task: Task) -> dict:
+    return {
+        "title": task.title, "status": task.status, "version": task.version,
+        "start_at": task.start_at.isoformat() if task.start_at else None,
+        "due_at": task.due_at.isoformat() if task.due_at else None,
+    }
+
+
+def _event_fields(event: dict) -> dict | None:
+    """Google event -> internal task fields. None if unschedulable."""
+    start = event.get("start") or {}
+    end = event.get("end") or {}
+    tz_name = start.get("timeZone") or event.get("timeZone") or "UTC"
+    try:
+        tz_name = require_timezone(tz_name)
+    except Exception:  # noqa: BLE001 - unknown provider tz falls back to UTC
+        tz_name = "UTC"
+    if start.get("dateTime"):
+        start_at = _parse_dt(start["dateTime"])
+        due_at = _parse_dt(end.get("dateTime")) or start_at
+        all_day = False
+    elif start.get("date"):
+        start_at = _parse_dt(start["date"] + "T00:00:00+00:00")
+        due_at = _parse_dt((end.get("date") or start["date"]) + "T00:00:00+00:00")
+        all_day = True
+    else:
+        return None
+    if start_at is None:
+        return None
+    return {
+        "title": (event.get("summary") or "(untitled)").strip()[:240] or "(untitled)",
+        "description": event.get("description"),
+        "start_at": start_at, "due_at": due_at,
+        "timezone": tz_name, "all_day": all_day,
+    }
+
+
+def _event_body(task: Task) -> dict:
+    start_at = task.start_at or task.due_at
+    due_at = task.due_at or task.start_at
+    body: dict = {
+        "summary": task.title,
+        "description": task.description,
+        "extendedProperties": {"private": {_EXT_PROP: str(task.id)}},
+    }
+    if task.all_day:
+        body["start"] = {"date": start_at.date().isoformat()}
+        body["end"] = {"date": due_at.date().isoformat()}
+    else:
+        body["start"] = {"dateTime": start_at.isoformat(), "timeZone": task.timezone}
+        body["end"] = {"dateTime": due_at.isoformat(), "timeZone": task.timezone}
+    return body
+
+
+def _serialize_connection(conn: CalendarConnection) -> dict:
+    """OPENAPI CalendarConnection shape (+ additive calendar_id /
+    write_enabled the client needs to drive selection and write opt-in).
+    Token material is never serialized."""
+    return {
+        "id": str(conn.id),
+        "provider": conn.provider,
+        "status": conn.status,
+        "granted_scopes": list(conn.granted_scopes or []),
+        "connected_at": conn.connected_at.isoformat() if conn.connected_at else None,
+        "calendar_id": conn.calendar_id,
+        "write_enabled": bool(conn.write_enabled),
+    }
+
+
+def _serialize_record(record: CalendarSyncRecord) -> dict:
+    return {
+        "id": str(record.id),
+        "task_id": str(record.task_id) if record.task_id else None,
+        "remote_event_id": record.remote_event_id,
+        "direction": record.direction,
+        "status": record.status,
+        "provider_version": record.provider_version,
+        "error_code": record.error_code,
+        "last_synced_at": record.last_synced_at.isoformat() if record.last_synced_at else None,
+    }
+
+
+def _conn_snapshot(conn):
+    """Detached connection fields needed outside a transaction (ORM
+    instances expire on commit; provider calls run between sessions)."""
+    import types as _types
+    return _types.SimpleNamespace(
+        id=conn.id, token_dek_ciphertext=conn.token_dek_ciphertext,
+        granted_scopes=list(conn.granted_scopes or []),
+        write_enabled=bool(conn.write_enabled), calendar_id=conn.calendar_id)
+
+
+def _task_ns(task):
+    """Detached task fields for provider calls outside a transaction."""
+    import types as _types
+    return _types.SimpleNamespace(
+        id=task.id, title=task.title, description=task.description,
+        start_at=task.start_at, due_at=task.due_at, timezone=task.timezone,
+        all_day=task.all_day, version=task.version)
+
+
+class CalendarService:
+    def __init__(self, session_factory, settings: Settings,
+                 encryptor: EnvelopeEncryptor | None,
+                 client_factory):
+        self._factory = session_factory
+        self._settings = settings
+        self._crypto = encryptor
+        self._client_factory = client_factory  # () -> GoogleCalendarClient
+
+    # -- configuration guards -------------------------------------------------
+    def _require_configured(self) -> None:
+        if self._crypto is None:
+            raise DependencyUnavailableError(
+                "Token encryption is not configured (set HAMSAFAR_TOKEN_KEK).")
+        if not self._settings.google_configured:
+            raise DependencyUnavailableError(
+                "Google Calendar is not configured (GOOGLE_CLIENT_ID / "
+                "GOOGLE_CLIENT_SECRET / GOOGLE_REDIRECT_URI).")
+
+    def _client(self) -> GoogleCalendarClient:
+        return self._client_factory()
+
+    # -- OAuth state (CSRF) -----------------------------------------------------
+    def _encode_state(self, user_id, *, write: bool, connection_id: str | None,
+                      code_verifier: str) -> str:
+        payload = {
+            "uid": str(user_id), "write": write,
+            "conn": connection_id, "verifier": code_verifier,
+            "exp": int((_now() + _STATE_TTL).timestamp()),
+            "nonce": secrets.token_hex(16),
+        }
+        blob = self._crypto.encrypt_kek(json.dumps(payload).encode("utf-8"))
+        return _b64url(blob)
+
+    def _decode_state(self, user_id, state: str) -> dict:
+        """AES-GCM integrity is the signature: any tampering, expiry, or
+        user mismatch fails closed. (Stateless by design: Google codes
+        are single-use, and replays cannot create a second connection —
+        complete_oauth upserts by provider account.)"""
+        try:
+            raw = base64.urlsafe_b64decode(state + "=" * (-len(state) % 4))
+            payload = json.loads(self._crypto.decrypt_kek(raw))
+        except (TokenCryptoError, ValueError) as exc:
+            raise ValidationAppError("Invalid OAuth state.") from exc
+        if int(payload.get("exp", 0)) < int(_now().timestamp()):
+            raise ValidationAppError("Expired OAuth state; restart the connection flow.")
+        if str(payload.get("uid")) != str(user_id):
+            raise ValidationAppError("OAuth state does not belong to this user.")
+        if not payload.get("verifier"):
+            raise ValidationAppError("Invalid OAuth state.")
+        return payload
+
+    # -- OAuth entry points -----------------------------------------------------
+    async def start_oauth(self, user_id, *, write: bool = False,
+                          connection_id: str | None = None) -> dict:
+        self._require_configured()
+        if write and not connection_id:
+            raise ValidationAppError(
+                "Write scope is only requested by reauthorizing an existing "
+                "connection after explicit opt-in (enable-write).")
+        if connection_id:
+            async with self._factory() as session:
+                conn = await repo.get_connection(session, user_id, connection_id)
+                if conn is None:
+                    raise NotFoundAppError("Calendar connection not found.")
+        code_verifier = secrets.token_urlsafe(48)
+        challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        scope = SCOPE_WRITE if write else SCOPE_READONLY
+        params = {
+            "client_id": self._settings.google_client_id,
+            "redirect_uri": self._settings.google_redirect_uri,
+            "response_type": "code",
+            "scope": f"{SCOPE_OPENID} {scope}",
+            "access_type": "offline",
+            "prompt": "consent",
+            "include_granted_scopes": "true",
+            "state": self._encode_state(user_id, write=write,
+                                        connection_id=connection_id,
+                                        code_verifier=code_verifier),
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        return {"authorization_url": f"{GOOGLE_AUTH_URL}?{urlencode(params)}"}
+
+    async def enable_write(self, user_id, connection_id) -> dict:
+        """Explicit user opt-in: issues a reauthorization URL asking for
+        the write scope. ``write_enabled`` flips only when Google grants
+        it in the callback — starting the flow grants nothing."""
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Connection is revoked; reconnect first.",
+                                       code="CONNECTION_REVOKED")
+        return await self.start_oauth(user_id, write=True, connection_id=str(connection_id))
+
+    def _store_tokens(self, conn: CalendarConnection, tokens: TokenResult,
+                      *, requested_scopes: list[str]) -> None:
+        """Encrypt (or re-encrypt) token fields on ``conn`` in place."""
+        if conn.token_dek_ciphertext:
+            dek = self._crypto.unwrap_dek(conn.token_dek_ciphertext)
+            wrapped = conn.token_dek_ciphertext
+        else:
+            dek = self._crypto.new_dek()
+            wrapped = self._crypto.wrap_dek(dek)
+        conn.token_dek_ciphertext = wrapped
+        conn.token_key_version = self._crypto.version
+        conn.access_token_ciphertext = self._crypto.encrypt_with_dek(dek, tokens.access_token)
+        if tokens.refresh_token:
+            conn.refresh_token_ciphertext = self._crypto.encrypt_with_dek(dek, tokens.refresh_token)
+        conn.token_expires_at = _now() + timedelta(seconds=tokens.expires_in)
+        conn.granted_scopes = list(tokens.scopes or requested_scopes)
+
+    def _decrypt(self, conn: CalendarConnection) -> tuple[str | None, str | None]:
+        if not conn.token_dek_ciphertext or not conn.access_token_ciphertext:
+            return None, None
+        dek = self._crypto.unwrap_dek(conn.token_dek_ciphertext)
+        access = self._crypto.decrypt_with_dek(dek, conn.access_token_ciphertext)
+        refresh = (self._crypto.decrypt_with_dek(dek, conn.refresh_token_ciphertext)
+                   if conn.refresh_token_ciphertext else None)
+        return access, refresh
+
+    async def complete_oauth(self, user_id, *, code: str, state: str) -> dict:
+        self._require_configured()
+        payload = self._decode_state(user_id, state)
+        client = self._client()
+        try:
+            tokens = await client.exchange_code(
+                code=code, code_verifier=payload["verifier"],
+                redirect_uri=self._settings.google_redirect_uri)
+        except GoogleApiError as exc:
+            if exc.code == "invalid_grant":
+                raise ValidationAppError(
+                    "Authorization code exchange failed; restart the connection flow.") from exc
+            raise
+        account_id = None
+        try:
+            info = await client.get_userinfo(access_token=tokens.access_token)
+            account_id = info.get("sub") or info.get("email")
+        except GoogleApiError:
+            account_id = None  # hint only; never required for custody
+        granted_write = SCOPE_WRITE in (tokens.scopes or [])
+        requested = [SCOPE_OPENID, SCOPE_WRITE if payload.get("write") else SCOPE_READONLY]
+        async with self._factory() as session:
+            conn = None
+            if payload.get("conn"):
+                conn = await repo.get_connection(session, user_id, payload["conn"])
+                if conn is None:
+                    raise NotFoundAppError("Calendar connection not found.")
+            elif account_id:
+                conn = await repo.find_connection_by_account(session, user_id, str(account_id))
+            if conn is None:
+                conn = CalendarConnection(
+                    user_id=_uid(user_id), provider="google",
+                    provider_account_id=str(account_id) if account_id else None,
+                    status="connected", granted_scopes=[],
+                    connected_at=_now())
+                session.add(conn)
+                await session.flush()
+            if account_id:
+                conn.provider_account_id = str(account_id)
+            self._store_tokens(conn, tokens, requested_scopes=requested)
+            conn.status = "connected"
+            conn.revoked_at = None
+            conn.connected_at = conn.connected_at or _now()
+            if payload.get("write") and granted_write:
+                conn.write_enabled = True
+            await session.commit()
+            await session.refresh(conn)
+            return _serialize_connection(conn)
+
+    async def list_connections(self, user_id) -> dict:
+        async with self._factory() as session:
+            conns = await repo.list_connections(session, user_id)
+            return {"items": [_serialize_connection(c) for c in conns]}
+
+    async def disconnect(self, user_id, connection_id) -> dict:
+        """Revoke at the provider (best effort) and wipe local token
+        material. Local wipe always happens: a network failure must not
+        leave usable tokens behind."""
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                return _serialize_connection(conn)
+            refresh_token = None
+            if self._crypto is not None and conn.token_dek_ciphertext and conn.refresh_token_ciphertext:
+                try:
+                    refresh_token = self._decrypt(conn)[1]
+                except TokenCryptoError:
+                    refresh_token = None
+        if refresh_token:
+            try:
+                await self._client().revoke_token(token=refresh_token)
+            except GoogleApiError:
+                pass  # best effort; local wipe below is authoritative
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            conn.status = "revoked"
+            conn.access_token_ciphertext = None
+            conn.refresh_token_ciphertext = None
+            conn.token_dek_ciphertext = None
+            conn.token_key_version = None
+            conn.token_expires_at = None
+            conn.write_enabled = False
+            conn.revoked_at = _now()
+            await session.commit()
+            await session.refresh(conn)
+            return _serialize_connection(conn)
+
+    # -- token resolution -------------------------------------------------------
+    async def _resolve_access_token(self, user_id, connection_id) -> str:
+        """Return a usable access token, refreshing outside any DB
+        transaction when expiry is near. invalid_grant marks the
+        connection ``expired`` (reauthorization required)."""
+        if self._crypto is None:
+            raise DependencyUnavailableError(
+                "Token encryption is not configured (set HAMSAFAR_TOKEN_KEK).")
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            try:
+                access, refresh = self._decrypt(conn)
+            except TokenCryptoError as exc:
+                raise DependencyUnavailableError(
+                    "Stored calendar credentials are unreadable; reconnect required.") from exc
+            expires_at = _aware(conn.token_expires_at) if conn.token_expires_at else None
+        if access and expires_at and expires_at > _now() + _TOKEN_SKEW:
+            return access
+        if not refresh:
+            raise ConflictAppError("Calendar connection needs reauthorization.",
+                                   code="REAUTHORIZATION_REQUIRED")
+        try:
+            fresh = await self._client().refresh_access_token(refresh_token=refresh)
+        except GoogleApiError as exc:
+            if exc.code == "invalid_grant":
+                async with self._factory() as session:
+                    conn = await repo.get_connection(session, user_id, connection_id)
+                    if conn is not None and conn.status != "revoked":
+                        conn.status = "expired"
+                        await session.commit()
+                raise ConflictAppError("Calendar connection needs reauthorization.",
+                                       code="REAUTHORIZATION_REQUIRED") from exc
+            raise
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            self._store_tokens(conn, fresh, requested_scopes=list(conn.granted_scopes or []))
+            await session.commit()
+        return fresh.access_token
+
+    async def _selected_calendar(self, user_id, connection_id, access_token: str) -> str:
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            selected = conn.calendar_id
+        if selected:
+            return selected
+        calendars = await self._client().list_calendars(access_token=access_token)
+        primary = next((c for c in calendars if c.get("primary")), calendars[0] if calendars else None)
+        if primary is None:
+            raise ConflictAppError("No Google calendar is available for this account.",
+                                   code="NO_CALENDAR")
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            conn.calendar_id = primary["id"]
+            await repo.ensure_sync_state(session, user_id, connection_id, primary["id"])
+            await session.commit()
+        return primary["id"]
+
+    # -- calendar selection -------------------------------------------------------
+    async def list_calendars(self, user_id, connection_id) -> dict:
+        access = await self._resolve_access_token(user_id, connection_id)
+        calendars = await self._client().list_calendars(access_token=access)
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            selected = conn.calendar_id if conn else None
+        return {"items": [
+            {"id": c["id"], "summary": c.get("summary"),
+             "primary": bool(c.get("primary")),
+             "selected": c["id"] == selected}
+            for c in calendars]}
+
+    async def select_calendar(self, user_id, connection_id, calendar_id: str) -> dict:
+        access = await self._resolve_access_token(user_id, connection_id)
+        calendars = await self._client().list_calendars(access_token=access)
+        if calendar_id not in {c["id"] for c in calendars}:
+            raise ValidationAppError("Unknown calendar_id for this connection.",
+                                     details=[{"field": "calendar_id", "type": "not_found"}])
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            conn.calendar_id = calendar_id
+            await repo.ensure_sync_state(session, user_id, connection_id, calendar_id)
+            await session.commit()
+            await session.refresh(conn)
+            return _serialize_connection(conn)
+
+    async def list_records(self, user_id, connection_id, *, status: str | None = None) -> dict:
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            records = await repo.list_records(session, user_id, connection_id, status=status)
+            return {"items": [_serialize_record(r) for r in records]}
+
+    # -- inbound sync ---------------------------------------------------------------
+    async def _inbound_phase(self, user_id, conn, access: str,
+                             calendar_id: str, summary: dict) -> None:
+        client = self._client()
+        async with self._factory() as session:
+            state = await repo.ensure_sync_state(session, user_id, conn.id, calendar_id)
+            await session.commit()
+            sync_token = None
+            if state.sync_token_ciphertext and conn.token_dek_ciphertext:
+                try:
+                    dek = self._crypto.unwrap_dek(conn.token_dek_ciphertext)
+                    sync_token = self._crypto.decrypt_with_dek(dek, state.sync_token_ciphertext)
+                except TokenCryptoError:
+                    sync_token = None
+        events: list[dict] = []
+        next_sync_token: str | None = None
+        try:
+            page_token = None
+            first = True
+            while True:
+                page = await client.list_events(
+                    access_token=access, calendar_id=calendar_id,
+                    sync_token=sync_token if first else None,
+                    page_token=page_token,
+                    time_min=None if (sync_token or page_token) else (_now() - _FULL_SYNC_WINDOW).isoformat())
+                events.extend(page.items)
+                summary["inbound_pages"] += 1
+                first = False
+                if page.next_sync_token:
+                    next_sync_token = page.next_sync_token
+                page_token = page.next_page_token
+                if not page_token:
+                    break
+        except GoogleApiError as exc:
+            if exc.code == "sync_token_invalid":
+                # Provider expired the cursor: full resync next run.
+                async with self._factory() as session:
+                    state = await repo.ensure_sync_state(session, user_id, conn.id, calendar_id)
+                    state.sync_token_ciphertext = None
+                    state.status = "needs_full_sync"
+                    state.last_error_code = "sync_token_invalid"
+                    await session.commit()
+                raise
+            async with self._factory() as session:
+                state = await repo.ensure_sync_state(session, user_id, conn.id, calendar_id)
+                state.status = "error"
+                state.last_error_code = exc.code
+                await session.commit()
+            raise
+        # Apply the complete batch + save cursor in ONE transaction: the
+        # cursor becomes visible only with the fully committed batch.
+        dek = self._crypto.unwrap_dek(conn.token_dek_ciphertext)
+        async with self._factory() as session:
+            for event in events:
+                await self._apply_inbound_event(session, user_id, conn, calendar_id, event, summary)
+            state = await repo.ensure_sync_state(session, user_id, conn.id, calendar_id)
+            state.sync_token_ciphertext = (
+                self._crypto.encrypt_with_dek(dek, next_sync_token) if next_sync_token else None)
+            state.last_synced_at = _now()
+            state.status = "idle"
+            state.last_error_code = None
+            await session.commit()
+
+    async def _apply_inbound_event(self, session, user_id, conn, calendar_id,
+                                   event: dict, summary: dict) -> None:
+        remote_id = event.get("id")
+        if not remote_id:
+            return
+        etag = event.get("etag")
+        record = await repo.get_record_by_remote(session, user_id, conn.id, remote_id)
+        ext_task_id = ((event.get("extendedProperties") or {}).get("private") or {}).get(_EXT_PROP)
+        task = None
+        if record is not None and record.task_id:
+            task = await get_task(session, user_id, record.task_id, include_deleted=True)
+        elif ext_task_id:
+            task = await get_task(session, user_id, ext_task_id, include_deleted=True)
+            if task is not None and record is None:
+                record = await repo.get_record_by_task(session, user_id, conn.id, task.id)
+
+        if event.get("status") == "cancelled":
+            if record is not None:
+                # External deletion: explicit state, local Task untouched.
+                record.status = "deleted"
+                record.direction = "from_google"
+                record.error_code = "external_deleted"
+                record.provider_version = etag or record.provider_version
+                record.last_synced_at = _now()
+                summary["external_deletions"] += 1
+            return
+
+        fields = _event_fields(event)
+        if fields is None:
+            return  # unschedulable remote event; ignored, never crashes the batch
+        if task is None:
+            task = Task(
+                user_id=_uid(user_id), title=fields["title"],
+                description=fields["description"], status="pending",
+                start_at=fields["start_at"], due_at=fields["due_at"],
+                timezone=fields["timezone"], all_day=fields["all_day"],
+                source_type="calendar",
+                source_reference={"google_event_id": remote_id, "calendar_id": calendar_id})
+            session.add(task)
+            await session.flush()
+            await append_change(session, user_id=user_id, entity_type="task",
+                                entity_id=task.id, entity_version=task.version,
+                                operation="upsert", payload=_task_snapshot(task))
+            if record is None:
+                record = CalendarSyncRecord(
+                    user_id=_uid(user_id), connection_id=conn.id, task_id=task.id,
+                    remote_event_id=remote_id, direction="from_google",
+                    status="synced", provider_version=etag,
+                    local_version_at_sync=task.version, last_synced_at=_now())
+                session.add(record)
+            else:
+                record.task_id = task.id
+                record.remote_event_id = remote_id
+                record.status = "synced"
+                record.provider_version = etag
+                record.local_version_at_sync = task.version
+                record.direction = "from_google"
+                record.error_code = None
+                record.last_synced_at = _now()
+            summary["inbound_created"] += 1
+            return
+
+        if task.deleted_at is not None:
+            return  # local tombstone wins inbound; never resurrect silently
+        if record is not None and record.remote_event_id == remote_id and record.status == "conflict":
+            return  # awaiting explicit user resolution; do not re-apply
+        local_changed = (record is not None and record.local_version_at_sync is not None
+                         and task.version != record.local_version_at_sync)
+        remote_changed = record is not None and record.provider_version != etag
+        if local_changed and remote_changed:
+            record.status = "conflict"
+            record.error_code = "etag_conflict"
+            record.last_synced_at = _now()
+            summary["conflicts"] += 1
+            return
+        if local_changed and not remote_changed:
+            return  # echo of our own push / no remote movement
+        task.title = fields["title"]
+        task.description = fields["description"]
+        task.start_at = fields["start_at"]
+        task.due_at = fields["due_at"]
+        task.timezone = fields["timezone"]
+        task.all_day = fields["all_day"]
+        task.version += 1
+        task.updated_at = _now()
+        await session.flush()
+        await append_change(session, user_id=user_id, entity_type="task",
+                            entity_id=task.id, entity_version=task.version,
+                            operation="upsert", payload=_task_snapshot(task))
+        if record is None:
+            record = CalendarSyncRecord(
+                user_id=_uid(user_id), connection_id=conn.id, task_id=task.id,
+                remote_event_id=remote_id, direction="from_google",
+                status="synced", provider_version=etag,
+                local_version_at_sync=task.version, last_synced_at=_now())
+            session.add(record)
+        else:
+            record.remote_event_id = remote_id
+            record.status = "synced"
+            record.provider_version = etag
+            record.local_version_at_sync = task.version
+            if record.direction == "to_google":
+                record.direction = "bidirectional"
+            record.error_code = None
+            record.last_synced_at = _now()
+        summary["inbound_updated"] += 1
+
+    # -- outbound sync ----------------------------------------------------------------
+    async def _push_one(self, access: str, calendar_id: str, task: Task,
+                        record: CalendarSyncRecord | None) -> tuple[str, str | None]:
+        """Provider calls for one task (outside any transaction).
+        Returns (remote_event_id, new_etag). Duplicate-safe: before a
+        create, an existing event carrying our task id in its private
+        extended properties is adopted instead of duplicated."""
+        client = self._client()
+        body = _event_body(task)
+        if record is not None and record.remote_event_id:
+            updated = await client.update_event(
+                access_token=access, calendar_id=calendar_id,
+                event_id=record.remote_event_id, etag=record.provider_version, body=body)
+            return str(updated.get("id") or record.remote_event_id), updated.get("etag")
+        found = await client.list_events(
+            access_token=access, calendar_id=calendar_id,
+            private_extended_property=f"{_EXT_PROP}={task.id}")
+        existing = next((e for e in found.items
+                         if e.get("status") != "cancelled" and e.get("id")), None)
+        if existing is not None:
+            updated = await client.update_event(
+                access_token=access, calendar_id=calendar_id,
+                event_id=str(existing["id"]), etag=existing.get("etag"), body=body)
+            return str(updated.get("id") or existing["id"]), updated.get("etag")
+        created = await client.create_event(access_token=access, calendar_id=calendar_id, body=body)
+        return str(created["id"]), created.get("etag")
+
+    # -- sync orchestration ------------------------------------------------------------
+    async def run_idempotent(self, user_id, *, scope: str, key: str | None,
+                             request_obj: dict, producer):
+        """Delegate to the Phase 5 idempotency machinery (same
+        idempotency_records store and replay/conflict semantics)."""
+        from app.domains.planner.service import PlannerService
+        return await PlannerService(self._factory).run_idempotent(
+            user_id, scope=scope, key=key, request_obj=request_obj, producer=producer)
+
+    async def sync_connection(self, user_id, connection_id) -> dict:
+        self._require_configured()
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            conn_snapshot = _conn_snapshot(conn)
+            await session.commit()
+        summary = {
+            "inbound_created": 0, "inbound_updated": 0, "inbound_pages": 0,
+            "external_deletions": 0, "conflicts": 0,
+            "pushed": 0, "failed": 0, "skipped_unchanged": 0,
+            "write_blocked": False, "status": "idle", "error_code": None,
+        }
+        try:
+            access = await self._resolve_access_token(user_id, connection_id)
+        except ConflictAppError as exc:
+            if exc.code == "REAUTHORIZATION_REQUIRED":
+                summary["status"] = "error"
+                summary["error_code"] = "reauthorization_required"
+                return summary
+            raise
+        calendar_id = await self._selected_calendar(user_id, connection_id, access)
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            conn_snapshot = _conn_snapshot(conn)
+        try:
+            await self._inbound_phase(user_id, conn_snapshot, access, calendar_id, summary)
+        except GoogleApiError as exc:
+            summary["status"] = "error"
+            summary["error_code"] = exc.code
+            return summary
+        await self._outbound_phase_impl(user_id, conn_snapshot, access, calendar_id, summary)
+        summary["status"] = "idle"
+        return summary
+
+    async def _outbound_phase_impl(self, user_id, conn, access: str,
+                                   calendar_id: str, summary: dict) -> None:
+        granted = list(conn.granted_scopes or [])
+        if not conn.write_enabled or SCOPE_WRITE not in granted:
+            summary["write_blocked"] = True
+            return
+        client = self._client()
+        # Local deletions -> remote deletions (explicit record state).
+        async with self._factory() as session:
+            result = await session.execute(select(CalendarSyncRecord).where(
+                CalendarSyncRecord.user_id == _uid(user_id),
+                CalendarSyncRecord.connection_id == conn.id,
+                CalendarSyncRecord.remote_event_id.is_not(None),
+                CalendarSyncRecord.status != "deleted"))
+            records = list(result.scalars().all())
+            deletions = []
+            for record in records:
+                task = await get_task(session, user_id, record.task_id, include_deleted=True) \
+                    if record.task_id else None
+                if task is not None and task.deleted_at is not None:
+                    deletions.append((record.id, record.remote_event_id, record.provider_version))
+        for record_id, remote_id, etag in deletions:
+            try:
+                await client.delete_event(access_token=access, calendar_id=calendar_id,
+                                          event_id=remote_id, etag=etag)
+            except GoogleApiError:
+                continue  # remains for the next retry round
+            async with self._factory() as session:
+                record = await repo.get_record(session, user_id, conn.id, record_id)
+                if record is not None:
+                    record.status = "deleted"
+                    record.error_code = "local_deleted"
+                    record.last_synced_at = _now()
+                    await session.commit()
+            summary["pushed"] += 1
+
+        # Pushable tasks snapshot.
+        async with self._factory() as session:
+            result = await session.execute(select(Task).where(
+                Task.user_id == _uid(user_id)).order_by(Task.created_at))
+            tasks = list(result.scalars().all())
+            work = []
+            for task in tasks:
+                if task.deleted_at is not None or task.status not in _PUSHABLE_STATUSES:
+                    continue
+                record = await repo.get_record_by_task(session, user_id, conn.id, task.id)
+                if record is not None and record.status == "conflict":
+                    continue
+                if record is not None and record.status == "deleted":
+                    # External deletion awaiting the user's decision (or
+                    # already deleted remotely): never resurrect silently.
+                    summary["skipped_deleted_record"] = summary.get("skipped_deleted_record", 0) + 1
+                    continue
+                if (record is not None and record.status == "synced"
+                        and record.remote_event_id
+                        and record.local_version_at_sync == task.version):
+                    summary["skipped_unchanged"] += 1
+                    continue
+                work.append((task.id, task.start_at is None and task.due_at is None))
+        for task_id, unschedulable in work:
+            if unschedulable:
+                async with self._factory() as session:
+                    record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
+                    if record is None:
+                        record = CalendarSyncRecord(
+                            user_id=_uid(user_id), connection_id=conn.id, task_id=task_id,
+                            direction="to_google", status="failed",
+                            error_code="missing_schedule")
+                        session.add(record)
+                    else:
+                        record.status = "failed"
+                        record.error_code = "missing_schedule"
+                    await session.commit()
+                summary["failed"] += 1
+                continue
+            # Claim: pending record with the local version snapshot.
+            async with self._factory() as session:
+                task = await get_task(session, user_id, task_id)
+                record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
+                if record is None:
+                    record = CalendarSyncRecord(
+                        user_id=_uid(user_id), connection_id=conn.id, task_id=task.id,
+                        direction="to_google", status="pending",
+                        local_version_at_sync=task.version)
+                    session.add(record)
+                else:
+                    record.status = "pending"
+                    record.local_version_at_sync = task.version
+                    record.error_code = None
+                await session.commit()
+                task_snapshot = _task_ns(task)
+                record_remote = record.remote_event_id
+                record_etag = record.provider_version
+            try:
+                remote_id, new_etag = await self._push_one(
+                    access, calendar_id, task_snapshot,
+                    _RecordShim(remote_id=record_remote, etag=record_etag))
+            except GoogleApiError as exc:
+                async with self._factory() as session:
+                    record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
+                    if record is not None:
+                        if exc.code == "etag_conflict":
+                            record.status = "conflict"
+                        else:
+                            record.status = "failed"
+                        record.error_code = exc.code
+                        await session.commit()
+                if exc.code == "etag_conflict":
+                    summary["conflicts"] += 1
+                else:
+                    summary["failed"] += 1
+                continue
+            async with self._factory() as session:
+                record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
+                task = await get_task(session, user_id, task_id)
+                record.remote_event_id = remote_id
+                record.provider_version = new_etag
+                # If the task moved while the provider call ran, the next
+                # round will push again; keep the claim-time version.
+                record.local_version_at_sync = task.version if task else record.local_version_at_sync
+                record.status = "synced"
+                record.error_code = None
+                record.last_synced_at = _now()
+                if record.direction == "from_google":
+                    record.direction = "bidirectional"
+                await session.commit()
+            summary["pushed"] += 1
+    # -- conflict / deletion resolution ---------------------------------------------------
+    async def _fetch_remote_event(self, access: str, calendar_id: str,
+                                  remote_id: str | None, task_id) -> dict:
+        client = self._client()
+        if task_id:
+            page = await client.list_events(
+                access_token=access, calendar_id=calendar_id,
+                private_extended_property=f"{_EXT_PROP}={task_id}")
+            hit = next((e for e in page.items if e.get("id") == remote_id), None)
+            if hit is not None:
+                return hit
+        page_token = None
+        while True:
+            page = await client.list_events(
+                access_token=access, calendar_id=calendar_id, page_token=page_token,
+                time_min=(_now() - timedelta(days=366)).isoformat())
+            hit = next((e for e in page.items if e.get("id") == remote_id), None)
+            if hit is not None:
+                return hit
+            page_token = page.next_page_token
+            if not page_token:
+                raise NotFoundAppError("Remote calendar event not found.")
+
+    async def resolve_record(self, user_id, connection_id, record_id, action: str) -> dict:
+        if action not in {"keep_local", "keep_remote", "delete_local", "keep_deleted"}:
+            raise ValidationAppError("Unknown resolution action.",
+                                     details=[{"field": "action", "type": "invalid"}])
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            record = await repo.get_record(session, user_id, connection_id, record_id)
+            if record is None:
+                raise NotFoundAppError("Sync record not found.")
+            record_snapshot = (record.id, record.task_id, record.remote_event_id,
+                               record.provider_version, record.status, record.error_code)
+            conn_snapshot = _conn_snapshot(conn)
+        if action == "keep_deleted":
+            async with self._factory() as session:
+                record = await repo.get_record(session, user_id, connection_id, record_id)
+                record.error_code = None  # user acknowledged the external deletion
+                await session.commit()
+                return _serialize_record(record)
+        access = await self._resolve_access_token(user_id, connection_id)
+        calendar_id = await self._selected_calendar(user_id, connection_id, access)
+        rec_id, task_id, remote_id, etag, _status, _err = record_snapshot
+
+        if action == "delete_local":
+            if remote_id and conn_snapshot.write_enabled:
+                try:
+                    await self._client().delete_event(
+                        access_token=access, calendar_id=calendar_id,
+                        event_id=remote_id, etag=etag)
+                except GoogleApiError as exc:
+                    if exc.code != "not_found":
+                        raise
+            async with self._factory() as session:
+                record = await repo.get_record(session, user_id, connection_id, rec_id)
+                if task_id:
+                    task = await get_task(session, user_id, task_id, include_deleted=True)
+                    if task is not None and task.deleted_at is None:
+                        task.deleted_at = _now()
+                        task.version += 1
+                        task.updated_at = _now()
+                        await session.flush()
+                        await append_change(session, user_id=user_id, entity_type="task",
+                                            entity_id=task.id, entity_version=task.version,
+                                            operation="delete", payload=_task_snapshot(task))
+                record.status = "deleted"
+                record.error_code = "local_deleted_acknowledged"
+                record.last_synced_at = _now()
+                await session.commit()
+                return _serialize_record(record)
+
+        if action == "keep_local":
+            if not conn_snapshot.write_enabled or SCOPE_WRITE not in list(conn_snapshot.granted_scopes or []):
+                raise ConflictAppError(
+                    "Write synchronization is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED")
+            async with self._factory() as session:
+                task = await get_task(session, user_id, task_id) if task_id else None
+                if task is None:
+                    raise NotFoundAppError("Linked task not found.")
+                task_snapshot = _task_ns(task)
+            if remote_id:
+                # keep_local is an explicit user decision to win: push
+                # against the CURRENT remote ETag, not the stale one
+                # captured when the conflict was detected.
+                fresh = await self._fetch_remote_event(access, calendar_id, remote_id, task_id)
+                etag = fresh.get("etag") or etag
+            new_remote, new_etag = await self._push_one(
+                access, calendar_id, task_snapshot,
+                _RecordShim(remote_id=remote_id, etag=etag))
+            async with self._factory() as session:
+                record = await repo.get_record(session, user_id, connection_id, rec_id)
+                record.remote_event_id = new_remote
+                record.provider_version = new_etag
+                record.local_version_at_sync = task_snapshot.version
+                record.status = "synced"
+                record.error_code = None
+                record.last_synced_at = _now()
+                await session.commit()
+                return _serialize_record(record)
+
+        # keep_remote
+        event = await self._fetch_remote_event(access, calendar_id, remote_id, task_id)
+        fields = _event_fields(event)
+        if fields is None:
+            raise ConflictAppError("Remote event has no usable schedule.",
+                                   code="REMOTE_EVENT_UNSCHEDULABLE")
+        async with self._factory() as session:
+            task = await get_task(session, user_id, task_id, include_deleted=True) if task_id else None
+            if task is None:
+                raise NotFoundAppError("Linked task not found.")
+            task.title = fields["title"]
+            task.description = fields["description"]
+            task.start_at = fields["start_at"]
+            task.due_at = fields["due_at"]
+            task.timezone = fields["timezone"]
+            task.all_day = fields["all_day"]
+            task.deleted_at = None
+            task.version += 1
+            task.updated_at = _now()
+            await session.flush()
+            await append_change(session, user_id=user_id, entity_type="task",
+                                entity_id=task.id, entity_version=task.version,
+                                operation="upsert", payload=_task_snapshot(task))
+            record = await repo.get_record(session, user_id, connection_id, rec_id)
+            record.provider_version = event.get("etag") or record.provider_version
+            record.local_version_at_sync = task.version
+            record.status = "synced"
+            record.error_code = None
+            record.last_synced_at = _now()
+            await session.commit()
+            return _serialize_record(record)
+
+
+class _RecordShim:
+    """Minimal record view for provider calls made outside a transaction
+    (remote id + etag snapshot read in the claim transaction)."""
+
+    def __init__(self, *, remote_id: str | None, etag: str | None):
+        self.remote_event_id = remote_id
+        self.provider_version = etag

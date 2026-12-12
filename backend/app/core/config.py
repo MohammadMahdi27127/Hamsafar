@@ -46,11 +46,27 @@ class Settings:
     ai_native_tool_calling_enabled: bool = field(
         default_factory=lambda: (_env("AI_NATIVE_TOOL_CALLING_ENABLED", "false") or "false").lower() in {"1", "true", "yes"}
     )
+    # Google Calendar OAuth (Phase 6, B-06). Server environment ONLY.
+    # No credential/client-id ships in the repo; absent values make the
+    # calendar endpoints fail closed with 503 (never a fake connection).
+    # The redirect URI is exact-match configuration owned by the OAuth
+    # project (B-06) — never invented here.
+    google_client_id: str | None = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID"))
+    google_client_secret: str | None = field(default=None, repr=False)
+    google_redirect_uri: str | None = field(default_factory=lambda: _env("GOOGLE_REDIRECT_URI"))
+    # Token envelope-encryption KEK: base64 of exactly 32 bytes, server env
+    # only. token_key_version labels the KEK generation stored per row.
+    token_kek: str | None = field(default=None, repr=False)
+    token_kek_version: str = field(default_factory=lambda: _env("HAMSAFAR_TOKEN_KEK_VERSION", "v1") or "v1")
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.
         if self.ai_api_key is None:
             object.__setattr__(self, "ai_api_key", _env("AI_API_KEY"))
+        if self.google_client_secret is None:
+            object.__setattr__(self, "google_client_secret", _env("GOOGLE_CLIENT_SECRET"))
+        if self.token_kek is None:
+            object.__setattr__(self, "token_kek", _env("HAMSAFAR_TOKEN_KEK"))
 
     @property
     def database_configured(self) -> bool:
@@ -59,6 +75,14 @@ class Settings:
     @property
     def ai_configured(self) -> bool:
         return bool(self.ai_base_url and self.ai_model and self.ai_api_key)
+
+    @property
+    def google_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_redirect_uri)
+
+    @property
+    def token_crypto_configured(self) -> bool:
+        return bool(self.token_kek)
 
     def validate_for_startup(self) -> None:
         if self.log_level not in ALLOWED_LOG_LEVELS:
@@ -71,6 +95,18 @@ class Settings:
             raise ConfigurationError(
                 "DATABASE_URL is required when HAMSAFAR_ENV=production "
                 "(real PostgreSQL endpoint/credentials are deployment configuration, F.12/B-01)."
+            )
+        if self.token_kek:
+            import base64 as _b64
+            try:
+                raw = _b64.b64decode(self.token_kek, validate=True)
+            except Exception as exc:  # noqa: BLE001 - config validation boundary
+                raise ConfigurationError("HAMSAFAR_TOKEN_KEK must be base64.") from exc
+            if len(raw) != 32:
+                raise ConfigurationError("HAMSAFAR_TOKEN_KEK must decode to exactly 32 bytes.")
+        if self.environment == "production" and self.google_configured and not self.token_kek:
+            raise ConfigurationError(
+                "HAMSAFAR_TOKEN_KEK is required when Google Calendar is configured in production."
             )
 
 

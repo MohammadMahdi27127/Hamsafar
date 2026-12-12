@@ -1,0 +1,87 @@
+// PACKAGE BLOCKED: final namespace/applicationId TBD (F.12 #5 / B-08).
+// No package declaration until the architect finalizes the namespace;
+// do not invent or reuse an old package name. See android/README.md.
+
+/**
+ * Google Calendar client models (Phase 6).
+ *
+ * Mirrors the backend CalendarConnection wire shape
+ * (OPENAPI CalendarConnection + additive calendar_id / write_enabled).
+ * Token material NEVER exists on the client: OAuth tokens are issued
+ * to, encrypted by, and used only by the backend.
+ */
+
+enum class CalendarConnectionStatus(val wire: String) {
+    CONNECTED("connected"), EXPIRED("expired"),
+    REVOKED("revoked"), ERROR("error"), UNKNOWN("unknown");
+
+    companion object {
+        fun fromWire(value: String?): CalendarConnectionStatus =
+            entries.firstOrNull { it.wire == value } ?: UNKNOWN
+    }
+}
+
+enum class CalendarRecordStatus(val wire: String) {
+    PENDING("pending"), SYNCED("synced"), CONFLICT("conflict"),
+    FAILED("failed"), DELETED("deleted"), UNKNOWN("unknown");
+
+    companion object {
+        fun fromWire(value: String?): CalendarRecordStatus =
+            entries.firstOrNull { it.wire == value } ?: UNKNOWN
+    }
+}
+
+/** User decisions on a conflicted / externally-deleted sync record. */
+enum class CalendarResolution(val wire: String) {
+    KEEP_LOCAL("keep_local"), KEEP_REMOTE("keep_remote"),
+    DELETE_LOCAL("delete_local"), KEEP_DELETED("keep_deleted");
+}
+
+data class CalendarConnection(
+    val id: String,
+    val provider: String,
+    val status: CalendarConnectionStatus,
+    val grantedScopes: List<String>,
+    val connectedAtEpochMs: Long?,
+    val calendarId: String?,
+    /** True only after the user explicitly opted in AND Google granted
+     *  the write scope on reauthorization. */
+    val writeEnabled: Boolean,
+) {
+    val canWrite: Boolean
+        get() = writeEnabled &&
+            grantedScopes.any { it == "https://www.googleapis.com/auth/calendar" }
+}
+
+data class GoogleCalendarOption(
+    val id: String,
+    val summary: String?,
+    val primary: Boolean,
+    val selected: Boolean,
+)
+
+/** One Task <-> Google event mapping as the backend reports it. A
+ *  DELETED record with errorCode "external_deleted" means the event was
+ *  deleted remotely and the local Task is preserved pending the user's
+ *  decision (never auto-deleted). */
+data class CalendarSyncRecordOut(
+    val id: String,
+    val taskId: String?,
+    val remoteEventId: String?,
+    val direction: String,
+    val status: CalendarRecordStatus,
+    val errorCode: String?,
+)
+
+data class CalendarSyncOutcome(
+    val connectionId: String,
+    val inboundCreated: Int,
+    val inboundUpdated: Int,
+    val externalDeletions: Int,
+    val conflicts: Int,
+    val pushed: Int,
+    val failed: Int,
+    val writeBlocked: Boolean,
+    val status: String,
+    val errorCode: String?,
+)

@@ -17,6 +17,15 @@ is **test-only** and must never substitute for a migration.
   PostgreSQL (global monotonic; SQLite dev/test emulates via ORM
   listener), JSON→JSONB conversion, planner §3 checks/indexes, and
   existence-guarded parent UQs for pre-amendment SQLite databases.
+- `versions/0003_phase6_calendar.py` (revision `60c73507bb4d`) —
+  `calendar_connections`, `calendar_sync_state`,
+  `calendar_sync_records` (DATA_DICTIONARY §47 shapes; TEXT[]
+  granted_scopes, envelope-encrypted token/sync-token BYTEA columns,
+  partial uniques per connection). Additive columns flagged for
+  architect review are documented in the file header. Verified:
+  SQLite upgrade/check/downgrade/upgrade clean; PostgreSQL 18 scratch
+  cluster upgrade head + `alembic check` clean + downgrade/upgrade
+  cycle; PG array type and partial uniques confirmed in catalogs.
 - Verified: SQLite upgrade→check→downgrade→upgrade clean; PostgreSQL
   18 (throwaway scratch cluster, since removed): upgrade head,
   `alembic check` clean, identity/jsonb/checks confirmed in

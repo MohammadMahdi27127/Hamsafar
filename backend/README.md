@@ -22,7 +22,8 @@ app/
   db/                base.py (DeclarativeBase, no models yet) ·
                      session.py (async engine/session_scope/ping)
   domains/           identity · conversation · planner (Phase 5: proposals,
-                     tasks, reminders, sync) · memory · calendar ·
+                     tasks, reminders, sync) · calendar (Phase 6: Google
+                     OAuth + two-way sync) · memory ·
                      scanner · storage · analytics
   agent/             single Central Agent component boundaries (no logic)
   providers/         provider-neutral boundary + arvan/ stubs (not connected)

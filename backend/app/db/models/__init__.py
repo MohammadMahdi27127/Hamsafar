@@ -17,6 +17,11 @@ from app.db.models.agent import (  # noqa: F401
     ToolInvocation,
     User,
 )
+from app.db.models.calendar import (  # noqa: F401
+    CalendarConnection,
+    CalendarSyncRecord,
+    CalendarSyncState,
+)
 from app.db.models.planner import (  # noqa: F401
     IdempotencyRecord,
     PlanningProposal,
@@ -30,6 +35,9 @@ from app.db.models.planner import (  # noqa: F401
 
 __all__ = [
     "AgentRun",
+    "CalendarConnection",
+    "CalendarSyncRecord",
+    "CalendarSyncState",
     "AgentRunEvent",
     "Conversation",
     "ConversationMessage",
