@@ -3,14 +3,8 @@ package app.hamsafar.android.feature.settings
 import app.hamsafar.android.core.designsystem.HamsafarScaffold
 import app.hamsafar.android.core.designsystem.HamsafarScrollableContent
 import app.hamsafar.android.core.designsystem.HamsafarSectionHeader
-import app.hamsafar.android.core.designsystem.HamsafarCard
 import app.hamsafar.android.core.designsystem.HamsafarShape
-import app.hamsafar.android.core.designsystem.HamsafarPrimaryButton
 import app.hamsafar.android.core.designsystem.HamsafarText
-import app.hamsafar.android.core.designsystem.HamsafarTextField
-import app.hamsafar.android.core.designsystem.HamsafarEmptyState
-import app.hamsafar.android.core.designsystem.TopAppBarAction
-import app.hamsafar.android.core.designsystem.HamsafarSpacing
 import app.hamsafar.android.core.designsystem.HamsafarDivider
 import app.hamsafar.android.core.designsystem.HamsafarPageHeader
 import app.hamsafar.android.core.designsystem.HamsafarSwitch
@@ -47,14 +41,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 /**
  * Settings screen
@@ -68,7 +57,7 @@ fun SettingsScreen(
     var notificationsEnabled by remember { mutableStateOf(true) }
     var autoSync by remember { mutableStateOf(true) }
     var language by remember { mutableStateOf("فارسی") }
-    var storageUsed by remember { mutableStateOf("۲.۳ گیگابایت از ۵ گیگابایت") }
+    val storageUsed by remember { mutableStateOf("۲.۳ گیگابایت از ۵ گیگابایت") }
 
     HamsafarScaffold(
         title = "تنظیمات",

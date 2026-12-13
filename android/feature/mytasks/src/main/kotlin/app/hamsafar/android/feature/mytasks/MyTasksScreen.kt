@@ -1,9 +1,6 @@
 package app.hamsafar.android.feature.mytasks
 
 import app.hamsafar.android.core.designsystem.HamsafarScaffold
-import app.hamsafar.android.core.designsystem.HamsafarScrollableContent
-import app.hamsafar.android.core.designsystem.HamsafarSectionHeader
-import app.hamsafar.android.core.designsystem.HamsafarCard
 import app.hamsafar.android.core.designsystem.HamsafarShape
 import app.hamsafar.android.core.designsystem.HamsafarPrimaryButton
 import app.hamsafar.android.core.designsystem.HamsafarSecondaryButton
@@ -11,9 +8,7 @@ import app.hamsafar.android.core.designsystem.HamsafarText
 import app.hamsafar.android.core.designsystem.HamsafarEmptyState
 import app.hamsafar.android.core.designsystem.HamsafarChip
 import app.hamsafar.android.core.designsystem.HamsafarStatusIndicator
-import app.hamsafar.android.core.designsystem.HamsafarTextField
 import app.hamsafar.android.core.designsystem.HamsafarSearchField
-import app.hamsafar.android.core.designsystem.HamsafarSpacing
 import app.hamsafar.android.core.designsystem.TopAppBarAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -22,10 +17,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,7 +31,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material.icons.filled.Schedule
@@ -48,7 +40,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,14 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 /**
  * My Tasks screen - task list with filtering

@@ -4,12 +4,8 @@ import app.hamsafar.android.core.designsystem.HamsafarScaffold
 import app.hamsafar.android.core.designsystem.HamsafarScreenBackground
 import app.hamsafar.android.core.designsystem.HamsafarScrollableContent
 import app.hamsafar.android.core.designsystem.HamsafarSectionHeader
-import app.hamsafar.android.core.designsystem.HamsafarCard
-import app.hamsafar.android.core.designsystem.HamsafarPrimaryButton
 import app.hamsafar.android.core.designsystem.HamsafarText
-import app.hamsafar.android.core.designsystem.HamsafarSpacing
 import app.hamsafar.android.core.designsystem.HamsafarShape
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,13 +15,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
@@ -37,14 +31,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 /**
  * Home screen - main dashboard
