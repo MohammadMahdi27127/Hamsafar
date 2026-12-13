@@ -127,7 +127,10 @@ private fun HamsafarAppHost(container: DefaultHamsafarAppContainer) {
                 container = container,
                 navigator = navigator
             )
-            AppRoutes.CHAT -> ChatRouteHost(navigator = navigator)
+            AppRoutes.CHAT -> ChatRouteHost(
+                container = container,
+                navigator = navigator
+            )
             AppRoutes.TASKS -> TasksRouteHost(
                 container = container,
                 navigator = navigator
@@ -266,10 +269,14 @@ private fun HomeRouteHost(
 }
 
 @Composable
-private fun ChatRouteHost(navigator: StatefulTopLevelNavigator) {
+private fun ChatRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator
+) {
     ChatScreen(
         onBack = { navigator.popBackStack() },
-        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) }
+        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
+        chatRepository = container.chatRepository
     )
 }
 

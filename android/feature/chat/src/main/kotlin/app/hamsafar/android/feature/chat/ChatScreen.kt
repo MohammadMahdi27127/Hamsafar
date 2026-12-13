@@ -12,8 +12,9 @@ import app.hamsafar.android.core.designsystem.HamsafarMenu
 import app.hamsafar.android.core.designsystem.HamsafarMenuItem
 import app.hamsafar.android.core.designsystem.HamsafarMenuDivider
 import app.hamsafar.android.core.designsystem.HamsafarStatusIndicator
-import app.hamsafar.android.core.designsystem.HamsafarLoading
 import app.hamsafar.android.core.designsystem.TopAppBarAction
+import app.hamsafar.android.core.network.ChatProviderMessage
+import app.hamsafar.android.core.network.ChatRole
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,16 +45,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
 /**
  * Chat message types
@@ -106,7 +115,8 @@ data class ChatScreenState(
 @Composable
 fun ChatScreen(
     onBack: () -> Unit,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    chatRepository: ChatRepository? = null
 ) {
     val context = LocalContext.current
     val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -123,6 +133,81 @@ fun ChatScreen(
         )
     }
 
+    val scope = rememberCoroutineScope()
+    var sendJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(Unit) {
+        onDispose { sendJob?.cancel() }
+    }
+
+    suspend fun executeRequest(history: List<ChatProviderMessage>, assistantId: String) {
+        val repository = chatRepository ?: return
+        var failureMessage: String? = null
+        try {
+            repository.streamConversation(history).collect { event ->
+                when (event) {
+                    is ChatRepository.Event.Delta ->
+                        state = ChatStateLogic.appendDelta(state, assistantId, event.text)
+                    ChatRepository.Event.Done -> Unit
+                    is ChatRepository.Event.Failed -> {
+                        failureMessage = if (event.retryable) {
+                            "ارسال پیام ناموفق بود؛ لطفاً دوباره تلاش کنید."
+                        } else {
+                            "ارسال پیام انجام نشد."
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failureMessage = "ارسال پیام ناموفق بود؛ لطفاً دوباره تلاش کنید."
+        }
+        val failure = failureMessage
+        state = if (failure == null) {
+            ChatStateLogic.succeed(state, assistantId)
+        } else {
+            ChatStateLogic.fail(state, assistantId, failure)
+        }
+    }
+
+    fun startSend(isRetry: Boolean) {
+        if (state.isSending) return
+        val repository = chatRepository
+        if (!isRetry) {
+            if (!ChatStateLogic.canSend(state)) return
+            val userId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val optimisticMessages = state.messages + ChatMessage.User(
+                id = userId,
+                text = state.inputText.trim(),
+                timestamp = now,
+            )
+            val history = ChatRepository.toProviderMessages(optimisticMessages)
+            state = ChatStateLogic.appendUser(state, userId, now)
+            if (repository == null) {
+                state = state.copy(
+                    isSending = false,
+                    errorMessage = "چت هوشمند در این نسخه فعال نیست.",
+                )
+                return
+            }
+            val assistantId = UUID.randomUUID().toString()
+            state = ChatStateLogic.beginAssistant(state, assistantId, System.currentTimeMillis())
+            sendJob = scope.launch { executeRequest(history, assistantId) }
+        } else {
+            if (repository == null) return
+            val history = ChatRepository.toProviderMessages(state.messages)
+            if (history.none { it.role == ChatRole.USER }) return
+            val assistantId = UUID.randomUUID().toString()
+            state = ChatStateLogic.beginAssistant(
+                state.copy(isSending = true, errorMessage = null),
+                assistantId,
+                System.currentTimeMillis(),
+            )
+            sendJob = scope.launch { executeRequest(history, assistantId) }
+        }
+    }
+
     HamsafarScaffold(
         title = "چت",
         leadingIcon = Icons.Default.ArrowBack,
@@ -136,7 +221,9 @@ fun ChatScreen(
         )
     ) { innerPadding ->
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
             color = MaterialTheme.colorScheme.background
         ) {
             Column(
@@ -156,24 +243,38 @@ fun ChatScreen(
                     }
                 )
 
+                if (state.errorMessage != null) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = state.errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (chatRepository != null) {
+                                TextButton(onClick = { startSend(isRetry = true) }) {
+                                    Text("تلاش مجدد")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Input area
                 InputArea(
                     text = state.inputText,
                     onTextChange = { state = state.copy(inputText = it) },
-                    onSend = {
-                        val text = state.inputText.trim()
-                        if (text.isNotEmpty() && !state.isSending) {
-                            val userMessage = ChatMessage.User(
-                                id = System.currentTimeMillis().toString(),
-                                text = text,
-                                timestamp = System.currentTimeMillis()
-                            )
-                            state = state.copy(
-                                messages = state.messages + userMessage,
-                                inputText = ""
-                            )
-                        }
-                    },
+                    onSend = { startSend(isRetry = false) },
                     isSending = state.isSending
                 )
             }
@@ -410,7 +511,11 @@ fun AssistantMessageBubble(
                                 style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
                             )
                             if (message.isStreaming) {
-                                app.hamsafar.android.core.designsystem.HamsafarLoading(message = "")
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
                             }
                         }
                         if (message.hasContextMenu) {

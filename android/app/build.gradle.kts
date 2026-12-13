@@ -1,8 +1,43 @@
+import java.util.Properties
+import org.gradle.api.GradleException
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.compose)
 }
+
+// Temporary direct-Arvan development bridge (ADR:
+// docs/architecture/TEMPORARY_DIRECT_ARVAN_DECISION.md). Keys/base URL/
+// model are read ONLY from an uncommitted local.properties (the
+// android/local.properties created by Android Studio wins over the
+// repo-root copy used by some local tooling). Values are never logged
+// or printed. A key placed in a debug BuildConfig is extractable from
+// the debug APK and must never be distributed; release builds get
+// empty/false fields and are actively blocked while a key is
+// configured locally (see verifyNoDirectAiSecretsInRelease below).
+val directAiProps = Properties().apply {
+    val parentCopy = rootProject.file("../local.properties")
+    val localCopy = rootProject.file("local.properties")
+    if (parentCopy.exists()) parentCopy.inputStream().use { load(it) }
+    if (localCopy.exists()) localCopy.inputStream().use { load(it) }
+}
+
+fun directAiProp(name: String): String =
+    directAiProps.getProperty(name)?.trim().orEmpty()
+
+fun quotedBuildConfigString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val directAiEnabledProp: Boolean =
+    directAiProp("hamsafarAiEnabled").toBooleanStrictOrNull() ?: false
+val directAiBaseUrl: String = directAiProp("hamsafarAiBaseUrl")
+val directAiApiKey: String = directAiProp("hamsafarAiApiKey")
+val directAiModel: String = directAiProp("hamsafarAiModel")
+val directAiConfigured: Boolean = directAiApiKey.isNotBlank()
+val directAiDebugEnabled: Boolean =
+    directAiEnabledProp && directAiConfigured &&
+        directAiBaseUrl.isNotBlank() && directAiModel.isNotBlank()
 
 android {
     namespace = "app.hamsafar.android"
@@ -14,6 +49,41 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        // Safe defaults; debug overrides below only when configured.
+        buildConfigField("boolean", "DIRECT_AI_ENABLED", "false")
+        buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
+        buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
+        buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
+    }
+
+    buildTypes {
+        debug {
+            // Development-only direct provider. Present only in debug
+            // artifacts of this machine's build; never ship this APK/AAB.
+            buildConfigField("boolean", "DIRECT_AI_ENABLED", directAiDebugEnabled.toString())
+            buildConfigField(
+                "String",
+                "DIRECT_AI_BASE_URL",
+                quotedBuildConfigString(if (directAiDebugEnabled) directAiBaseUrl else ""),
+            )
+            buildConfigField(
+                "String",
+                "DIRECT_AI_API_KEY",
+                quotedBuildConfigString(if (directAiDebugEnabled) directAiApiKey else ""),
+            )
+            buildConfigField(
+                "String",
+                "DIRECT_AI_MODEL",
+                quotedBuildConfigString(if (directAiDebugEnabled) directAiModel else ""),
+            )
+        }
+        release {
+            // Release never carries direct-provider mode or key material.
+            buildConfigField("boolean", "DIRECT_AI_ENABLED", "false")
+            buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
+            buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
+            buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
+        }
     }
 
     compileOptions {
@@ -25,6 +95,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -50,4 +121,34 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
+
+    testImplementation(libs.junit)
+}
+
+// Build-time guard: refuse to create a release artifact while direct
+// AI mode/a key is configured in the local development properties.
+// Debug builds are unaffected; remove the local AI keys to release.
+val verifyNoDirectAiSecretsInRelease = tasks.register<DefaultTask>(
+    "verifyNoDirectAiSecretsInRelease",
+) {
+    group = "verification"
+    description = "Blocks release packaging when a temporary direct AI key is configured."
+    doLast {
+        if (directAiEnabledProp || directAiConfigured) {
+            throw GradleException(
+                "Release build blocked: temporary direct Arvan AI configuration " +
+                    "(hamsafarAiEnabled/hamsafarAiApiKey) is present in local.properties. " +
+                    "Direct AI is debug-only; remove those local properties to build release.",
+            )
+        }
+    }
+}
+
+tasks.matching {
+    it.name == "preReleaseBuild" ||
+        it.name == "assembleRelease" ||
+        it.name == "bundleRelease" ||
+        it.name == "packageRelease"
+}.configureEach {
+    dependsOn(verifyNoDirectAiSecretsInRelease)
 }

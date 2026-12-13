@@ -1,0 +1,88 @@
+package app.hamsafar.android.feature.chat
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChatStateLogicTest {
+
+    private fun state(text: String = "") = ChatScreenState(inputText = text)
+
+    @Test
+    fun `canSend requires text and no in-flight send`() {
+        assertFalse(ChatStateLogic.canSend(state("")))
+        assertTrue(ChatStateLogic.canSend(state("hi")))
+        assertFalse(ChatStateLogic.canSend(state("hi").copy(isSending = true)))
+    }
+
+    @Test
+    fun `appendUser adds message clears input and marks sending`() {
+        val next = ChatStateLogic.appendUser(state("  hi  "), id = "u1", timestamp = 10L)
+        assertEquals(1, next.messages.size)
+        val user = next.messages.single() as ChatMessage.User
+        assertEquals("hi", user.text)
+        assertEquals("", next.inputText)
+        assertTrue(next.isSending)
+        assertEquals(null, next.errorMessage)
+    }
+
+    @Test
+    fun `duplicate submission is prevented once sending`() {
+        val first = ChatStateLogic.appendUser(state("hi"), id = "u1", timestamp = 10L)
+        val second = ChatStateLogic.appendUser(first, id = "u2", timestamp = 11L)
+        assertSame(first, second)
+        assertEquals(1, second.messages.size)
+    }
+
+    @Test
+    fun `beginAssistant appends streaming placeholder`() {
+        val next = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        val assistant = next.messages.single() as ChatMessage.Assistant
+        assertEquals("a1", assistant.id)
+        assertTrue(assistant.isStreaming)
+        assertEquals("", assistant.text)
+    }
+
+    @Test
+    fun `appendDelta accumulates on the matching assistant only`() {
+        var current = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        current = ChatStateLogic.appendDelta(current, "a1", "سلام")
+        current = ChatStateLogic.appendDelta(current, "a1", " دنیا")
+        current = ChatStateLogic.appendDelta(current, "other", "!")
+        val assistant = current.messages.single() as ChatMessage.Assistant
+        assertEquals("سلام دنیا", assistant.text)
+    }
+
+    @Test
+    fun `succeed clears streaming and send flag`() {
+        var current = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        current = ChatStateLogic.appendDelta(current, "a1", "ok")
+        val done = ChatStateLogic.succeed(current, "a1")
+        val assistant = done.messages.single() as ChatMessage.Assistant
+        assertFalse(assistant.isStreaming)
+        assertFalse(done.isSending)
+        assertEquals(null, done.errorMessage)
+    }
+
+    @Test
+    fun `fail removes empty placeholder and surfaces error`() {
+        val current = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        val failed = ChatStateLogic.fail(current, "a1", "boom")
+        assertTrue(failed.messages.isEmpty())
+        assertFalse(failed.isSending)
+        assertEquals("boom", failed.errorMessage)
+    }
+
+    @Test
+    fun `fail keeps partial streamed text but stops streaming`() {
+        var current = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        current = ChatStateLogic.appendDelta(current, "a1", "partial")
+        val failed = ChatStateLogic.fail(current, "a1", "boom")
+        val assistant = failed.messages.single() as ChatMessage.Assistant
+        assertEquals("partial", assistant.text)
+        assertFalse(assistant.isStreaming)
+        assertEquals("boom", failed.errorMessage)
+    }
+}

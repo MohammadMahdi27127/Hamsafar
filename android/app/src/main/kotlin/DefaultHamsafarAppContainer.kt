@@ -6,6 +6,11 @@ import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.database.HamsafarDatabase
 import app.hamsafar.android.core.database.MIGRATION_1_2_SCANNER
 import app.hamsafar.android.core.model.DeviceId
+import app.hamsafar.android.core.network.ArvanChatCompletionProvider
+import app.hamsafar.android.core.network.ArvanDirectConfig
+import app.hamsafar.android.core.network.ChatCompletionProvider
+import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
+import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
@@ -102,6 +107,28 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     override val plannerController: PlannerController =
         PlannerController(plannerRepository, plannerStore, clock)
+
+    // Temporary direct-Arvan development bridge: constructed ONLY for
+    // debug builds with the opt-in BuildConfig flag and non-blank key
+    // (release builds always fail this check and stay unconfigured).
+    // The key lives solely in BuildConfig of this local debug build;
+    // it is extractable from the debug APK and must never be shipped.
+    override val chatCompletionProvider: ChatCompletionProvider =
+        if (BuildConfig.DEBUG && BuildConfig.DIRECT_AI_ENABLED &&
+            BuildConfig.DIRECT_AI_API_KEY.isNotBlank()
+        ) {
+            ArvanChatCompletionProvider(
+                ArvanDirectConfig(
+                    baseUrl = BuildConfig.DIRECT_AI_BASE_URL,
+                    apiKey = BuildConfig.DIRECT_AI_API_KEY,
+                    model = BuildConfig.DIRECT_AI_MODEL,
+                ),
+            )
+        } else {
+            UnavailableChatCompletionProvider
+        }
+
+    override val chatRepository: ChatRepository = ChatRepository(chatCompletionProvider)
 
     companion object {
         const val DATABASE_NAME = "hamsafar.db"

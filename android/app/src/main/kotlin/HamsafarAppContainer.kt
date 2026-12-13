@@ -1,5 +1,7 @@
 package app.hamsafar.android
 import app.hamsafar.android.core.common.HamsafarClock
+import app.hamsafar.android.core.network.ChatCompletionProvider
+import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
@@ -38,4 +40,11 @@ interface HamsafarAppContainer {
 
     /** UI controller over [plannerRepository] + [plannerStore]. */
     val plannerController: PlannerController
+
+    /** Provider-neutral chat completion boundary (temporary direct
+     *  Arvan in debug; unavailable otherwise). */
+    val chatCompletionProvider: ChatCompletionProvider
+
+    /** Chat repository over the provider-neutral chat completion boundary. */
+    val chatRepository: ChatRepository
 }
