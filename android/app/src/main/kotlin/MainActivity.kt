@@ -4,14 +4,30 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,10 +41,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.work.WorkManager
+import app.hamsafar.android.core.designsystem.HamsafarDrawerDivider
+import app.hamsafar.android.core.designsystem.HamsafarDrawerHeader
+import app.hamsafar.android.core.designsystem.HamsafarDrawerItem
+import app.hamsafar.android.core.designsystem.HamsafarDrawerSectionHeader
+import app.hamsafar.android.core.designsystem.HamsafarTheme
+import app.hamsafar.android.feature.addtask.AddTaskScreen
+import app.hamsafar.android.feature.addtask.TaskPriority as AddTaskPriority
+import app.hamsafar.android.feature.chat.ChatScreen
+import app.hamsafar.android.feature.home.HomeScreen
+import app.hamsafar.android.feature.mytasks.MyTasksScreen
+import app.hamsafar.android.feature.mytasks.TaskItem
+import app.hamsafar.android.feature.mytasks.TaskPriority as MyTasksPriority
+import app.hamsafar.android.feature.mytasks.TaskStatus as MyTasksStatus
 import app.hamsafar.android.feature.planner.PlannerScreenState
 import app.hamsafar.android.feature.planner.PlannerTask
 import app.hamsafar.android.feature.planner.TaskListUiState
-import app.hamsafar.android.feature.planner.TaskStatus
+import app.hamsafar.android.feature.planner.TaskStatus as PlannerTaskStatus
+import app.hamsafar.android.feature.settings.SettingsScreen
 import app.hamsafar.android.feature.scanner.AccessUi
 import app.hamsafar.android.feature.scanner.AppsUi
 import app.hamsafar.android.feature.scanner.DeviceUi
@@ -42,75 +72,319 @@ import app.hamsafar.android.feature.scanner.ScannerSectionState
 import app.hamsafar.android.feature.scanner.StorageUi
 import java.time.Instant
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * Single-activity host (:app composition root consumer).
- *
- * Phase 7 final integration: route state is owned by
- * [StatefulTopLevelNavigator] (existing boundary, no navigation
- * library). The Scanner destination hosts the feature's
- * `ScannerScreen` (all seven B.12 sections) fed by the
- * Room-backed [app.hamsafar.android.feature.scanner.ScannerController];
- * "run scan" enqueues real WorkManager work bound to the current
- * account key, and section states refresh while the screen is
- * visible as background jobs progress.
+ * Route state is owned by [StatefulTopLevelNavigator]; the drawer is a
+ * Material3 [ModalNavigationDrawer] synced with the navigator's drawer
+ * state. Planner/Scanner destinations host their existing screens fed by
+ * the container controllers; the new UI screens are wired to the same
+ * Planner repository (no second task storage).
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val container = (application as HamsafarApplication).container
         setContent {
-            MaterialTheme {
+            HamsafarTheme {
                 HamsafarAppHost(container)
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HamsafarAppHost(container: DefaultHamsafarAppContainer) {
     val navigator = remember { StatefulTopLevelNavigator() }
-    when (navigator.currentRoute) {
-        AppRoutes.SCANNER -> ScannerRouteHost(
-            container = container,
-            onBack = { navigator.popBackStack() },
-        )
-        AppRoutes.PLANNER -> PlannerRouteHost(
-            container = container,
-            onBack = { navigator.popBackStack() },
-        )
-        else -> Column(modifier = Modifier.padding(16.dp)) {
-            Text("Hamsafar")
-            Button(
-                onClick = { navigator.navigateTo(AppRoutes.SCANNER) },
-                modifier = Modifier.padding(top = 12.dp),
-            ) {
-                Text("Scanner")
-            }
-            Button(
-                onClick = { navigator.navigateTo(AppRoutes.PLANNER) },
-                modifier = Modifier.padding(top = 12.dp),
-            ) {
-                Text("Planner")
-            }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+
+    LaunchedEffect(navigator.isDrawerOpen) {
+        if (navigator.isDrawerOpen) {
+            drawerState.open()
+        } else {
+            drawerState.close()
+        }
+    }
+    LaunchedEffect(drawerState.currentValue) {
+        when (drawerState.currentValue) {
+            DrawerValue.Open -> navigator.openDrawer()
+            DrawerValue.Closed -> navigator.closeDrawer()
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = { DrawerContent(navigator) },
+        gesturesEnabled = true
+    ) {
+        when (navigator.currentRoute) {
+            AppRoutes.HOME -> HomeRouteHost(
+                container = container,
+                navigator = navigator
+            )
+            AppRoutes.CHAT -> ChatRouteHost(navigator = navigator)
+            AppRoutes.TASKS -> TasksRouteHost(
+                container = container,
+                navigator = navigator
+            )
+            AppRoutes.ADD_TASK -> AddTaskRouteHost(
+                container = container,
+                navigator = navigator
+            )
+            AppRoutes.SETTINGS -> SettingsRouteHost(navigator = navigator)
+            AppRoutes.SCANNER -> ScannerRouteHost(
+                container = container,
+                onBack = { navigator.popBackStack() }
+            )
+            AppRoutes.PLANNER -> PlannerRouteHost(
+                container = container,
+                onBack = { navigator.popBackStack() }
+            )
+            else -> HomeRouteHost(
+                container = container,
+                navigator = navigator
+            )
         }
     }
 }
 
 @Composable
+private fun DrawerContent(navigator: StatefulTopLevelNavigator) {
+    Column(modifier = Modifier.fillMaxHeight()) {
+        HamsafarDrawerHeader(
+            userName = "کاربر هم‌سفر",
+            userEmail = "user@hamsafar.app",
+            avatarInitials = "کس",
+            onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+        )
+
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            HamsafarDrawerItem(
+                icon = Icons.Default.Home,
+                text = "خانه",
+                selected = navigator.currentRoute == AppRoutes.HOME,
+                onClick = { navigator.navigateTo(AppRoutes.HOME) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Chat,
+                text = "چت",
+                selected = navigator.currentRoute == AppRoutes.CHAT,
+                onClick = { navigator.navigateTo(AppRoutes.CHAT) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.CheckCircle,
+                text = "کارهای من",
+                selected = navigator.currentRoute == AppRoutes.TASKS ||
+                    navigator.currentRoute == AppRoutes.ADD_TASK,
+                onClick = { navigator.navigateTo(AppRoutes.TASKS) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Flag,
+                text = "پلانر",
+                selected = navigator.currentRoute == AppRoutes.PLANNER,
+                onClick = { navigator.navigateTo(AppRoutes.PLANNER) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Visibility,
+                text = "اسکنر",
+                selected = navigator.currentRoute == AppRoutes.SCANNER,
+                onClick = { navigator.navigateTo(AppRoutes.SCANNER) }
+            )
+        }
+
+        HamsafarDrawerDivider()
+
+        HamsafarDrawerSectionHeader(text = "تنظیمات")
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            HamsafarDrawerItem(
+                icon = Icons.Default.Notifications,
+                text = "اعلان‌ها",
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Storage,
+                text = "فضای ذخیره‌سازی",
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Palette,
+                text = "تم برنامه",
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Language,
+                text = "زبان",
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+        }
+
+        HamsafarDrawerDivider()
+
+        HamsafarDrawerSectionHeader(text = "سایر")
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            HamsafarDrawerItem(
+                icon = Icons.Default.Settings,
+                text = "تنظیمات",
+                selected = navigator.currentRoute == AppRoutes.SETTINGS,
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+            HamsafarDrawerItem(
+                icon = Icons.Default.Person,
+                text = "پروفایل",
+                onClick = { navigator.navigateTo(AppRoutes.SETTINGS) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator
+) {
+    val controller = container.plannerController
+    val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
+        initialValue = PlannerScreenState.Loading
+    ) { value = controller.taskListState() }
+    val recentTitles = (tasksState as? PlannerScreenState.Content)
+        ?.value?.tasks?.take(3)?.map { it.title } ?: emptyList()
+    HomeScreen(
+        recentTasks = recentTitles,
+        onNavigateToChat = { navigator.navigateTo(AppRoutes.CHAT) },
+        onNavigateToTasks = { navigator.navigateTo(AppRoutes.TASKS) },
+        onNavigateToScanner = { navigator.navigateTo(AppRoutes.SCANNER) },
+        onNavigateToPlanner = { navigator.navigateTo(AppRoutes.PLANNER) },
+        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
+        onAddTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
+        onProfileClick = { navigator.openDrawer() }
+    )
+}
+
+@Composable
+private fun ChatRouteHost(navigator: StatefulTopLevelNavigator) {
+    ChatScreen(
+        onBack = { navigator.popBackStack() },
+        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) }
+    )
+}
+
+@Composable
+private fun TasksRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator
+) {
+    val controller = container.plannerController
+    val repository = container.plannerRepository
+    val scope = rememberCoroutineScope()
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
+        initialValue = PlannerScreenState.Loading,
+        refreshKey
+    ) { value = controller.taskListState() }
+
+    val uiTasks = ((tasksState as? PlannerScreenState.Content)?.value?.tasks
+        ?: emptyList()).map { it.toTaskItem() }
+
+    MyTasksScreen(
+        tasks = uiTasks,
+        onBack = { navigator.popBackStack() },
+        onAddTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
+        onTaskClick = { navigator.navigateTo(AppRoutes.PLANNER) },
+        onTaskEdit = { navigator.navigateTo(AppRoutes.PLANNER) },
+        onTaskDelete = { task ->
+            scope.launch {
+                repository.deleteTask(task.id)
+                refreshKey++
+            }
+        },
+        onTaskComplete = { task ->
+            scope.launch {
+                repository.completeTask(task.id)
+                refreshKey++
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddTaskRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator
+) {
+    val repository = container.plannerRepository
+    val scope = rememberCoroutineScope()
+    AddTaskScreen(
+        onBack = { navigator.popBackStack() },
+        onSave = { taskData ->
+            scope.launch {
+                repository.createTask(
+                    PlannerTask(
+                        id = UUID.randomUUID().toString(),
+                        title = taskData.title,
+                        description = taskData.description.ifBlank { null },
+                        priority = when (taskData.priority) {
+                            AddTaskPriority.HIGH -> 5
+                            AddTaskPriority.MEDIUM -> 3
+                            AddTaskPriority.LOW -> 1
+                        },
+                        timezone = ZoneId.systemDefault().id
+                    )
+                )
+                navigator.popBackStack()
+            }
+        }
+    )
+}
+
+@Composable
+private fun SettingsRouteHost(navigator: StatefulTopLevelNavigator) {
+    SettingsScreen(onBack = { navigator.popBackStack() })
+}
+
+private fun PlannerTask.toTaskItem(): TaskItem {
+    val zone = runCatching { ZoneId.of(timezone) }.getOrDefault(ZoneId.systemDefault())
+    val dateFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd")
+    val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+    val dueDateTime = dueAtEpochMs?.let { Instant.ofEpochMilli(it).atZone(zone) }
+    return TaskItem(
+        id = id,
+        title = title,
+        description = description,
+        dueDate = dueDateTime?.format(dateFormatter) ?: "بدون موعد",
+        dueTime = dueDateTime?.format(timeFormatter),
+        priority = when {
+            priority >= 4 -> MyTasksPriority.HIGH
+            priority == 3 -> MyTasksPriority.MEDIUM
+            else -> MyTasksPriority.LOW
+        },
+        status = when (status) {
+            PlannerTaskStatus.COMPLETED -> MyTasksStatus.COMPLETED
+            PlannerTaskStatus.IN_PROGRESS -> MyTasksStatus.IN_PROGRESS
+            PlannerTaskStatus.CANCELLED,
+            PlannerTaskStatus.ARCHIVED -> MyTasksStatus.CANCELLED
+            PlannerTaskStatus.PENDING -> MyTasksStatus.PENDING
+        },
+        hasReminder = false,
+        reminderTime = null
+    )
+}
+
+@Composable
 private fun ScannerRouteHost(
     container: DefaultHamsafarAppContainer,
-    onBack: () -> Unit,
+    onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val controller = container.scannerController
     var refreshKey by remember { mutableIntStateOf(0) }
     var lastSessionId by remember { mutableStateOf<String?>(null) }
 
-    // Reflect background WorkManager progress while the screen is open.
     LaunchedEffect(Unit) {
         while (true) {
             delay(5_000)
@@ -175,20 +449,16 @@ private fun ScannerRouteHost(
 }
 
 /**
- * Planner destination (Phase 2 integration — minimal functional host,
- * NOT final UI design). Reads go through [PlannerScreenState] via
- * `produceState` (cancelled when leaving the route — no leaked jobs,
- * no duplicate loads on recomposition); writes use the existing
- * repository operations. All Room access happens inside
- * `RoomPlannerLocalStore` on Dispatchers.IO (Phase 1), so nothing here
- * touches the database on the Main thread. Remote proposal/sync
- * operations stay unavailable (transport null until B-12) and the
- * banner says so explicitly instead of implying success.
+ * Planner destination: reads go through [PlannerScreenState] via
+ * `produceState` (cancelled when leaving the route); writes use the
+ * existing repository operations. Remote proposal/sync operations stay
+ * unavailable (transport null until B-12) and the banner says so
+ * explicitly instead of implying success.
  */
 @Composable
 private fun PlannerRouteHost(
     container: DefaultHamsafarAppContainer,
-    onBack: () -> Unit,
+    onBack: () -> Unit
 ) {
     val controller = container.plannerController
     val repository = container.plannerRepository
@@ -278,7 +548,7 @@ private fun PlannerRouteHost(
                                 .toLocalDate()
                             Text("Due: $date")
                         }
-                        if (task.status != TaskStatus.COMPLETED) {
+                        if (task.status != PlannerTaskStatus.COMPLETED) {
                             Button(
                                 onClick = {
                                     scope.launch {
