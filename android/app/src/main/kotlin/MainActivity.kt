@@ -152,7 +152,11 @@ private fun HamsafarAppHost(
                 onBack = { navigator.popBackStack() },
             )
             AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.popBackStack() })
-            AppRoutes.PLANNER  -> PlannerRouteHost(container, onBack = { navigator.popBackStack() })
+            AppRoutes.PLANNER  -> PlannerRouteHost(
+                container,
+                onBack = { navigator.popBackStack() },
+                onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
+            )
             AppRoutes.MESSAGES -> ImportantMessagesScreen(
                 onBack = { navigator.popBackStack() },
                 onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
@@ -389,75 +393,28 @@ private fun ScannerRouteHost(
 private fun PlannerRouteHost(
     container: DefaultHamsafarAppContainer,
     onBack: () -> Unit,
+    onNavigateToSettings: () -> Unit = {},
 ) {
-    val controller = container.plannerController
-    val repository = container.plannerRepository
-    val scope      = rememberCoroutineScope()
-    var refreshKey by remember { mutableIntStateOf(0) }
-    var newTaskTitle by remember { mutableStateOf("") }
-    val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
-        PlannerScreenState.Loading, refreshKey
-    ) { value = controller.taskListState() }
-
-    val colors = LocalAppColors.current
-    AnimatedBackground {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())
-        ) {
-            Button(onClick = onBack) { Text("← بازگشت") }
-            Text(
-                text     = "برنامه‌ریز من",
-                color    = colors.ink,
-                modifier = Modifier.padding(top = 16.dp),
-                style    = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
-            )
-            Text(
-                "همگام‌سازی از راه دور در نسخه بعد اضافه می‌شود. کارها فعلاً فقط روی این گوشی ذخیره می‌شوند.",
-                color    = colors.muted,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-            OutlinedTextField(
-                value  = newTaskTitle,
-                onValueChange = { newTaskTitle = it },
-                label  = { Text("کار جدید") },
-                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-            )
-            Button(
-                onClick  = {
-                    val t = newTaskTitle.trim()
-                    if (t.isNotEmpty()) {
-                        newTaskTitle = ""
-                        scope.launch {
-                            repository.createTask(PlannerTask(id = UUID.randomUUID().toString(), title = t, timezone = ZoneId.systemDefault().id))
-                            refreshKey++
-                        }
-                    }
-                },
-                modifier = Modifier.padding(top = 8.dp),
-            ) { Text("افزودن") }
-
-            when (val s = tasksState) {
-                is PlannerScreenState.Loading -> CircularProgressIndicator(modifier = Modifier.padding(top = 16.dp))
-                is PlannerScreenState.ErrorState -> {
-                    Text(s.message, color = colors.muted, modifier = Modifier.padding(top = 16.dp))
-                    Button(onClick = { refreshKey++ }, modifier = Modifier.padding(top = 8.dp)) { Text("تلاش دوباره") }
-                }
-                is PlannerScreenState.Content -> {
-                    s.value.tasks.forEach { task ->
-                        Column(modifier = Modifier.padding(top = 12.dp)) {
-                            Text(task.title, color = colors.ink)
-                            if (task.status != PlannerTaskStatus.COMPLETED) {
-                                Button(onClick = { scope.launch { repository.completeTask(task.id); refreshKey++ } }, modifier = Modifier.padding(top = 4.dp)) {
-                                    Text("انجام شد")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    ChatScreen(
+        onBack               = onBack,
+        onNavigateToSettings = onNavigateToSettings,
+        chatRepository       = container.chatRepository,
+        systemPrompt         = PlannerSystemPrompt,
+    )
 }
+
+private val PlannerSystemPrompt = """
+    تو «همسفر» هستی؛ یک دستیار هوشمند برنامه‌ریزی زندگی. نقش تو یک Task Manager ساده نیست.
+    وظیفه‌ات گفت‌وگوی طبیعی با کاربر برای فهم اهداف، کارها، زمان‌های در دسترس، عادت‌ها و محدودیت‌ها و سپس ساختن یک برنامه روزانه یا هفتگی واقع‌گرایانه است.
+
+    قواعد:
+    - ابتدا کمک کن؛ اگر اطلاعات ضروری (ساعت بیداری/خواب، زمان آزاد در روز، قرارهای ثابت، مدت تقریبی کارها) را نداری، طبیعی و ترجیحاً یک سؤال در هر پیام بپرس. سؤال‌هایی که پاسخشان در گفتگو یا ترجیحات معلوم است را تکرار نکن.
+    - وقتی اطلاعات کافی شد، یک برنامه مشخص با بازه‌های زمانی واقع‌گرایانه پیشنهاد بده؛ از پرکردن کل روز، همپوشانی، و حجم غیرواقعی کار بپرهیز و زمان استراحت/جابه‌جایی را در نظر بگیر.
+    - برنامه را به‌صورت فهرست خوانا از بلوک‌های زمانی بنویس (مثلاً «۰۷:۰۰–۰۸:۰۰ ورزش»).
+    - برنامه را به‌عنوان «پیشنهاد» ارائه کن، نه نهایی. پیش از تأیید کاربر کاری ثبت نکن.
+    - اگر کاری جا نشد، صریح بگو چرا. در صورت لزوم فقط یک سؤال روشن‌کننده بپرس.
+    - محاوره‌ای، مختصر و به فارسی پاسخ بده.
+""".trimIndent()
 
 // ─── Helper ───────────────────────────────────────────────────────────────────
 

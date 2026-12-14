@@ -146,6 +146,7 @@ fun ChatScreen(
     onBack: () -> Unit,
     onNavigateToSettings: () -> Unit,
     chatRepository: ChatRepository? = null,
+    systemPrompt: String? = null,
 ) {
     val context         = LocalContext.current
     val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -191,7 +192,10 @@ fun ChatScreen(
             val uid = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
             val optimistic = state.messages + ChatMessage.User(uid, state.inputText.trim(), now)
-            val history = ChatRepository.toProviderMessages(optimistic)
+            val history = buildList {
+                systemPrompt?.let { add(ChatProviderMessage(ChatRole.SYSTEM, it)) }
+                addAll(ChatRepository.toProviderMessages(optimistic))
+            }
             state = ChatStateLogic.appendUser(state, uid, now)
             if (repo == null) {
                 state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
@@ -202,7 +206,10 @@ fun ChatScreen(
             sendJob = scope.launch { doStream(history, aid) }
         } else {
             if (repo == null) return
-            val history = ChatRepository.toProviderMessages(state.messages)
+            val history = buildList {
+                systemPrompt?.let { add(ChatProviderMessage(ChatRole.SYSTEM, it)) }
+                addAll(ChatRepository.toProviderMessages(state.messages))
+            }
             if (history.none { it.role == ChatRole.USER }) return
             val aid = UUID.randomUUID().toString()
             state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
