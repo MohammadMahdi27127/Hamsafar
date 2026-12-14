@@ -62,6 +62,15 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     var chatResetTick by mutableIntStateOf(0)
         private set
 
+    /**
+     * Conversation currently shown by each chat route. The route hosts are
+     * disposed when the user navigates away, so this lives at app level:
+     * returning to Chat restores the same conversation; a process restart
+     * starts from null (a fresh chat) while History keeps everything.
+     */
+    var activeChatConversationId: String? = null
+    var activePlannerConversationId: String? = null
+
     private val backStack = mutableListOf<String>()
 
     override fun navigateTo(route: String) {
@@ -94,6 +103,7 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     override fun newChat() {
         pendingConversationId = null
         pendingPlannerConversationId = null
+        activeChatConversationId = null
         if (currentRoute == AppRoutes.CHAT) chatResetTick++ else navigateTo(AppRoutes.CHAT)
     }
 

@@ -1,8 +1,10 @@
 package app.hamsafar.android.feature.chat
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import app.hamsafar.android.core.designsystem.AnimatedBackground
 import app.hamsafar.android.core.designsystem.AppChip
 import app.hamsafar.android.core.designsystem.GlassCard
@@ -13,6 +15,8 @@ import app.hamsafar.android.core.designsystem.HamsafarShape
 import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -25,6 +29,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -45,15 +50,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.ContentCopy
@@ -80,6 +89,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -103,9 +113,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ─── Message model ────────────────────────────────────────────────────────────
 
@@ -115,6 +127,7 @@ sealed interface ChatMessage {
         val text: String,
         val timestamp: Long,
         val editedAt: Long? = null,
+        val attachments: List<ChatAttachment> = emptyList(),
     ) : ChatMessage
 
     data class Assistant(
@@ -141,6 +154,8 @@ data class ChatScreenState(
     val editText: String = "",
     val showFeedbackSheet: Boolean = false,
     val feedbackTargetId: String? = null,
+    /** Picked attachments waiting in the composer (not sent yet). */
+    val attachments: List<ChatAttachment> = emptyList(),
 )
 
 // ─── Main screen ─────────────────────────────────────────────────────────────
@@ -153,6 +168,7 @@ fun ChatScreen(
     chatRepository: ChatRepository? = null,
     systemPrompt: String? = null,
     conversationRepository: ConversationRepository? = null,
+    attachmentRepository: AttachmentRepository? = null,
     conversationType: ConversationType = ConversationType.NORMAL,
     initialConversationId: String? = null,
     onConversationIdChanged: (String?) -> Unit = {},
@@ -168,6 +184,51 @@ fun ChatScreen(
     var scrollSignal by remember { mutableIntStateOf(0) }
     var conversationId by remember { mutableStateOf(initialConversationId) }
     var isLoadingHistory by remember { mutableStateOf(initialConversationId != null) }
+    var voiceOpen by remember { mutableStateOf(false) }
+    var voiceState by remember { mutableStateOf(VoiceModeState.IDLE) }
+    var voiceTranscript by remember { mutableStateOf("") }
+    var voiceReply by remember { mutableStateOf("") }
+    var voiceError by remember { mutableStateOf<String?>(null) }
+    var voiceExpectedAssistantId by remember { mutableStateOf<String?>(null) }
+    var voiceTarget by remember { mutableStateOf(SttTarget.NONE) }
+    var composerBaseText by remember { mutableStateOf("") }
+    var ttsPersianAvailable by remember { mutableStateOf<Boolean?>(null) }
+
+    val speechController = remember { SpeechRecognitionController(context) }
+    val speechSynthesizer = remember { PersianTextToSpeech(context) }
+    val attachmentStorage = remember { LocalUriAttachmentStorage(context) }
+    var pendingPermissionAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingPermissionAction
+        pendingPermissionAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            if (voiceOpen) {
+                voiceState = VoiceModeState.PERMISSION_REQUIRED
+                voiceError = SpeechRecognitionError.PERMISSION.message
+            } else {
+                scope.launch { snackbarState.showSnackbar(SpeechRecognitionError.PERMISSION.message) }
+            }
+        }
+    }
+
+    fun ensureAudioPermission(action: () -> Unit) {
+        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+            return
+        }
+        pendingPermissionAction = action
+        scope.launch {
+            snackbarState.showSnackbar("برای تشخیص گفتار، دسترسی به میکروفون لازم است.")
+        }
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
     // Planner system prompt (if any) + structured-question contract for all providers.
     val effectiveSystemPrompt = listOfNotNull(
         systemPrompt,
@@ -204,9 +265,16 @@ fun ChatScreen(
         }
         isLoadingHistory = true
         val loaded = runCatching { repo.loadMessages(target) }.getOrDefault(emptyList())
+        val attachmentsByMessage = runCatching {
+            attachmentRepository?.byConversation(target).orEmpty()
+        }.getOrDefault(emptyMap())
         conversationId = target
         state = ChatScreenState(
-            messages = if (loaded.isEmpty()) listOf(ChatMessage.System(greeting, System.currentTimeMillis())) else loaded
+            messages = if (loaded.isEmpty()) {
+                listOf(ChatMessage.System(greeting, System.currentTimeMillis()))
+            } else {
+                attachToMessages(loaded, attachmentsByMessage)
+            }
         )
         isLoadingHistory = false
     }
@@ -228,7 +296,13 @@ fun ChatScreen(
         }
     }
 
-    DisposableEffect(Unit) { onDispose { sendJob?.cancel() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            sendJob?.cancel()
+            speechController.release()
+            speechSynthesizer.release()
+        }
+    }
 
     // ── Streaming logic ────────────────────────────────────────────────────────
     suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String, conversationId: String?) {
@@ -249,13 +323,40 @@ fun ChatScreen(
         state = if (failMsg == null) ChatStateLogic.succeed(state, assistantId)
         else ChatStateLogic.fail(state, assistantId, failMsg!!)
         persistAssistant(conversationId, assistantId)
+
+        // Voice turn completion: speak only after the microphone is off.
+        if (voiceExpectedAssistantId == assistantId) {
+            voiceExpectedAssistantId = null
+            val finished = state.messages.firstOrNull {
+                (it as? ChatMessage.Assistant)?.id == assistantId
+            } as? ChatMessage.Assistant
+            if (failMsg != null || finished == null || finished.text.isBlank()) {
+                voiceState = VoiceModeState.ERROR
+                voiceError = failMsg ?: "پاسخی دریافت نشد."
+            } else {
+                voiceReply = finished.text
+                voiceError = null
+                val available = speechSynthesizer.persianAvailable == true
+                voiceState = VoiceTurnLogic.afterAssistant(voiceState, available)
+                if (voiceState == VoiceModeState.SPEAKING &&
+                    !speechSynthesizer.speak(finished.text)
+                ) {
+                    voiceState = VoiceModeState.TTS_UNAVAILABLE
+                }
+            }
+        }
     }
 
-    fun sendUserText(text: String) {
-        if (state.isSending) return
-        if (!ChatStateLogic.canSend(state, text)) return
+    fun sendUserText(
+        text: String,
+        includeAttachments: Boolean = false,
+        onSent: ((String) -> Unit)? = null,
+    ): String? {
+        if (state.isSending) return null
+        if (!ChatStateLogic.canSend(state, text)) return null
         val repo = chatRepository
         val conversationStore = conversationRepository
+        val outgoingAttachments = if (includeAttachments) state.attachments else emptyList()
         val uid = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val isNewConversation = conversationId == null
@@ -264,12 +365,24 @@ fun ChatScreen(
             conversationId = cid
             onConversationIdChanged(cid)
         }
-        val optimistic = state.messages + ChatMessage.User(uid, text.trim(), now)
+        val optimistic = state.messages + ChatMessage.User(
+            id = uid,
+            text = text.trim(),
+            timestamp = now,
+            attachments = outgoingAttachments,
+        )
         val history = buildList {
             add(ChatProviderMessage(ChatRole.SYSTEM, effectiveSystemPrompt))
             addAll(ChatRepository.toProviderMessages(optimistic))
         }
-        state = ChatStateLogic.appendUserText(state, uid, now, text)
+        state = ChatStateLogic.appendUserText(
+            state,
+            uid,
+            now,
+            text,
+            attachments = outgoingAttachments,
+            clearComposerAttachments = outgoingAttachments.isNotEmpty(),
+        )
         scrollSignal++
 
         if (conversationStore != null) {
@@ -277,22 +390,33 @@ fun ChatScreen(
                 runCatching {
                     conversationStore.recordUserMessage(cid, conversationType, uid, text, now)
                 }
+                if (outgoingAttachments.isNotEmpty()) {
+                    runCatching {
+                        attachmentRepository?.bindToMessage(
+                            outgoingAttachments.map { it.id },
+                            cid,
+                            uid,
+                        )
+                    }
+                }
             }
         }
 
         if (repo == null) {
             state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
-            return
+            return null
         }
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
+        onSent?.invoke(aid)
         sendJob = scope.launch { doStream(history, aid, cid) }
+        return aid
     }
 
     fun startSend(isRetry: Boolean = false) {
         if (state.isSending) return
         if (!isRetry) {
-            sendUserText(state.inputText)
+            sendUserText(state.inputText, includeAttachments = true)
             return
         }
         val repo = chatRepository
@@ -325,9 +449,224 @@ fun ChatScreen(
         scrollSignal++
     }
 
+    // ── Voice Mode + attachment handlers ──────────────────────────────────────
+
+    fun startVoiceListening() {
+        voiceError = null
+        if (!speechController.isAvailable) {
+            voiceState = VoiceModeState.RECOGNIZER_UNAVAILABLE
+            voiceError = SpeechRecognitionError.UNAVAILABLE.message
+            return
+        }
+        ensureAudioPermission {
+            if (voiceTarget != SttTarget.NONE) speechController.cancel()
+            speechSynthesizer.stop()
+            voiceTranscript = ""
+            voiceState = VoiceModeState.LISTENING
+            voiceTarget = SttTarget.VOICE
+            speechController.start()
+        }
+    }
+
+    fun openVoiceMode() {
+        if (voiceOpen) return
+        voiceOpen = true
+        voiceReply = ""
+        voiceTranscript = ""
+        voiceError = null
+        voiceExpectedAssistantId = null
+        voiceState = VoiceModeState.IDLE
+        startVoiceListening()
+    }
+
+    fun stopVoiceListening() {
+        if (voiceTarget == SttTarget.VOICE) speechController.stop()
+    }
+
+    fun endVoiceMode() {
+        speechController.cancel()
+        speechSynthesizer.stop()
+        voiceTarget = SttTarget.NONE
+        voiceExpectedAssistantId = null
+        voiceOpen = false
+        voiceState = VoiceModeState.STOPPED
+    }
+
+    fun voiceSendTurn(text: String) {
+        voiceTarget = SttTarget.NONE
+        voiceTranscript = text
+        voiceReply = ""
+        voiceError = null
+        voiceState = VoiceTurnLogic.afterFinalTranscript(voiceState)
+        if (text.isBlank()) {
+            voiceState = VoiceModeState.READY_FOR_NEXT_TURN
+            return
+        }
+        val expected = sendUserText(text, includeAttachments = false) { assistantId ->
+            voiceExpectedAssistantId = assistantId
+            voiceState = VoiceTurnLogic.afterSend(VoiceModeState.TRANSCRIBING)
+        }
+        if (expected == null) {
+            voiceState = VoiceModeState.ERROR
+            voiceError = state.errorMessage ?: "ارسال انجام نشد."
+        }
+    }
+
+    fun stopSpeaking() {
+        speechSynthesizer.stop()
+        if (voiceState == VoiceModeState.SPEAKING) voiceState = VoiceModeState.READY_FOR_NEXT_TURN
+    }
+
+    fun replayReply() {
+        if (voiceReply.isBlank()) return
+        if (speechSynthesizer.persianAvailable != true) {
+            voiceState = VoiceModeState.TTS_UNAVAILABLE
+            return
+        }
+        voiceState = if (speechSynthesizer.speak(voiceReply)) {
+            VoiceModeState.SPEAKING
+        } else {
+            VoiceModeState.TTS_UNAVAILABLE
+        }
+    }
+
+    fun startComposerListening() {
+        if (voiceTarget == SttTarget.COMPOSER) {
+            speechController.cancel()
+            voiceTarget = SttTarget.NONE
+            return
+        }
+        if (!speechController.isAvailable) {
+            scope.launch { snackbarState.showSnackbar(SpeechRecognitionError.UNAVAILABLE.message) }
+            return
+        }
+        ensureAudioPermission {
+            composerBaseText = state.inputText.trim()
+            voiceTarget = SttTarget.COMPOSER
+            speechController.start()
+        }
+    }
+
+    SideEffect {
+        speechController.onEndOfSpeech = {
+            if (voiceOpen && voiceTarget == SttTarget.VOICE &&
+                (voiceState == VoiceModeState.LISTENING || voiceState == VoiceModeState.TRANSCRIBING)
+            ) {
+                voiceState = VoiceModeState.TRANSCRIBING
+            }
+        }
+        speechController.onPartialResult = { partial ->
+            when (voiceTarget) {
+                SttTarget.VOICE -> if (voiceOpen) voiceTranscript = partial
+                SttTarget.COMPOSER ->
+                    state = state.copy(inputText = joinSpokenText(composerBaseText, partial))
+                SttTarget.NONE -> Unit
+            }
+        }
+        speechController.onFinalResult = { final ->
+            when (voiceTarget) {
+                SttTarget.VOICE -> {
+                    voiceTarget = SttTarget.NONE
+                    if (voiceOpen) voiceSendTurn(final)
+                }
+                SttTarget.COMPOSER -> {
+                    voiceTarget = SttTarget.NONE
+                    state = state.copy(inputText = joinSpokenText(composerBaseText, final))
+                }
+                SttTarget.NONE -> Unit
+            }
+        }
+        speechController.onError = { error ->
+            val target = voiceTarget
+            voiceTarget = SttTarget.NONE
+            if (target == SttTarget.VOICE && voiceOpen) {
+                voiceError = error.message
+                voiceState = when (error) {
+                    SpeechRecognitionError.PERMISSION -> VoiceModeState.PERMISSION_REQUIRED
+                    SpeechRecognitionError.UNAVAILABLE,
+                    SpeechRecognitionError.LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognitionError.AUDIO -> VoiceModeState.RECOGNIZER_UNAVAILABLE
+                    SpeechRecognitionError.CANCELLED -> VoiceModeState.READY_FOR_NEXT_TURN
+                    else -> VoiceModeState.ERROR
+                }
+            } else if (target == SttTarget.COMPOSER && error != SpeechRecognitionError.CANCELLED) {
+                scope.launch { snackbarState.showSnackbar(error.message) }
+            }
+        }
+        speechSynthesizer.onReady = { available -> ttsPersianAvailable = available }
+        speechSynthesizer.onDone = {
+            if (voiceOpen && voiceState == VoiceModeState.SPEAKING) {
+                voiceState = VoiceTurnLogic.afterSpeech(voiceState)
+            }
+        }
+        speechSynthesizer.onError = {
+            if (voiceOpen && voiceState == VoiceModeState.SPEAKING) {
+                voiceState = VoiceModeState.TTS_UNAVAILABLE
+            }
+        }
+        val reported = speechSynthesizer.persianAvailable
+        if (reported != null && reported != ttsPersianAvailable) ttsPersianAvailable = reported
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        state = state.copy(attachments = state.attachments.filterNot { it.id == attachmentId })
+        attachmentRepository?.let { repo ->
+            scope.launch { runCatching { repo.delete(attachmentId) } }
+        }
+    }
+
+    val attachmentPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            var count = state.attachments.size
+            for (uri in uris.distinct()) {
+                val tooMany = AttachmentRules.canAdd(count)
+                if (tooMany != null) {
+                    snackbarState.showSnackbar(tooMany.message)
+                    break
+                }
+                val picked = runCatching {
+                    resolvePickedAttachment(context, uri, attachmentStorage)
+                }.getOrNull()
+                if (picked == null) {
+                    snackbarState.showSnackbar("فایل انتخاب‌شده خوانده نشد.")
+                    continue
+                }
+                val rejection = AttachmentRules.validate(picked.mimeType, picked.byteSize)
+                if (rejection != null) {
+                    snackbarState.showSnackbar(rejection.message)
+                    continue
+                }
+                val stored = attachmentRepository
+                    ?.let { repo -> runCatching { repo.addPending(picked) }.getOrNull() }
+                    ?: ChatAttachment(
+                        id = UUID.randomUUID().toString(),
+                        displayName = picked.displayName,
+                        mimeType = picked.mimeType,
+                        byteSize = picked.byteSize ?: 0L,
+                        localUri = picked.localUri,
+                    )
+                state = state.copy(attachments = state.attachments + stored)
+                count++
+            }
+        }
+    }
+
+    fun openAttachmentPicker() {
+        val tooMany = AttachmentRules.canAdd(state.attachments.size)
+        if (tooMany != null) {
+            scope.launch { snackbarState.showSnackbar(tooMany.message) }
+            return
+        }
+        attachmentPicker.launch(AttachmentRules.pickerMimeTypes)
+    }
+
     // ── Back handler ───────────────────────────────────────────────────────────
     fun handleBack() {
         when {
+            voiceOpen -> endVoiceMode()
             state.showFeedbackSheet || state.showUserMenu || state.showAssistantMenu ->
                 state = state.copy(showFeedbackSheet = false, showUserMenu = false, showAssistantMenu = false, selectedMessageId = null)
             state.editingMessageId != null ->
@@ -405,9 +744,15 @@ fun ChatScreen(
             ChatInputBar(
                 text       = state.inputText,
                 isSending  = state.isSending,
+                attachments = state.attachments,
+                isComposerListening = voiceTarget == SttTarget.COMPOSER,
                 onTextChange = { state = state.copy(inputText = it) },
                 onSend     = { startSend() },
                 onStop     = { stopStreamingAndPersist() },
+                onVoiceClick = { openVoiceMode() },
+                onMicClick = { startComposerListening() },
+                onAttachmentClick = { openAttachmentPicker() },
+                onRemoveAttachment = { removeAttachment(it) },
             )
         }
 
@@ -507,6 +852,22 @@ fun ChatScreen(
                     // TODO: persist reasons + comment to Room feedback table
                 },
                 onDismiss = { state = state.copy(showFeedbackSheet = false, feedbackTargetId = null) },
+            )
+        }
+
+        // Turn-based voice conversation overlay
+        if (voiceOpen) {
+            VoiceModeOverlay(
+                state = voiceState,
+                transcript = voiceTranscript,
+                reply = voiceReply,
+                errorMessage = voiceError,
+                ttsAvailable = ttsPersianAvailable,
+                onStartListening = { startVoiceListening() },
+                onStopListening = { stopVoiceListening() },
+                onStopSpeaking = { stopSpeaking() },
+                onReplay = { replayReply() },
+                onEnd = { endVoiceMode() },
             )
         }
     }
@@ -785,6 +1146,49 @@ private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
                 ).background(grad).padding(14.dp)
             ) {
                 ChatMarkdown(text = msg.text, textColor = Color.White, isUser = true)
+                if (msg.attachments.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        msg.attachments.forEach { attachment ->
+                            Row(
+                                modifier = Modifier.widthIn(max = 280.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Default.AttachFile,
+                                    null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        attachment.displayName,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 200.dp),
+                                    )
+                                    Text(
+                                        AttachmentRules.formatSize(attachment.byteSize),
+                                        color = Color.White.copy(alpha = 0.7f),
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "فایل ضمیمه شد؛ مدل فعلی محتوای فایل را تحلیل نمی‌کند.",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 10.sp,
+                    )
+                }
                 if (msg.editedAt != null) {
                     Text("ویرایش‌شده", color = Color.White.copy(0.6f), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
                 }
@@ -921,95 +1325,205 @@ private fun SystemBubble(msg: ChatMessage.System) {
 private fun ChatInputBar(
     text: String,
     isSending: Boolean,
+    attachments: List<ChatAttachment>,
+    isComposerListening: Boolean,
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onVoiceClick: () -> Unit,
+    onMicClick: () -> Unit,
+    onAttachmentClick: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
 ) {
     val colors    = LocalAppColors.current
     val transition = rememberInfiniteTransition(label = "border")
     // Rotating border sweep (8s)
     val sweep by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(8000, easing = LinearEasing), RepeatMode.Restart), label = "s")
+    val action = ChatStateLogic.composerAction(isSending = isSending, text = text)
 
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.Bottom,
-    ) {
-        // The input capsule
-        Box(
-            modifier = Modifier.weight(1f).height(56.dp)
-                .drawBehind {
-                    // Rotating border
-                    val radius = size.height / 2
-                    drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            listOf(colors.accent1, colors.accent2, colors.gold, colors.accent1),
-                            center = Offset(size.width / 2, size.height / 2),
-                        ),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        // Selected attachments (metadata only; bytes stay in content URIs).
+        if (attachments.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                attachments.forEach { attachment ->
+                    ComposerAttachmentChip(
+                        attachment = attachment,
+                        onRemove = { onRemoveAttachment(attachment.id) },
                     )
                 }
-                .padding(2.dp)
-                .clip(HamsafarShape.full)
-                .background(colors.card),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Default.Add, "افزودن", tint = colors.muted, modifier = Modifier.size(20.dp).clickable {})
-                Spacer(Modifier.width(8.dp))
-                BasicTextField(
-                    value       = text,
-                    onValueChange = onTextChange,
-                    enabled     = !isSending,
-                    textStyle   = MaterialTheme.typography.bodyMedium.copy(color = colors.ink),
-                    modifier    = Modifier.weight(1f),
-                    decorationBox = { inner ->
-                        if (text.isEmpty()) Text(
-                            if (isSending) "هم‌سفر در حال پاسخ است…" else "برای هم‌سفر بنویس…",
-                            color = colors.muted, fontSize = 14.sp,
-                        )
-                        inner()
-                    },
-                )
-                Spacer(Modifier.width(8.dp))
-                Icon(Icons.Default.Mic, "میکروفون", tint = colors.muted, modifier = Modifier.size(20.dp).clickable {})
             }
         }
 
-        Spacer(Modifier.width(8.dp))
-
-        // Send / Stop button
-        Box(
-            modifier = Modifier.size(52.dp).clip(HamsafarShape.full).clickable {
-                if (isSending) onStop() else if (text.isNotBlank()) onSend()
-            },
-            contentAlignment = Alignment.Center,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
         ) {
-            if (isSending) {
-                // Stop button (pulsing)
-                val alpha by rememberInfiniteTransition(label = "p").animateFloat(0.6f, 1f, infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "pa")
-                Box(
-                    modifier = Modifier.fillMaxSize().background(
-                        Brush.radialGradient(listOf(colors.accent1.copy(alpha), colors.accent2.copy(alpha)))
-                    ),
-                    contentAlignment = Alignment.Center,
+            // The input capsule
+            Box(
+                modifier = Modifier.weight(1f).height(56.dp)
+                    .drawBehind {
+                        // Rotating border
+                        val radius = size.height / 2
+                        drawRoundRect(
+                            brush = Brush.sweepGradient(
+                                listOf(colors.accent1, colors.accent2, colors.gold, colors.accent1),
+                                center = Offset(size.width / 2, size.height / 2),
+                            ),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+                        )
+                    }
+                    .padding(2.dp)
+                    .clip(HamsafarShape.full)
+                    .background(colors.card),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Default.Stop, "توقف", tint = Color.White, modifier = Modifier.size(22.dp))
-                }
-            } else {
-                val enabled = text.isNotBlank()
-                Box(
-                    modifier = Modifier.fillMaxSize().background(
-                        if (enabled) Brush.linearGradient(listOf(colors.accent1, colors.accent2))
-                        else Brush.radialGradient(listOf(colors.muted.copy(0.3f), colors.muted.copy(0.3f)))
-                    ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Default.Send, "ارسال", tint = if (enabled) colors.buttonText else colors.muted, modifier = Modifier.size(22.dp))
+                    Icon(
+                        Icons.Default.Add,
+                        "افزودن پیوست",
+                        tint = colors.muted,
+                        modifier = Modifier.size(20.dp).clickable(onClick = onAttachmentClick),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    BasicTextField(
+                        value       = text,
+                        onValueChange = onTextChange,
+                        enabled     = !isSending,
+                        textStyle   = MaterialTheme.typography.bodyMedium.copy(color = colors.ink),
+                        modifier    = Modifier.weight(1f),
+                        decorationBox = { inner ->
+                            if (text.isEmpty()) Text(
+                                when {
+                                    isSending -> "هم‌سفر در حال پاسخ است…"
+                                    isComposerListening -> "در حال شنیدن…"
+                                    else -> "برای هم‌سفر بنویس…"
+                                },
+                                color = colors.muted, fontSize = 14.sp,
+                            )
+                            inner()
+                        },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        Icons.Default.Mic,
+                        "تبدیل گفتار به متن",
+                        tint = if (isComposerListening) colors.accent1 else colors.muted,
+                        modifier = Modifier.size(20.dp).clickable(onClick = onMicClick),
+                    )
                 }
             }
+
+            Spacer(Modifier.width(8.dp))
+
+            // Send / Voice / Stop action (stable 52dp slot in every state)
+            Box(
+                modifier = Modifier.size(52.dp).clip(HamsafarShape.full).clickable {
+                    when (action) {
+                        ChatComposerAction.STOP -> onStop()
+                        ChatComposerAction.SEND -> onSend()
+                        ChatComposerAction.VOICE -> onVoiceClick()
+                    }
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                when (action) {
+                    ChatComposerAction.STOP -> {
+                        // Stop button (pulsing)
+                        val alpha by rememberInfiniteTransition(label = "p").animateFloat(0.6f, 1f, infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "pa")
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(
+                                Brush.radialGradient(listOf(colors.accent1.copy(alpha), colors.accent2.copy(alpha)))
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.Stop, "توقف", tint = Color.White, modifier = Modifier.size(22.dp))
+                        }
+                    }
+                    ChatComposerAction.SEND -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(
+                                Brush.linearGradient(listOf(colors.accent1, colors.accent2))
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.Send, "ارسال", tint = colors.buttonText, modifier = Modifier.size(22.dp))
+                        }
+                    }
+                    ChatComposerAction.VOICE -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(
+                                Brush.linearGradient(listOf(colors.accent1, colors.accent2))
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            VoiceWaveActionIcon(tint = colors.buttonText)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComposerAttachmentChip(attachment: ChatAttachment, onRemove: () -> Unit) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier.clip(HamsafarShape.full).background(colors.card)
+            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Default.AttachFile, null, tint = colors.accent1, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Column {
+            Text(
+                attachment.displayName,
+                color = colors.ink,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp),
+            )
+            Text(
+                AttachmentRules.formatSize(attachment.byteSize),
+                color = colors.muted,
+                fontSize = 10.sp,
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            Icons.Default.Close,
+            "حذف پیوست",
+            tint = colors.muted,
+            modifier = Modifier.size(16.dp).clickable(onClick = onRemove),
+        )
+        Spacer(Modifier.width(4.dp))
+    }
+}
+
+/** Restrained voice-wave glyph for the empty-composer action. */
+@Composable
+private fun VoiceWaveActionIcon(tint: Color) {
+    Canvas(Modifier.size(24.dp)) {
+        val heights = floatArrayOf(0.35f, 0.65f, 1f, 0.65f, 0.35f)
+        val slot = size.width / heights.size
+        heights.forEachIndexed { index, fraction ->
+            val barWidth = slot * 0.34f
+            val barHeight = (size.height * fraction).coerceAtLeast(2f)
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(index * slot + (slot - barWidth) / 2f, (size.height - barHeight) / 2f),
+                size = androidx.compose.ui.geometry.Size(barWidth, barHeight),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f, barWidth / 2f),
+            )
         }
     }
 }

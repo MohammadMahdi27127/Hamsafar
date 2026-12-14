@@ -85,4 +85,46 @@ class ChatStateLogicTest {
         assertFalse(assistant.isStreaming)
         assertEquals("boom", failed.errorMessage)
     }
+
+    @Test
+    fun `composer action switches between voice send and stop`() {
+        assertEquals(ChatComposerAction.VOICE, ChatStateLogic.composerAction(isSending = false, text = ""))
+        assertEquals(ChatComposerAction.VOICE, ChatStateLogic.composerAction(isSending = false, text = "   "))
+        assertEquals(ChatComposerAction.SEND, ChatStateLogic.composerAction(isSending = false, text = "سلام"))
+        assertEquals(ChatComposerAction.STOP, ChatStateLogic.composerAction(isSending = true, text = "سلام"))
+        assertEquals(ChatComposerAction.STOP, ChatStateLogic.composerAction(isSending = true, text = ""))
+    }
+
+    @Test
+    fun `composer send appends attachments and clears composer list`() {
+        val attachment = ChatAttachment(
+            id = "att1",
+            displayName = "report.pdf",
+            mimeType = "application/pdf",
+            byteSize = 1024L,
+            localUri = "content://x/1",
+        )
+        val current = state("ببین").copy(attachments = listOf(attachment))
+        val next = ChatStateLogic.appendUser(current, id = "u1", timestamp = 10L)
+        val user = next.messages.single() as ChatMessage.User
+        assertEquals(listOf(attachment), user.attachments)
+        assertTrue(next.attachments.isEmpty())
+    }
+
+    @Test
+    fun `non composer send does not attach pending composer files`() {
+        val attachment = ChatAttachment("att1", "a.png", "image/png", 10L, "content://x/2")
+        val current = state().copy(inputText = "", attachments = listOf(attachment))
+        val next = ChatStateLogic.appendUserText(
+            state = current,
+            id = "u2",
+            timestamp = 11L,
+            text = "پاسخ صوتی",
+            attachments = emptyList(),
+            clearComposerAttachments = false,
+        )
+        val user = next.messages.single() as ChatMessage.User
+        assertTrue(user.attachments.isEmpty())
+        assertEquals(listOf(attachment), next.attachments)
+    }
 }

@@ -232,18 +232,24 @@ private fun ChatRouteHost(
     container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
 ) {
-    // One-shot target from History; a plain entry into Chat starts fresh.
-    var activeConversationId by rememberSaveable {
-        mutableStateOf(navigator.consumePendingConversation())
+    // One-shot target from History first, otherwise resume the conversation
+    // this route was showing before it was disposed by navigation.
+    var activeConversationId by remember {
+        mutableStateOf(navigator.consumePendingConversation() ?: navigator.activeChatConversationId)
     }
+    LaunchedEffect(Unit) { navigator.activeChatConversationId = activeConversationId }
     ChatScreen(
         onBack               = { navigator.popBackStack() },
         onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
         chatRepository       = container.chatRepository,
         conversationRepository = container.conversationRepository,
+        attachmentRepository = container.attachmentRepository,
         conversationType     = ConversationType.NORMAL,
         initialConversationId = activeConversationId,
-        onConversationIdChanged = { activeConversationId = it },
+        onConversationIdChanged = {
+            activeConversationId = it
+            navigator.activeChatConversationId = it
+        },
         onNewChat            = {},
         onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
     )
@@ -428,18 +434,23 @@ private fun PlannerRouteHost(
     onBack: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
 ) {
-    var activeConversationId by rememberSaveable {
-        mutableStateOf(navigator.consumePendingPlannerConversation())
+    var activeConversationId by remember {
+        mutableStateOf(navigator.consumePendingPlannerConversation() ?: navigator.activePlannerConversationId)
     }
+    LaunchedEffect(Unit) { navigator.activePlannerConversationId = activeConversationId }
     ChatScreen(
         onBack               = onBack,
         onNavigateToSettings = onNavigateToSettings,
         chatRepository       = container.chatRepository,
         systemPrompt         = PlannerSystemPrompt,
         conversationRepository = container.conversationRepository,
+        attachmentRepository = container.attachmentRepository,
         conversationType     = ConversationType.PLANNER,
         initialConversationId = activeConversationId,
-        onConversationIdChanged = { activeConversationId = it },
+        onConversationIdChanged = {
+            activeConversationId = it
+            navigator.activePlannerConversationId = it
+        },
         onNewChat            = {},
         onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
     )

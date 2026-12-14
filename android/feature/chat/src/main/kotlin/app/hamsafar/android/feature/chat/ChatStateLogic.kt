@@ -1,6 +1,12 @@
 package app.hamsafar.android.feature.chat
 
 /**
+ * Action shown in the composer's single action slot. Empty text shows
+ * voice mode; typed text shows send; a running request shows stop.
+ */
+internal enum class ChatComposerAction { VOICE, SEND, STOP }
+
+/**
  * Pure ChatScreenState transitions used by the Compose shell. Kept free
  * of Android/Compose types so send-state behavior (including duplicate
  * submission prevention) is unit-testable on the JVM.
@@ -10,11 +16,24 @@ internal object ChatStateLogic {
     fun canSend(state: ChatScreenState, text: String = state.inputText): Boolean =
         text.isNotBlank() && !state.isSending
 
+    fun composerAction(isSending: Boolean, text: String): ChatComposerAction = when {
+        isSending -> ChatComposerAction.STOP
+        text.isNotBlank() -> ChatComposerAction.SEND
+        else -> ChatComposerAction.VOICE
+    }
+
     fun appendUser(
         state: ChatScreenState,
         id: String,
         timestamp: Long,
-    ): ChatScreenState = appendUserText(state, id, timestamp, state.inputText)
+    ): ChatScreenState = appendUserText(
+        state = state,
+        id = id,
+        timestamp = timestamp,
+        text = state.inputText,
+        attachments = state.attachments,
+        clearComposerAttachments = true,
+    )
 
     /** Appends a preset user text (e.g. a structured-question answer). */
     fun appendUserText(
@@ -22,14 +41,22 @@ internal object ChatStateLogic {
         id: String,
         timestamp: Long,
         text: String,
+        attachments: List<ChatAttachment> = emptyList(),
+        clearComposerAttachments: Boolean = false,
     ): ChatScreenState {
         if (!canSend(state, text)) return state
-        val user = ChatMessage.User(id = id, text = text.trim(), timestamp = timestamp)
+        val user = ChatMessage.User(
+            id = id,
+            text = text.trim(),
+            timestamp = timestamp,
+            attachments = attachments,
+        )
         return state.copy(
             messages = state.messages + user,
             inputText = "",
             isSending = true,
             errorMessage = null,
+            attachments = if (clearComposerAttachments) emptyList() else state.attachments,
         )
     }
 

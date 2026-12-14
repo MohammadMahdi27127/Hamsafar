@@ -6,12 +6,14 @@ import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.database.HamsafarDatabase
 import app.hamsafar.android.core.database.MIGRATION_1_2_SCANNER
 import app.hamsafar.android.core.database.MIGRATION_2_3_CONVERSATIONS
+import app.hamsafar.android.core.database.MIGRATION_3_4_ATTACHMENTS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.ArvanChatCompletionProvider
 import app.hamsafar.android.core.network.ArvanDirectConfig
 import app.hamsafar.android.core.network.ChatCompletionProvider
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
 import app.hamsafar.android.feature.chat.ChatRepository
+import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.feature.planner.PlannerLocalStore
@@ -58,6 +60,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         Room.databaseBuilder(appContext, HamsafarDatabase::class.java, DATABASE_NAME)
             .addMigrations(MIGRATION_1_2_SCANNER)
             .addMigrations(MIGRATION_2_3_CONVERSATIONS)
+            .addMigrations(MIGRATION_3_4_ATTACHMENTS)
             .build()
     }
 
@@ -136,6 +139,10 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     // Local-first conversation history over the same production database.
     val conversationRepository: ConversationRepository =
         ConversationRepository(database.conversations(), clock = { clock.nowEpochMs() })
+
+    // Local attachment metadata (URI-only; no byte copies, no upload).
+    val attachmentRepository: AttachmentRepository =
+        AttachmentRepository(database.attachments())
 
     companion object {
         const val DATABASE_NAME = "hamsafar.db"

@@ -85,6 +85,68 @@ data class ChatMessageEntity(
     val syncVersion: Long,
 )
 
+/**
+ * Locally selected attachment metadata. File bytes are never copied
+ * here: [localUri] is a content URI with persisted read permission
+ * (or an app-private reference once a stable copy is required).
+ * `conversationId`/`messageId` stay null while the attachment sits in
+ * the composer and are bound atomically when the user message is sent.
+ */
+@Entity(
+    tableName = "chat_attachments",
+    foreignKeys = [ForeignKey(
+        entity = ConversationEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["conversationId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [
+        Index(value = ["conversationId"]),
+        Index(value = ["messageId"]),
+    ],
+)
+data class ChatAttachmentEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String?,
+    val messageId: String?,
+    val displayName: String,
+    val mimeType: String,
+    val byteSize: Long,
+    val localUri: String,
+    val createdAtEpochMs: Long,
+    /** "local" now; future: "pending_upload" | "uploaded" | "failed". */
+    val uploadStatus: String,
+    val checksum: String?,
+)
+
+@Dao
+interface AttachmentDao {
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insert(attachment: ChatAttachmentEntity): Long
+
+    @Query(
+        "UPDATE chat_attachments SET conversationId = :conversationId, " +
+            "messageId = :messageId WHERE id IN (:ids)"
+    )
+    fun bindToMessage(ids: List<String>, conversationId: String, messageId: String)
+
+    @Query(
+        "SELECT * FROM chat_attachments WHERE conversationId = :conversationId " +
+            "AND messageId IS NOT NULL ORDER BY createdAtEpochMs ASC"
+    )
+    fun forConversation(conversationId: String): List<ChatAttachmentEntity>
+
+    @Query("DELETE FROM chat_attachments WHERE id = :id")
+    fun deleteById(id: String)
+
+    @Query(
+        "DELETE FROM chat_attachments WHERE conversationId IS NULL " +
+            "AND createdAtEpochMs < :beforeEpochMs"
+    )
+    fun deleteStalePending(beforeEpochMs: Long)
+}
+
 @Dao
 interface ConversationDao {
 
@@ -220,5 +282,26 @@ val MIGRATION_2_3_CONVERSATIONS: Migration = object : Migration(2, 3) {
                 "ON UPDATE NO ACTION ON DELETE CASCADE )"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_messages_conversationId_sequence` ON `chat_messages` (`conversationId`, `sequence`)")
+    }
+}
+
+/**
+ * v3 -> v4: adds attachment metadata. Bytes stay in their original
+ * content URIs; existing conversations/messages are untouched.
+ */
+val MIGRATION_3_4_ATTACHMENTS: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `chat_attachments` (" +
+                "`id` TEXT NOT NULL, `conversationId` TEXT, `messageId` TEXT, " +
+                "`displayName` TEXT NOT NULL, `mimeType` TEXT NOT NULL, " +
+                "`byteSize` INTEGER NOT NULL, `localUri` TEXT NOT NULL, " +
+                "`createdAtEpochMs` INTEGER NOT NULL, `uploadStatus` TEXT NOT NULL, " +
+                "`checksum` TEXT, PRIMARY KEY(`id`), " +
+                "FOREIGN KEY(`conversationId`) REFERENCES `chat_conversations`(`id`) " +
+                "ON UPDATE NO ACTION ON DELETE CASCADE )"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_attachments_conversationId` ON `chat_attachments` (`conversationId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_attachments_messageId` ON `chat_attachments` (`messageId`)")
     }
 }

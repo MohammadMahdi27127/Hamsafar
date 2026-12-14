@@ -246,8 +246,9 @@ interface SyncOutboxDao {
         ScannerOutboxEntity::class,
         ConversationEntity::class,
         ChatMessageEntity::class,
+        ChatAttachmentEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class HamsafarDatabase : RoomDatabase() {
@@ -256,4 +257,5 @@ abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun planningProposals(): PlanningProposalDao
     abstract fun syncOutbox(): SyncOutboxDao
     abstract fun conversations(): ConversationDao
+    abstract fun attachments(): AttachmentDao
 }
