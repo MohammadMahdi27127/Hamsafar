@@ -100,9 +100,42 @@ internal object StructuredQuestionParser {
         return ParsedAssistantContent(displayText = display, questions = questions)
     }
 
+    /**
+     * Serializes parsed questions for durable storage so the definition
+     * survives a restart independently of the raw Markdown block.
+     */
+    fun encodePayload(questions: List<StructuredQuestion>): String? {
+        if (questions.isEmpty()) return null
+        val array = JSONArray()
+        questions.forEach { question ->
+            array.put(
+                JSONObject().apply {
+                    put("id", question.id)
+                    put("question", question.question)
+                    put(
+                        "selectionMode",
+                        if (question.selectionMode == QuestionSelectionMode.MULTIPLE) "multiple" else "single",
+                    )
+                    put("allowFreeText", question.allowFreeText)
+                    put(
+                        "options",
+                        JSONArray().apply {
+                            question.options.forEach { option ->
+                                put(JSONObject().apply {
+                                    put("id", option.id)
+                                    put("label", option.label)
+                                })
+                            }
+                        },
+                    )
+                },
+            )
+        }
+        return array.toString()
+    }
+
     /** Deterministic user-answer text sent back to the provider. */
-    fun formatAnswer(
-        question: StructuredQuestion,
+    fun formatAnswer(        question: StructuredQuestion,
         selected: List<QuestionOption>,
         freeText: String,
     ): String = buildString {

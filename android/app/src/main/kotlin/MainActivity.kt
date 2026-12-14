@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +52,8 @@ import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.feature.addtask.AddTaskScreen
 import app.hamsafar.android.feature.addtask.TaskPriority as AddTaskPriority
 import app.hamsafar.android.feature.chat.ChatScreen
+import app.hamsafar.android.feature.chat.ConversationHistoryScreen
+import app.hamsafar.android.feature.chat.ConversationType
 import app.hamsafar.android.feature.home.HomeScreen
 import app.hamsafar.android.feature.mytasks.MyTasksScreen
 import app.hamsafar.android.feature.mytasks.TaskItem
@@ -154,6 +157,7 @@ private fun HamsafarAppHost(
             AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.popBackStack() })
             AppRoutes.PLANNER  -> PlannerRouteHost(
                 container,
+                navigator,
                 onBack = { navigator.popBackStack() },
                 onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
             )
@@ -161,15 +165,15 @@ private fun HamsafarAppHost(
                 onBack = { navigator.popBackStack() },
                 onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
             )
-            AppRoutes.CALENDAR -> PlaceholderScreen("تقویم", onBack = { navigator.popBackStack() })
+            AppRoutes.CALENDAR -> PlaceholderScreen("ŘŞŮ‚ŮŰŚŮ…", onBack = { navigator.popBackStack() })
             AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.popBackStack() })
-            AppRoutes.HISTORY  -> PlaceholderScreen("تاریخچه گفتگوها", onBack = { navigator.popBackStack() })
+            AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
             else               -> HomeRouteHost(container, navigator)
         }
     }
 }
 
-// ─── Placeholder for screens not yet implemented ─────────────────────────────
+// â”€â”€â”€ Placeholder for screens not yet implemented â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @Composable
 private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
@@ -180,7 +184,7 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Button(onClick = onBack, modifier = Modifier.align(Alignment.Start)) {
-                Text("← بازگشت")
+                Text("â† Ř¨Ř§Ř˛ÚŻŘ´ŘŞ")
             }
             HamsafarLogo(size = 80.dp, modifier = Modifier.padding(top = 48.dp))
             Text(
@@ -190,7 +194,7 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
                 style    = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
             )
             Text(
-                text     = "به‌زودی…",
+                text     = "Ř¨Ů‡â€ŚŘ˛ŮŘŻŰŚâ€¦",
                 color    = colors.muted,
                 modifier = Modifier.padding(top = 8.dp),
             )
@@ -198,7 +202,7 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
     }
 }
 
-// ─── Route hosts ─────────────────────────────────────────────────────────────
+// â”€â”€â”€ Route hosts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @Composable
 private fun HomeRouteHost(
@@ -228,10 +232,38 @@ private fun ChatRouteHost(
     container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
 ) {
+    // One-shot target from History; a plain entry into Chat starts fresh.
+    var activeConversationId by rememberSaveable {
+        mutableStateOf(navigator.consumePendingConversation())
+    }
     ChatScreen(
         onBack               = { navigator.popBackStack() },
         onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
         chatRepository       = container.chatRepository,
+        conversationRepository = container.conversationRepository,
+        conversationType     = ConversationType.NORMAL,
+        initialConversationId = activeConversationId,
+        onConversationIdChanged = { activeConversationId = it },
+        onNewChat            = {},
+        onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
+    )
+}
+
+@Composable
+private fun HistoryRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator,
+) {
+    ConversationHistoryScreen(
+        repository = container.conversationRepository,
+        onBack = { navigator.popBackStack() },
+        onOpenConversation = { conversation ->
+            when (conversation.type) {
+                ConversationType.PLANNER -> navigator.openPlannerConversation(conversation.id)
+                ConversationType.NORMAL -> navigator.openConversation(conversation.id)
+            }
+        },
+        onNewChat = { navigator.newChat() },
     )
 }
 
@@ -392,31 +424,41 @@ private fun ScannerRouteHost(
 @Composable
 private fun PlannerRouteHost(
     container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator,
     onBack: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
 ) {
+    var activeConversationId by rememberSaveable {
+        mutableStateOf(navigator.consumePendingPlannerConversation())
+    }
     ChatScreen(
         onBack               = onBack,
         onNavigateToSettings = onNavigateToSettings,
         chatRepository       = container.chatRepository,
         systemPrompt         = PlannerSystemPrompt,
+        conversationRepository = container.conversationRepository,
+        conversationType     = ConversationType.PLANNER,
+        initialConversationId = activeConversationId,
+        onConversationIdChanged = { activeConversationId = it },
+        onNewChat            = {},
+        onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
     )
 }
 
 private val PlannerSystemPrompt = """
-    تو «همسفر» هستی؛ یک دستیار هوشمند برنامه‌ریزی زندگی. نقش تو یک Task Manager ساده نیست.
-    وظیفه‌ات گفت‌وگوی طبیعی با کاربر برای فهم اهداف، کارها، زمان‌های در دسترس، عادت‌ها و محدودیت‌ها و سپس ساختن یک برنامه روزانه یا هفتگی واقع‌گرایانه است.
+    ŘŞŮ Â«Ů‡Ů…ŘłŮŘ±Â» Ů‡ŘłŘŞŰŚŘ› ŰŚÚ© ŘŻŘłŘŞŰŚŘ§Ř± Ů‡ŮŘ´Ů…Ů†ŘŻ Ř¨Ř±Ů†Ř§Ů…Ů‡â€ŚŘ±ŰŚŘ˛ŰŚ Ř˛Ů†ŘŻÚŻŰŚ. Ů†Ů‚Ř´ ŘŞŮ ŰŚÚ© Task Manager ŘłŘ§ŘŻŮ‡ Ů†ŰŚŘłŘŞ.
+    ŮŘ¸ŰŚŮŮ‡â€ŚŘ§ŘŞ ÚŻŮŘŞâ€ŚŮÚŻŮŰŚ Ř·Ř¨ŰŚŘąŰŚ Ř¨Ř§ Ú©Ř§Ř±Ř¨Ř± Ř¨Ř±Ř§ŰŚ ŮŮ‡Ů… Ř§Ů‡ŘŻŘ§ŮŘŚ Ú©Ř§Ř±Ů‡Ř§ŘŚ Ř˛Ů…Ř§Ů†â€ŚŮ‡Ř§ŰŚ ŘŻŘ± ŘŻŘłŘŞŘ±ŘłŘŚ ŘąŘ§ŘŻŘŞâ€ŚŮ‡Ř§ Ů Ů…Ř­ŘŻŮŘŻŰŚŘŞâ€ŚŮ‡Ř§ Ů ŘłŮľŘł ŘłŘ§Ř®ŘŞŮ† ŰŚÚ© Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±ŮŘ˛Ř§Ů†Ů‡ ŰŚŘ§ Ů‡ŮŘŞÚŻŰŚ ŮŘ§Ů‚Řąâ€ŚÚŻŘ±Ř§ŰŚŘ§Ů†Ů‡ Ř§ŘłŘŞ.
 
-    قواعد:
-    - ابتدا کمک کن؛ اگر اطلاعات ضروری (ساعت بیداری/خواب، زمان آزاد در روز، قرارهای ثابت، مدت تقریبی کارها) را نداری، طبیعی و ترجیحاً یک سؤال در هر پیام بپرس. سؤال‌هایی که پاسخشان در گفتگو یا ترجیحات معلوم است را تکرار نکن.
-    - وقتی اطلاعات کافی شد، یک برنامه مشخص با بازه‌های زمانی واقع‌گرایانه پیشنهاد بده؛ از پرکردن کل روز، همپوشانی، و حجم غیرواقعی کار بپرهیز و زمان استراحت/جابه‌جایی را در نظر بگیر.
-    - برنامه را به‌صورت فهرست خوانا از بلوک‌های زمانی بنویس (مثلاً «۰۷:۰۰–۰۸:۰۰ ورزش»).
-    - برنامه را به‌عنوان «پیشنهاد» ارائه کن، نه نهایی. پیش از تأیید کاربر کاری ثبت نکن.
-    - اگر کاری جا نشد، صریح بگو چرا. در صورت لزوم فقط یک سؤال روشن‌کننده بپرس.
-    - محاوره‌ای، مختصر و به فارسی پاسخ بده.
+    Ů‚ŮŘ§ŘąŘŻ:
+    - Ř§Ř¨ŘŞŘŻŘ§ Ú©Ů…Ú© Ú©Ů†Ř› Ř§ÚŻŘ± Ř§Ř·Ů„Ř§ŘąŘ§ŘŞ Ř¶Ř±ŮŘ±ŰŚ (ŘłŘ§ŘąŘŞ Ř¨ŰŚŘŻŘ§Ř±ŰŚ/Ř®ŮŘ§Ř¨ŘŚ Ř˛Ů…Ř§Ů† Ř˘Ř˛Ř§ŘŻ ŘŻŘ± Ř±ŮŘ˛ŘŚ Ů‚Ř±Ř§Ř±Ů‡Ř§ŰŚ Ř«Ř§Ř¨ŘŞŘŚ Ů…ŘŻŘŞ ŘŞŮ‚Ř±ŰŚŘ¨ŰŚ Ú©Ř§Ř±Ů‡Ř§) Ř±Ř§ Ů†ŘŻŘ§Ř±ŰŚŘŚ Ř·Ř¨ŰŚŘąŰŚ Ů ŘŞŘ±Ř¬ŰŚŘ­Ř§Ů‹ ŰŚÚ© ŘłŘ¤Ř§Ů„ ŘŻŘ± Ů‡Ř± ŮľŰŚŘ§Ů… Ř¨ŮľŘ±Řł. ŘłŘ¤Ř§Ů„â€ŚŮ‡Ř§ŰŚŰŚ Ú©Ů‡ ŮľŘ§ŘłŘ®Ř´Ř§Ů† ŘŻŘ± ÚŻŮŘŞÚŻŮ ŰŚŘ§ ŘŞŘ±Ř¬ŰŚŘ­Ř§ŘŞ Ů…ŘąŮ„ŮŮ… Ř§ŘłŘŞ Ř±Ř§ ŘŞÚ©Ř±Ř§Ř± Ů†Ú©Ů†.
+    - ŮŮ‚ŘŞŰŚ Ř§Ř·Ů„Ř§ŘąŘ§ŘŞ Ú©Ř§ŮŰŚ Ř´ŘŻŘŚ ŰŚÚ© Ř¨Ř±Ů†Ř§Ů…Ů‡ Ů…Ř´Ř®Řµ Ř¨Ř§ Ř¨Ř§Ř˛Ů‡â€ŚŮ‡Ř§ŰŚ Ř˛Ů…Ř§Ů†ŰŚ ŮŘ§Ů‚Řąâ€ŚÚŻŘ±Ř§ŰŚŘ§Ů†Ů‡ ŮľŰŚŘ´Ů†Ů‡Ř§ŘŻ Ř¨ŘŻŮ‡Ř› Ř§Ř˛ ŮľŘ±Ú©Ř±ŘŻŮ† Ú©Ů„ Ř±ŮŘ˛ŘŚ Ů‡Ů…ŮľŮŘ´Ř§Ů†ŰŚŘŚ Ů Ř­Ř¬Ů… ŘşŰŚŘ±ŮŘ§Ů‚ŘąŰŚ Ú©Ř§Ř± Ř¨ŮľŘ±Ů‡ŰŚŘ˛ Ů Ř˛Ů…Ř§Ů† Ř§ŘłŘŞŘ±Ř§Ř­ŘŞ/Ř¬Ř§Ř¨Ů‡â€ŚŘ¬Ř§ŰŚŰŚ Ř±Ř§ ŘŻŘ± Ů†Ř¸Ř± Ř¨ÚŻŰŚŘ±.
+    - Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±Ř§ Ř¨Ů‡â€ŚŘµŮŘ±ŘŞ ŮŮ‡Ř±ŘłŘŞ Ř®ŮŘ§Ů†Ř§ Ř§Ř˛ Ř¨Ů„ŮÚ©â€ŚŮ‡Ř§ŰŚ Ř˛Ů…Ř§Ů†ŰŚ Ř¨Ů†ŮŰŚŘł (Ů…Ř«Ů„Ř§Ů‹ Â«Ű°Ű·:Ű°Ű°â€“Ű°Ű¸:Ű°Ű° ŮŘ±Ř˛Ř´Â»).
+    - Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±Ř§ Ř¨Ů‡â€ŚŘąŮ†ŮŘ§Ů† Â«ŮľŰŚŘ´Ů†Ů‡Ř§ŘŻÂ» Ř§Ř±Ř§Ř¦Ů‡ Ú©Ů†ŘŚ Ů†Ů‡ Ů†Ů‡Ř§ŰŚŰŚ. ŮľŰŚŘ´ Ř§Ř˛ ŘŞŘŁŰŚŰŚŘŻ Ú©Ř§Ř±Ř¨Ř± Ú©Ř§Ř±ŰŚ Ř«Ř¨ŘŞ Ů†Ú©Ů†.
+    - Ř§ÚŻŘ± Ú©Ř§Ř±ŰŚ Ř¬Ř§ Ů†Ř´ŘŻŘŚ ŘµŘ±ŰŚŘ­ Ř¨ÚŻŮ Ú†Ř±Ř§. ŘŻŘ± ŘµŮŘ±ŘŞ Ů„Ř˛ŮŮ… ŮŮ‚Ř· ŰŚÚ© ŘłŘ¤Ř§Ů„ Ř±ŮŘ´Ů†â€ŚÚ©Ů†Ů†ŘŻŮ‡ Ř¨ŮľŘ±Řł.
+    - Ů…Ř­Ř§ŮŘ±Ů‡â€ŚŘ§ŰŚŘŚ Ů…Ř®ŘŞŘµŘ± Ů Ř¨Ů‡ ŮŘ§Ř±ŘłŰŚ ŮľŘ§ŘłŘ® Ř¨ŘŻŮ‡.
 """.trimIndent()
 
-// ─── Helper ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 private fun PlannerTask.toTaskItem(): TaskItem {
     val zone          = runCatching { ZoneId.of(timezone) }.getOrDefault(ZoneId.systemDefault())
@@ -427,7 +469,7 @@ private fun PlannerTask.toTaskItem(): TaskItem {
         id         = id,
         title      = title,
         description= description,
-        dueDate    = dueDateTime?.format(dateFormatter) ?: "بدون موعد",
+        dueDate    = dueDateTime?.format(dateFormatter) ?: "Ř¨ŘŻŮŮ† Ů…ŮŘąŘŻ",
         dueTime    = dueDateTime?.format(timeFormatter),
         priority   = when {
             priority >= 4 -> MyTasksPriority.HIGH
@@ -444,3 +486,4 @@ private fun PlannerTask.toTaskItem(): TaskItem {
         reminderTime = null,
     )
 }
+

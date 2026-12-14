@@ -30,7 +30,10 @@ dependencies {
     implementation(project(":core:designsystem"))
     // Provider-neutral chat boundary + temporary Arvan implementation.
     implementation(project(":core:network"))
+    // Local-first conversation history (Room entities + DAO).
+    implementation(project(":core:database"))
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)

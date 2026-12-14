@@ -1,6 +1,7 @@
 package app.hamsafar.android
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
@@ -25,6 +26,16 @@ interface TopLevelNavigator {
     fun popBackStack()
     fun openDrawer()
     fun closeDrawer()
+
+    /** Opens an existing normal conversation in the chat route. */
+    fun openConversation(conversationId: String)
+
+    /** Opens an existing Planner conversation in the planner route. */
+    fun openPlannerConversation(conversationId: String)
+
+    /** Starts a fresh chat (never reuses the previous conversation). */
+    fun newChat()
+
     val isDrawerOpen: Boolean
     val currentRoute: String
 }
@@ -34,6 +45,21 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
         private set
 
     override var isDrawerOpen: Boolean by mutableStateOf(false)
+        private set
+
+    /**
+     * One-shot handoff for "open this conversation" navigation. Consumed
+     * exactly once by the destination route host, then cleared so an
+     * app restart or a plain drawer visit starts a fresh chat.
+     */
+    var pendingConversationId: String? = null
+        private set
+
+    var pendingPlannerConversationId: String? = null
+        private set
+
+    /** Bumped when a new chat is requested while already on the chat route. */
+    var chatResetTick by mutableIntStateOf(0)
         private set
 
     private val backStack = mutableListOf<String>()
@@ -52,4 +78,34 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
 
     override fun openDrawer()  { isDrawerOpen = true  }
     override fun closeDrawer() { isDrawerOpen = false }
+
+    override fun openConversation(conversationId: String) {
+        pendingConversationId = conversationId
+        pendingPlannerConversationId = null
+        navigateTo(AppRoutes.CHAT)
+    }
+
+    override fun openPlannerConversation(conversationId: String) {
+        pendingPlannerConversationId = conversationId
+        pendingConversationId = null
+        navigateTo(AppRoutes.PLANNER)
+    }
+
+    override fun newChat() {
+        pendingConversationId = null
+        pendingPlannerConversationId = null
+        if (currentRoute == AppRoutes.CHAT) chatResetTick++ else navigateTo(AppRoutes.CHAT)
+    }
+
+    fun consumePendingConversation(): String? {
+        val value = pendingConversationId
+        pendingConversationId = null
+        return value
+    }
+
+    fun consumePendingPlannerConversation(): String? {
+        val value = pendingPlannerConversationId
+        pendingPlannerConversationId = null
+        return value
+    }
 }

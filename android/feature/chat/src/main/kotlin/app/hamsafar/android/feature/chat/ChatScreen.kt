@@ -54,6 +54,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -151,6 +152,12 @@ fun ChatScreen(
     onNavigateToSettings: () -> Unit,
     chatRepository: ChatRepository? = null,
     systemPrompt: String? = null,
+    conversationRepository: ConversationRepository? = null,
+    conversationType: ConversationType = ConversationType.NORMAL,
+    initialConversationId: String? = null,
+    onConversationIdChanged: (String?) -> Unit = {},
+    onNewChat: (() -> Unit)? = null,
+    onOpenHistory: (() -> Unit)? = null,
 ) {
     val context         = LocalContext.current
     val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -159,22 +166,72 @@ fun ChatScreen(
     val snackbarState   = remember { SnackbarHostState() }
     var sendJob by remember { mutableStateOf<Job?>(null) }
     var scrollSignal by remember { mutableIntStateOf(0) }
+    var conversationId by remember { mutableStateOf(initialConversationId) }
+    var isLoadingHistory by remember { mutableStateOf(initialConversationId != null) }
     // Planner system prompt (if any) + structured-question contract for all providers.
     val effectiveSystemPrompt = listOfNotNull(
         systemPrompt,
         StructuredQuestionParser.SYSTEM_PROMPT_FRAGMENT,
     ).joinToString("\n\n")
 
+    val greeting = if (conversationType == ConversationType.PLANNER) {
+        "سلام! من هم‌سفر هستم. بیا با هم برنامه‌ات را بچینیم؛ از امروز چه چیزی مهم است؟"
+    } else {
+        "سلام! من هم‌سفر هستم. چطور می‌توانم کمکتان کنم؟"
+    }
+
     var state by remember {
-        mutableStateOf(ChatScreenState(messages = listOf(
-            ChatMessage.System("سلام! من هم‌سفر هستم. چطور می‌توانم کمکتان کنم؟", System.currentTimeMillis())
-        )))
+        mutableStateOf(
+            ChatScreenState(
+                messages = if (initialConversationId == null) {
+                    listOf(ChatMessage.System(greeting, System.currentTimeMillis()))
+                } else {
+                    emptyList()
+                }
+            )
+        )
+    }
+
+    // Restore an existing conversation from durable storage (restart,
+    // activity recreation, or opening from History). Runs once for the
+    // initial id; later `onConversationIdChanged` echoes must not reload.
+    LaunchedEffect(Unit) {
+        val repo = conversationRepository
+        val target = initialConversationId
+        if (target == null || repo == null) {
+            isLoadingHistory = false
+            return@LaunchedEffect
+        }
+        isLoadingHistory = true
+        val loaded = runCatching { repo.loadMessages(target) }.getOrDefault(emptyList())
+        conversationId = target
+        state = ChatScreenState(
+            messages = if (loaded.isEmpty()) listOf(ChatMessage.System(greeting, System.currentTimeMillis())) else loaded
+        )
+        isLoadingHistory = false
+    }
+
+    fun persistAssistant(cid: String?, assistantId: String) {
+        val repo = conversationRepository ?: return
+        if (cid == null) return
+        val assistant = state.messages
+            .firstOrNull { (it as? ChatMessage.Assistant)?.id == assistantId } as? ChatMessage.Assistant
+            ?: return
+        if (assistant.text.isBlank()) return
+        val payload = runCatching {
+            StructuredQuestionParser.encodePayload(StructuredQuestionParser.parse(assistant.text, assistant.id).questions)
+        }.getOrNull()
+        scope.launch {
+            runCatching {
+                repo.recordAssistantMessage(cid, assistant.id, assistant.text, assistant.timestamp, payload)
+            }
+        }
     }
 
     DisposableEffect(Unit) { onDispose { sendJob?.cancel() } }
 
     // ── Streaming logic ────────────────────────────────────────────────────────
-    suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String) {
+    suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String, conversationId: String?) {
         val repo = chatRepository ?: return
         var failMsg: String? = null
         try {
@@ -191,14 +248,22 @@ fun ChatScreen(
         catch (e: Exception) { failMsg = "خطا در ارتباط با هم‌سفر." }
         state = if (failMsg == null) ChatStateLogic.succeed(state, assistantId)
         else ChatStateLogic.fail(state, assistantId, failMsg!!)
+        persistAssistant(conversationId, assistantId)
     }
 
     fun sendUserText(text: String) {
         if (state.isSending) return
         if (!ChatStateLogic.canSend(state, text)) return
         val repo = chatRepository
+        val conversationStore = conversationRepository
         val uid = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
+        val isNewConversation = conversationId == null
+        val cid = conversationId ?: UUID.randomUUID().toString()
+        if (isNewConversation) {
+            conversationId = cid
+            onConversationIdChanged(cid)
+        }
         val optimistic = state.messages + ChatMessage.User(uid, text.trim(), now)
         val history = buildList {
             add(ChatProviderMessage(ChatRole.SYSTEM, effectiveSystemPrompt))
@@ -206,13 +271,22 @@ fun ChatScreen(
         }
         state = ChatStateLogic.appendUserText(state, uid, now, text)
         scrollSignal++
+
+        if (conversationStore != null) {
+            scope.launch {
+                runCatching {
+                    conversationStore.recordUserMessage(cid, conversationType, uid, text, now)
+                }
+            }
+        }
+
         if (repo == null) {
             state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
             return
         }
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
-        sendJob = scope.launch { doStream(history, aid) }
+        sendJob = scope.launch { doStream(history, aid, cid) }
     }
 
     fun startSend(isRetry: Boolean = false) {
@@ -231,7 +305,24 @@ fun ChatScreen(
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
         scrollSignal++
-        sendJob = scope.launch { doStream(history, aid) }
+        sendJob = scope.launch { doStream(history, aid, conversationId) }
+    }
+
+    fun stopStreamingAndPersist() {
+        val streaming = state.messages.lastOrNull {
+            (it as? ChatMessage.Assistant)?.isStreaming == true
+        } as? ChatMessage.Assistant
+        sendJob?.cancel()
+        state = ChatStateLogic.stopStreaming(state)
+        streaming?.let { persistAssistant(conversationId, it.id) }
+    }
+
+    fun beginNewChat() {
+        sendJob?.cancel()
+        conversationId = null
+        onConversationIdChanged(null)
+        state = ChatScreenState(messages = listOf(ChatMessage.System(greeting, System.currentTimeMillis())))
+        scrollSignal++
     }
 
     // ── Back handler ───────────────────────────────────────────────────────────
@@ -246,6 +337,8 @@ fun ChatScreen(
     }
 
     // ── Root layout ────────────────────────────────────────────────────────────
+    androidx.activity.compose.BackHandler { handleBack() }
+
     AnimatedBackground(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().imePadding()
@@ -253,37 +346,45 @@ fun ChatScreen(
             // Top bar
             ChatTopBar(
                 isSending = state.isSending,
+                subtitle = if (conversationType == ConversationType.PLANNER) "دستیار برنامه‌ریزی" else "دستیار هوشمند شخصی",
                 onMenuClick = onNavigateToSettings,
-                onTasksClick = onBack,
+                onNewChat = onNewChat?.let { callback -> { beginNewChat(); callback() } },
+                onOpenHistory = onOpenHistory,
             )
 
             // Empty state or message list
-            if (state.messages.all { it is ChatMessage.System }) {
-                ChatEmptyState(
-                    modifier = Modifier.weight(1f),
-                    onChipClick = { text ->
-                        state = state.copy(inputText = text)
-                        startSend()
-                    },
-                )
-            } else {
-                MessageList(
-                    messages        = state.messages,
-                    modifier        = Modifier.weight(1f),
-                    forceScrollSignal = scrollSignal,
-                    isSending       = state.isSending,
-                    onUserTap       = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
-                    onAsstTap       = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
-                    onFeedback      = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
-                    onQuestionSubmit = { _, answer -> sendUserText(answer) },
-                    onLike     = { id ->
-                        state = state.copy(messages = state.messages.map {
-                            if ((it as? ChatMessage.Assistant)?.id == id) it.copy(feedback = true) else it
-                        })
-                    },
-                    onDislike  = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
-                    onRegenerate = { startSend(isRetry = true) },
-                )
+            when {
+                isLoadingHistory -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(color = colors.accent1)
+                }
+                state.messages.all { it is ChatMessage.System } -> {
+                    ChatEmptyState(
+                        modifier = Modifier.weight(1f),
+                        onChipClick = { text ->
+                            state = state.copy(inputText = text)
+                            startSend()
+                        },
+                    )
+                }
+                else -> {
+                    MessageList(
+                        messages        = state.messages,
+                        modifier        = Modifier.weight(1f),
+                        forceScrollSignal = scrollSignal,
+                        isSending       = state.isSending,
+                        onUserTap       = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
+                        onAsstTap       = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
+                        onFeedback      = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                        onQuestionSubmit = { _, answer -> sendUserText(answer) },
+                        onLike     = { id ->
+                            state = state.copy(messages = state.messages.map {
+                                if ((it as? ChatMessage.Assistant)?.id == id) it.copy(feedback = true) else it
+                            })
+                        },
+                        onDislike  = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                        onRegenerate = { startSend(isRetry = true) },
+                    )
+                }
             }
 
             // Error banner
@@ -306,7 +407,7 @@ fun ChatScreen(
                 isSending  = state.isSending,
                 onTextChange = { state = state.copy(inputText = it) },
                 onSend     = { startSend() },
-                onStop     = { sendJob?.cancel(); state = ChatStateLogic.stopStreaming(state) },
+                onStop     = { stopStreamingAndPersist() },
             )
         }
 
@@ -330,6 +431,12 @@ fun ChatScreen(
                             messages = state.messages.filter { (it as? ChatMessage.User)?.id != msgId },
                             showUserMenu = false, selectedMessageId = null,
                         )
+                        val cid = conversationId
+                        if (cid != null) {
+                            conversationRepository?.let { repo ->
+                                scope.launch { runCatching { repo.deleteMessage(cid, msgId) } }
+                            }
+                        }
                     },
                     onDismiss = { state = state.copy(showUserMenu = false, selectedMessageId = null) },
                 )
@@ -366,12 +473,20 @@ fun ChatScreen(
                 onTextChange = { state = state.copy(editText = it) },
                 onSave    = {
                     val eid = state.editingMessageId ?: return@EditMessageOverlay
+                    val editedText = state.editText
+                    val editedAt = System.currentTimeMillis()
                     state = state.copy(
                         messages = state.messages.map {
-                            if ((it as? ChatMessage.User)?.id == eid) it.copy(text = state.editText, editedAt = System.currentTimeMillis()) else it
+                            if ((it as? ChatMessage.User)?.id == eid) it.copy(text = editedText, editedAt = editedAt) else it
                         },
                         editingMessageId = null, editText = "",
                     )
+                    val cid = conversationId
+                    if (cid != null) {
+                        conversationRepository?.let { repo ->
+                            scope.launch { runCatching { repo.updateUserMessage(cid, eid, editedText, editedAt) } }
+                        }
+                    }
                     startSend(isRetry = true)
                 },
                 onDismiss = { state = state.copy(editingMessageId = null, editText = "") },
@@ -400,15 +515,30 @@ fun ChatScreen(
 // ─── Top bar ─────────────────────────────────────────────────────────────────
 
 @Composable
-private fun ChatTopBar(isSending: Boolean, onMenuClick: () -> Unit, onTasksClick: () -> Unit) {
+private fun ChatTopBar(
+    isSending: Boolean,
+    subtitle: String,
+    onMenuClick: () -> Unit,
+    onNewChat: (() -> Unit)?,
+    onOpenHistory: (() -> Unit)?,
+) {
     val colors = LocalAppColors.current
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Tasks button (left in RTL = displayed on left)
-        CircleButton(onClick = onTasksClick) {
-            Icon(Icons.Default.Check, "وظایف", tint = colors.ink, modifier = Modifier.size(20.dp))
+        // Left (RTL): explicit new-chat + history entries.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (onNewChat != null) {
+                CircleButton(onClick = onNewChat) {
+                    Icon(Icons.Default.Add, "گفتگوی جدید", tint = colors.ink, modifier = Modifier.size(20.dp))
+                }
+            }
+            if (onOpenHistory != null) {
+                CircleButton(onClick = onOpenHistory) {
+                    Icon(Icons.Default.History, "تاریخچه گفتگوها", tint = colors.ink, modifier = Modifier.size(20.dp))
+                }
+            }
         }
         Spacer(Modifier.weight(1f))
 
@@ -417,7 +547,7 @@ private fun ChatTopBar(isSending: Boolean, onMenuClick: () -> Unit, onTasksClick
             HamsafarAvatarSmall(size = 36.dp)
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("هم‌سفر", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text("دستیار هوشمند شخصی", color = colors.muted, fontSize = 11.sp)
+                Text(subtitle, color = colors.muted, fontSize = 11.sp)
             }
         }
 
