@@ -28,6 +28,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:tool-api"))
     implementation(project(":core:network"))
+    implementation(project(":core:designsystem"))
     // Room-backed local store (entities/DAO/migration in :core:database)
     // and WorkManager jobs (Phase 7 completion).
     implementation(project(":core:database"))
@@ -36,6 +37,7 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
 
     testImplementation(libs.junit)
     // JVM org.json: android.jar's org.json is stubbed in unit tests.

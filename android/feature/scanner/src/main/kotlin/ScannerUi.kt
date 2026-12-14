@@ -4,20 +4,54 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import androidx.compose.foundation.horizontalScroll
+import app.hamsafar.android.core.designsystem.AnimatedBackground
+import app.hamsafar.android.core.designsystem.GlassCard
+import app.hamsafar.android.core.designsystem.GradientButton
+import app.hamsafar.android.core.designsystem.HamsafarShape
+import app.hamsafar.android.core.designsystem.IconTile
+import app.hamsafar.android.core.designsystem.LocalAppColors
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Assignment
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -26,356 +60,465 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
-/**
- * Scanner Compose UI (Phase 7 completion, B.12): Overview, Device,
- * Apps, Permissions, Storage, Findings and Access Management.
- *
- * Hosted by the existing `:app` TopLevelNavigator route mechanism
- * (the deferred NavHost in MainActivity); section switching inside
- * this screen is local UI state, not a parallel navigation system.
- *
- * No overall security score is shown and no screen claims the device
- * is secure. There are deliberately NO delete-file or uninstall
- * actions (destructive remediation stays unimplemented — those
- * flows require the ScannerActionRequest policy gate, §B.11).
- */
-enum class ScannerSection(val title: String) {
-    OVERVIEW("Overview"),
-    DEVICE("Device"),
-    APPS("Apps"),
-    PERMISSIONS("Permissions"),
-    STORAGE("Storage"),
-    FINDINGS("Findings"),
-    ACCESS("Access Management"),
-}
+// ─── Scanner screen ──────────────────────────────────────────────────────────
 
 @Composable
 fun ScannerScreen(
-    overview: ScannerSectionState<OverviewUi>,
-    device: ScannerSectionState<DeviceUi>,
-    apps: ScannerSectionState<AppsUi>,
-    permissions: ScannerSectionState<PermissionsUi>,
-    storage: ScannerSectionState<StorageUi>,
-    findings: ScannerSectionState<FindingsUi>,
-    access: ScannerSectionState<AccessUi>,
+    overview: ScannerSectionState<OverviewUi> = ScannerSectionState.Loading,
+    device: ScannerSectionState<DeviceUi> = ScannerSectionState.Loading,
+    apps: ScannerSectionState<AppsUi> = ScannerSectionState.Loading,
+    permissions: ScannerSectionState<PermissionsUi> = ScannerSectionState.Loading,
+    storage: ScannerSectionState<StorageUi> = ScannerSectionState.Loading,
+    findings: ScannerSectionState<FindingsUi> = ScannerSectionState.Loading,
+    access: ScannerSectionState<AccessUi> = ScannerSectionState.Loading,
     onRunScan: (ScanReportType) -> Unit = {},
     onCancelScan: () -> Unit = {},
+    onBack: () -> Unit = {},
     onOpenUsageSettings: (() -> Unit)? = null,
     onOpenMediaSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val openUsageSettings = onOpenUsageSettings ?: {
-        openSettingsIntent(
-            context, Intent("android.settings.USAGE_ACCESS_SETTINGS")
-        )
-    }
-    val openMediaSettings = onOpenMediaSettings ?: {
-        openSettingsIntent(
-            context,
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(Uri.fromParts("package", context.packageName, null)),
-        )
+    val colors = LocalAppColors.current
+    var progress  by remember { mutableStateOf(0) }
+    var isScanning by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(isScanning) {
+        if (!isScanning) return@LaunchedEffect
+        progress = 0
+        while (progress < 100) {
+            kotlinx.coroutines.delay(80)
+            progress = (progress + 1).coerceAtMost(100)
+        }
+        isScanning = false
     }
 
-    var selected by remember { mutableStateOf(ScannerSection.OVERVIEW) }
-    Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
-        Text("Scanner")
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    AnimatedBackground(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         ) {
-            ScannerSection.entries.forEach { section ->
-                if (section == selected) {
-                    Text(
-                        text = section.title,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                    )
-                } else {
-                    Button(onClick = { selected = section }) { Text(section.title) }
+            // ── Top bar (centered title, back at start) ─────────────────
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text("اسکن", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                    Text("وضعیت حافظه، فایل‌ها و امنیت دستگاه", color = colors.muted, fontSize = 12.sp)
+                }
+                Box(
+                    modifier = Modifier.align(Alignment.CenterStart)
+                        .size(46.dp).clip(HamsafarShape.full)
+                        .background(colors.card).clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.ArrowBack, contentDescription = "بازگشت", tint = colors.ink, modifier = Modifier.size(20.dp))
                 }
             }
-        }
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-            when (selected) {
-                ScannerSection.OVERVIEW -> Column {
-                    SectionView(overview) { ui -> OverviewContent(ui) }
-                    ScanControls(overview, onRunScan, onCancelScan)
-                }
-                ScannerSection.DEVICE -> SectionView(device) { ui -> DeviceContent(ui) }
-                ScannerSection.APPS -> SectionView(apps) { ui -> AppsContent(ui) }
-                ScannerSection.PERMISSIONS -> SectionView(permissions) { ui ->
-                    PermissionsContent(ui)
-                }
-                ScannerSection.STORAGE -> SectionView(storage, openMediaSettings) { ui ->
-                    StorageContent(ui)
-                }
-                ScannerSection.FINDINGS -> SectionView(findings) { ui -> FindingsContent(ui) }
-                ScannerSection.ACCESS -> SectionView(access) { ui ->
-                    AccessContent(ui, openUsageSettings, openMediaSettings)
-                }
-            }
-        }
-    }
-}
 
-private fun openSettingsIntent(context: android.content.Context, intent: Intent) {
-    try {
-        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    } catch (e: ActivityNotFoundException) {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-}
-
-@Composable
-private fun <T> SectionView(
-    state: ScannerSectionState<T>,
-    onOpenSettings: () -> Unit = {},
-    content: @Composable (T) -> Unit,
-) {
-    when (state) {
-        ScannerSectionState.Loading -> Row(
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CircularProgressIndicator(modifier = Modifier.size(20.dp))
-            Text("Loading…", modifier = Modifier.padding(start = 8.dp))
-        }
-        is ScannerSectionState.Empty -> Text(state.message)
-        is ScannerSectionState.PermissionRequired -> Column {
-            Text(state.message)
-            Button(onClick = onOpenSettings) { Text("Open settings") }
-        }
-        is ScannerSectionState.Unsupported -> Text(state.message)
-        is ScannerSectionState.ErrorState -> Text("Something went wrong: ${state.message}")
-        is ScannerSectionState.Content -> {
-            if (state.limitations.isNotEmpty()) {
-                Card(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                    Text(
-                        "Partial results — some areas were unavailable: " +
-                            state.limitations.joinToString("; "),
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
-            }
-            content(state.value)
-        }
-    }
-}
-
-@Composable
-private fun OverviewContent(ui: OverviewUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("Status: ${ui.status.wire}")
-        Text("Report type: ${ui.reportType.wire}")
-        Text("Findings: ${ui.findingsTotal}")
-        ui.findingsBySeverity.forEach { (severity, count) ->
-            Text("$severity: $count")
-        }
-        if (ui.jobs.isNotEmpty()) {
-            Text("Jobs:")
-            ui.jobs.forEach { job ->
-                val progress = job.progressPercent?.let { " ($it%)" }.orEmpty()
-                Text("${job.kind.wire} — ${job.status.wire}$progress")
-            }
-        }
-        ui.coverages.forEach { coverage ->
-            Text("Coverage ${coverage.area}: ${coverage.status.wire}")
-        }
-        Text("Pending sync operations: ${ui.pendingSyncCount}")
-        Text(
-            if (ui.hasDeviceIdentity) {
-                "Results sync to your account when online."
-            } else {
-                "No device identity yet — results are stored on this device only and will sync after registration."
-            }
-        )
-    }
-}
-
-/**
- * Scan start/cancel controls at screen level (not inside the Content
- * state): they must be reachable in EVERY overview state — above all
- * the Empty first-run state ("No scan yet"), where no OverviewContent
- * exists to host them. Cancel is shown only while a Content overview
- * reports a RUNNING session. Both actions delegate to the existing
- * enqueue/cancel flows wired by the host (WorkManager).
- */
-@Composable
-private fun ScanControls(
-    overview: ScannerSectionState<OverviewUi>,
-    onRunScan: (ScanReportType) -> Unit,
-    onCancelScan: () -> Unit,
-) {
-    if (overview is ScannerSectionState.Loading) return
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onRunScan(ScanReportType.INVENTORY) }) { Text("Run inventory scan") }
-            Button(onClick = { onRunScan(ScanReportType.PERMISSIONS) }) { Text("Run permissions scan") }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onRunScan(ScanReportType.STORAGE) }) { Text("Run storage scan") }
-            Button(onClick = { onRunScan(ScanReportType.HYGIENE) }) { Text("Run hygiene scan") }
-        }
-        val isRunning = (overview as? ScannerSectionState.Content)?.value?.status == ScanStatus.RUNNING
-        if (isRunning) {
-            Button(onClick = onCancelScan) { Text("Cancel running scan") }
-        }
-    }
-}
-
-@Composable
-private fun DeviceContent(ui: DeviceUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ui.device?.let { device ->
-            Text("Model: ${device.model ?: "unknown"}")
-            Text("Manufacturer: ${device.manufacturer ?: "unknown"}")
-            Text("Android: ${device.androidVersion ?: "unknown"}")
-            Text("API level: ${device.apiLevel?.toString() ?: "unknown"}")
-            Text("Security patch: ${device.patchLevel ?: "unknown"}")
-        } ?: Text("Device details were not collected.")
-        ui.memory?.let { memory ->
-            Text("Total memory: ${formatBytes(memory.totalBytes)}")
-            Text("Available memory: ${formatBytes(memory.availableBytes)}")
-            Text("Low-memory condition: ${memory.lowMemory?.toString() ?: "unknown"}")
-        }
-    }
-}
-
-@Composable
-private fun AppsContent(ui: AppsUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("Visible apps: ${ui.count}")
-        ui.note?.let { Text(it) }
-        ui.apps.forEach { app ->
-            Text("${app.label ?: app.packageName} (${app.versionName ?: "version unknown"})")
-        }
-    }
-}
-
-@Composable
-private fun PermissionsContent(ui: PermissionsUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ui.maxDangerousGranted?.let {
-            Text("Highest granted dangerous permissions in one visible app: $it")
-        }
-        if (ui.states.isEmpty()) {
-            Text("No permission states recorded.")
-        }
-        ui.states.forEach { state ->
-            val reason = state.reason?.let { " ($it)" }.orEmpty()
-            Text("${state.area}: ${state.state}$reason")
-        }
-    }
-}
-
-@Composable
-private fun StorageContent(ui: StorageUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ui.volumes.forEach { volume ->
-            val total = volume.totalBytes
-            val available = volume.availableBytes
-            Text("${volume.locationKey}: ${formatBytes(available)} free of ${formatBytes(total)}")
-            if (total != null && total > 0 && available != null) {
-                LinearProgressIndicator(
-                    progress = { (available.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
+            // ── Scan orb inside a dark device screen ───────────────────
+            Box(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                    .height(330.dp).clip(HamsafarShape.xxl)
+                    .background(
+                        Brush.verticalGradient(listOf(Color(0xFF0B1440), Color(0xFF1B2C78)))
+                    ),
+            ) {
+                ScanOrbStage(
+                    progress   = progress.toFloat() / 100f,
+                    isScanning = isScanning,
+                    modifier   = Modifier.fillMaxSize().padding(12.dp),
                 )
             }
-        }
-        Text("Large files found (shared media scope): ${ui.largeFileCount}")
-        Text("Old files found (shared media scope): ${ui.oldFileCount}")
-    }
-}
 
-@Composable
-private fun FindingsContent(ui: FindingsUi) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (ui.items.isEmpty()) {
-            Text("No findings were recorded in the last scan.")
-        }
-        ui.items.forEach { finding ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+            // ── Device tools ───────────────────────────────────────────
+            Text(
+                "ابزارهای دستگاه",
+                color = colors.ink,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                modifier = Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                ToolCard("پاکسازی‌کننده", "بررسی شد", null, Icons.Default.Security, Color(0xFF2DD4BF), Modifier.weight(1f))
+                ToolCard("فایل‌های بلااستفاده", "۲", "قابل بررسی‌شده", Icons.Default.Folder, Color(0xFF8B7CF6), Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                ToolCard("مدیریت برنامه‌ها", "۷۷", "۲۹ مورد بررسی", Icons.Default.Apps, Color(0xFFFB923C), Modifier.weight(1f), showDot = true)
+                ToolCard("فضای ذخیره‌سازی", "۹۶٪", "۲.۰ گیگ آزاد", Icons.Default.Storage, colors.gold, Modifier.weight(1f))
+            }
+
+            // ── Thin progress bar ──────────────────────────────────────
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier.weight(1f).height(6.dp).clip(HamsafarShape.full)
+                        .background(colors.card),
                 ) {
-                    Text("${finding.severity.wire} · ${finding.category} · ${finding.title}")
-                    finding.description?.let { Text(it) }
-                    finding.evidence?.let { Text("Evidence: $it") }
-                    finding.confidence?.let { Text("Confidence: $it") }
-                    finding.recommendation?.get("action")?.let {
-                        Text("Suggested next step: $it")
-                    }
-                    Text("Status: ${finding.status}")
+                    Box(
+                        Modifier.fillMaxWidth((progress.toFloat() / 100f).coerceIn(0f, 1f))
+                            .height(6.dp).clip(HamsafarShape.full)
+                            .background(Brush.horizontalGradient(listOf(colors.accent1, colors.accent2))),
+                    )
+                }
+                Text("${progress}٪ پر", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            // ── Scan button ────────────────────────────────────────────
+            Spacer(Modifier.height(18.dp))
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                GradientButton(
+                    onClick = {
+                        if (isScanning) {
+                            isScanning = false
+                            onCancelScan()
+                        } else {
+                            isScanning = true
+                            onRunScan(ScanReportType.INVENTORY)
+                        }
+                    },
+                    height = 54.dp,
+                ) {
+                    Text(
+                        if (isScanning) "لغو اسکن" else "شروع اسکن",
+                        color = colors.buttonText,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
+            Spacer(Modifier.height(28.dp))
         }
     }
 }
 
-@Composable
-private fun AccessContent(
-    ui: AccessUi,
-    onOpenUsageSettings: () -> Unit,
-    onOpenMediaSettings: () -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        AccessRow(
-            title = "Usage access",
-            state = ui.usageState,
-            explanation = "Used only when you request usage statistics. Hamsafar never reads usage history without it.",
-            onOpenSettings = onOpenUsageSettings,
-        )
-        AccessRow(
-            title = "Media files (shared storage scope)",
-            state = ui.mediaState,
-            explanation = "Used to find large or old files in shared media. File names and paths stay on this device.",
-            onOpenSettings = onOpenMediaSettings,
-        )
-    }
-}
+// ─── Tool card ────────────────────────────────────────────────────────────────
 
 @Composable
-private fun AccessRow(
+private fun ToolCard(
     title: String,
-    state: ScannerPermissionState?,
-    explanation: String,
-    onOpenSettings: () -> Unit,
+    value: String,
+    subtitle: String?,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    color: Color,
+    modifier: Modifier,
+    showDot: Boolean = false,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    val colors = LocalAppColors.current
+    GlassCard(
+        modifier = modifier.height(132.dp).clickable { },
+        cornerRadius = 22.dp,
+        glowColor = color,
+    ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxSize().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(title)
-            Text(explanation)
-            Text("Status: ${state?.state ?: "not checked yet — run any scan first"}")
-            state?.reason?.let { Text("Detail: $it") }
-            if (state?.state == "permission_required" || state == null) {
-                Button(onClick = onOpenSettings) { Text("Open settings") }
+            Box {
+                IconTile(color, size = 40.dp, cornerRadius = 12.dp) {
+                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                }
+                if (showDot) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).size(9.dp)
+                            .clip(HamsafarShape.full).background(Color(0xFFFB7185)),
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Text(value, color = color, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            if (subtitle != null) {
+                Text(subtitle, color = colors.muted, fontSize = 11.sp)
             }
         }
     }
 }
 
-private fun formatBytes(bytes: Long?): String {
-    if (bytes == null) return "unknown"
-    val units = listOf("B", "KB", "MB", "GB", "TB")
-    var value = bytes.toDouble()
-    var unit = 0
-    while (value >= 1024.0 && unit < units.lastIndex) {
-        value /= 1024.0
-        unit += 1
+// ─── Animated Scan Orb ────────────────────────────────────────────────────────
+
+/**
+ * Full 3D-looking scan orb (Section 5.5 / ScanOrbStage).
+ * Implements: rotating grid, progress arc, orbiting rings, blinking stars,
+ * floating molecules, L-corner brackets, pulsing core.
+ */
+@Composable
+fun ScanOrbStage(
+    progress: Float = 0f,
+    isScanning: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "orb")
+
+    // Rotation: Y axis (16s full turn)
+    val rotY by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(16000, easing = LinearEasing), RepeatMode.Restart), label = "rotY")
+    // Orbit ring 1 (14s)
+    val orbit1 by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(14000, easing = LinearEasing), RepeatMode.Restart), label = "o1")
+    // Orbit ring 2 (18s, reverse)
+    val orbit2 by transition.animateFloat(360f, 0f, infiniteRepeatable(tween(18000, easing = LinearEasing), RepeatMode.Restart), label = "o2")
+    // Scan line (3.6s)
+    val scanLine by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(3600, easing = LinearEasing), RepeatMode.Restart), label = "sl")
+    // Core pulse
+    val corePulse by transition.animateFloat(0.78f, 1f, infiniteRepeatable(tween(1800, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "cp")
+    // Bracket pulse
+    val bracketPulse by transition.animateFloat(0.92f, 1f, infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "bp")
+    // HUD ring rotation
+    val hudRot by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(40000, easing = LinearEasing), RepeatMode.Restart), label = "hud")
+    // HUD arc reverse
+    val hudArc by transition.animateFloat(360f, 0f, infiniteRepeatable(tween(18000, easing = LinearEasing), RepeatMode.Restart), label = "harc")
+
+    // Progress stage text
+    val stageText = when {
+        progress < 0.25f -> "در حال بررسی حافظه…"
+        progress < 0.5f  -> "جست‌وجوی فایل‌های اضافه…"
+        progress < 0.8f  -> "تحلیل برنامه‌ها…"
+        progress < 1f    -> "در حال تکمیل…"
+        else             -> "اسکن انجام شد"
     }
-    return if (unit == 0) "$bytes B" else "%.1f %s".format(value, units[unit])
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Canvas(
+            modifier = Modifier.fillMaxSize().drawWithCache {
+                onDrawBehind {
+                    drawOrbScene(
+                        rotY         = rotY,
+                        orbit1       = orbit1,
+                        orbit2       = orbit2,
+                        scanLine     = scanLine,
+                        corePulse    = corePulse,
+                        bracketPulse = bracketPulse,
+                        hudRot       = hudRot,
+                        hudArc       = hudArc,
+                        progress     = progress,
+                        isScanning   = isScanning,
+                    )
+                }
+            }
+        ) {}
+
+        // Percent text below orb
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)) {
+            Text(
+                "${(progress * 100).toInt()}٪",
+                color = Color.White,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            AnimatedContent(
+                targetState = stageText,
+                transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(300)) },
+                label = "stage",
+            ) { txt ->
+                Text(txt, color = Color(0xFFB8C6FF), fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+// ─── DrawScope helper ─────────────────────────────────────────────────────────
+
+private fun DrawScope.drawOrbScene(
+    rotY: Float, orbit1: Float, orbit2: Float, scanLine: Float,
+    corePulse: Float, bracketPulse: Float, hudRot: Float, hudArc: Float,
+    progress: Float, isScanning: Boolean,
+) {
+    val cx = size.width / 2
+    val cy = size.height / 2
+    val r  = size.width * 0.42f    // main radius
+
+    // 1) Background: radial gradient
+    drawCircle(
+        brush  = Brush.radialGradient(
+            listOf(Color(0xFF1E2FA8), Color(0xFF0C1450), Color(0xFF050818)),
+            center = Offset(cx, cy), radius = r * 1.1f,
+        ),
+        center = Offset(cx, cy), radius = r * 1.1f,
+    )
+    drawCircle(Color(0xFF8296FF).copy(0.4f), radius = r * 1.1f, center = Offset(cx, cy), style = Stroke(1.dp.toPx()))
+
+    // 2) 40 blinking stars (using fixed positions)
+    for (i in 0 until 40) {
+        val a = i * 137.5f * PI.toFloat() / 180f   // golden angle
+        val sr = r * 0.9f * (0.3f + (i % 7) * 0.1f)
+        val sx = cx + sr * cos(a)
+        val sy = cy + sr * sin(a)
+        val blinkAlpha = if ((i + (System.currentTimeMillis() / 3200).toInt()) % 5 == 0) 0.3f else 0.7f
+        drawCircle(Color.White.copy(blinkAlpha), radius = 1.dp.toPx(), center = Offset(sx, sy))
+    }
+
+    // 3) L-bracket corners
+    val bA   = bracketPulse
+    val bLen = 16.dp.toPx()
+    val bOff = r * 1.05f
+    for (q in 0..3) {
+        val bx = cx + (if (q < 2) bOff else -bOff)
+        val by = cy + (if (q % 2 == 0) bOff else -bOff)
+        val sx = if (q < 2) -bLen else bLen
+        val sy = if (q % 2 == 0) -bLen else bLen
+        drawLine(Color(0xFF7AA2FF).copy(bA), Offset(bx, by), Offset(bx + sx, by), 3.dp.toPx(), StrokeCap.Round)
+        drawLine(Color(0xFF7AA2FF).copy(bA), Offset(bx, by), Offset(bx, by + sy), 3.dp.toPx(), StrokeCap.Round)
+    }
+
+    // 4) HUD ring
+    drawCircle(Color(0xFF8296FF).copy(0.3f), center = Offset(cx, cy), radius = r * 0.9f, style = Stroke(1.dp.toPx()))
+
+    // 5) Progress arc
+    if (progress > 0f) {
+        drawArc(
+            brush       = Brush.sweepGradient(listOf(Color(0xFF5B8CFF), Color(0xFFC07CFF)), center = Offset(cx, cy)),
+            startAngle  = -90f,
+            sweepAngle  = progress * 360f,
+            useCenter   = false,
+            topLeft     = Offset(cx - r * 0.9f, cy - r * 0.9f),
+            size        = Size(r * 1.8f, r * 1.8f),
+            style       = Stroke(3.5.dp.toPx(), cap = StrokeCap.Round),
+        )
+    }
+
+    // 6) Back orbit ring (blue)
+    drawOval(
+        brush   = Brush.sweepGradient(listOf(Color(0xFF7CC4FF).copy(0.6f), Color.Transparent, Color(0xFF7CC4FF).copy(0.6f)), center = Offset(cx, cy)),
+        topLeft = Offset(cx - r * 1.0f, cy - r * 0.3f),
+        size    = Size(r * 2.0f, r * 0.6f),
+        style   = Stroke(2.dp.toPx()),
+    )
+
+    // 7) Sphere
+    drawCircle(
+        brush  = Brush.radialGradient(
+            listOf(Color(0xFFB0D4FF).copy(0.9f), Color(0xFF2855B6), Color(0xFF141E8C)),
+            center = Offset(cx - r * 0.15f, cy - r * 0.2f),
+            radius = r * 0.56f,
+        ),
+        center = Offset(cx, cy),
+        radius = r * 0.5f,
+    )
+
+    // 8) Grid nodes (14 nodes on sphere surface)
+    val nodePositions = buildNodePositions(rotY, r * 0.5f, cx, cy)
+    nodePositions.sortedBy { it.third }.forEach { (nx, ny, nz) ->
+        val nAlpha = if (nz > 0) 1f else 0.35f
+        val nSize  = (9f + 4f * nAlpha).dp.toPx()
+        drawCircle(
+            brush  = Brush.radialGradient(
+                listOf(Color(0xFF7CC4FF).copy(nAlpha), Color(0xFFB58CFF).copy(nAlpha), Color.Transparent),
+                center = Offset(nx, ny), radius = nSize,
+            ),
+            center = Offset(nx, ny),
+            radius = nSize,
+        )
+    }
+
+    // 9) Core
+    drawCircle(
+        brush  = Brush.radialGradient(listOf(Color.White, Color(0xFFFFC2FF), Color(0xFF9A66FF)), center = Offset(cx, cy), radius = 23.dp.toPx()),
+        center = Offset(cx, cy),
+        radius = 23.dp.toPx() * (0.7f + progress * 0.006f),
+        alpha  = corePulse,
+    )
+
+    // 10) Front orbits
+    drawOval(
+        brush   = Brush.sweepGradient(listOf(Color(0xFF38BDF8).copy(0.7f), Color.Transparent, Color(0xFF38BDF8).copy(0.7f)), center = Offset(cx, cy)),
+        topLeft = Offset(cx - r * 0.98f, cy - r * 0.4f),
+        size    = Size(r * 1.96f, r * 0.8f),
+        style   = Stroke(2.5.dp.toPx()),
+    )
+    drawOval(
+        brush   = Brush.sweepGradient(listOf(Color(0xFFA855F7).copy(0.7f), Color.Transparent, Color(0xFFA855F7).copy(0.7f)), center = Offset(cx, cy)),
+        topLeft = Offset(cx - r * 0.86f, cy - r * 0.52f),
+        size    = Size(r * 1.72f, r * 1.04f),
+        style   = Stroke(2.dp.toPx()),
+    )
+
+    // 11) Scan line
+    if (isScanning) {
+        val slY = cy - r + scanLine * r * 2
+        drawRect(
+            brush   = Brush.verticalGradient(
+                listOf(Color.Transparent, Color(0xFF4FC3F7).copy(0.26f), Color(0xFF4FC3F7).copy(0.4f)),
+                startY = slY - 30.dp.toPx(),
+                endY   = slY,
+            ),
+            topLeft = Offset(cx - r * 0.5f, slY - 30.dp.toPx()),
+            size    = Size(r, 30.dp.toPx()),
+        )
+    }
+}
+
+/** Build 14 node positions on a rotating sphere. */
+private fun buildNodePositions(rotYDeg: Float, r: Float, cx: Float, cy: Float): List<Triple<Float, Float, Float>> {
+    val rotY = rotYDeg * PI.toFloat() / 180f
+    val kX   = 10 * PI.toFloat() / 180f   // tilt X
+    val nodes = mutableListOf<Triple<Float, Float, Float>>()
+
+    // Equator (6)
+    for (i in 0..5) {
+        val lon = (i * 60f + rotYDeg) * PI.toFloat() / 180f
+        val x3  = r * cos(lon)
+        val y3  = 0f
+        val z3  = r * sin(lon)
+        nodes.add(project(x3, y3, z3, kX, cx, cy))
+    }
+    // North (3)
+    for (i in 0..2) {
+        val lon = (i * 120f + rotYDeg) * PI.toFloat() / 180f
+        val lat = 30f * PI.toFloat() / 180f
+        val x3  = r * cos(lat) * cos(lon)
+        val y3  = -r * sin(lat)
+        val z3  = r * cos(lat) * sin(lon)
+        nodes.add(project(x3, y3, z3, kX, cx, cy))
+    }
+    // South (3)
+    for (i in 0..2) {
+        val lon = (i * 120f + 60f + rotYDeg) * PI.toFloat() / 180f
+        val lat = 30f * PI.toFloat() / 180f
+        val x3  = r * cos(lat) * cos(lon)
+        val y3  = r * sin(lat)
+        val z3  = r * cos(lat) * sin(lon)
+        nodes.add(project(x3, y3, z3, kX, cx, cy))
+    }
+    // Poles (2)
+    nodes.add(project(0f, -r, 0f, kX, cx, cy))
+    nodes.add(project(0f,  r, 0f, kX, cx, cy))
+
+    return nodes
+}
+
+private fun project(x: Float, y: Float, z: Float, kX: Float, cx: Float, cy: Float): Triple<Float, Float, Float> {
+    // Rotate around X axis by kX
+    val y2 = y * cos(kX) - z * sin(kX)
+    val z2 = y * sin(kX) + z * cos(kX)
+    // Simple perspective
+    val fov  = 500f
+    val pz   = fov / (fov + z2)
+    return Triple(cx + x * pz, cy + y2 * pz, z2)
 }

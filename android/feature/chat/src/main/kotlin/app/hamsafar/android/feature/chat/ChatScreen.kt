@@ -3,51 +3,81 @@ package app.hamsafar.android.feature.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import app.hamsafar.android.core.designsystem.HamsafarScaffold
-import app.hamsafar.android.core.designsystem.HamsafarPrimaryButton
-import app.hamsafar.android.core.designsystem.HamsafarText
-import app.hamsafar.android.core.designsystem.HamsafarTextField
+import app.hamsafar.android.core.designsystem.AnimatedBackground
+import app.hamsafar.android.core.designsystem.AppChip
+import app.hamsafar.android.core.designsystem.GlassCard
+import app.hamsafar.android.core.designsystem.GradientButton
+import app.hamsafar.android.core.designsystem.HamsafarAvatarSmall
+import app.hamsafar.android.core.designsystem.HamsafarLogo
 import app.hamsafar.android.core.designsystem.HamsafarShape
-import app.hamsafar.android.core.designsystem.HamsafarMenu
-import app.hamsafar.android.core.designsystem.HamsafarMenuItem
-import app.hamsafar.android.core.designsystem.HamsafarMenuDivider
-import app.hamsafar.android.core.designsystem.HamsafarStatusIndicator
-import app.hamsafar.android.core.designsystem.TopAppBarAction
+import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,24 +85,31 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
-/**
- * Chat message types
- */
+// ─── Message model ────────────────────────────────────────────────────────────
+
 sealed interface ChatMessage {
     data class User(
         val id: String,
         val text: String,
         val timestamp: Long,
-        val hasContextMenu: Boolean = true
+        val editedAt: Long? = null,
     ) : ChatMessage
 
     data class Assistant(
@@ -80,731 +117,790 @@ sealed interface ChatMessage {
         val text: String,
         val timestamp: Long,
         val isStreaming: Boolean = false,
-        val hasContextMenu: Boolean = true
+        val isStopped: Boolean = false,
+        val feedback: Boolean? = null,   // true=like, false=dislike, null=none
     ) : ChatMessage
 
-    data class System(
-        val text: String,
-        val timestamp: Long
-    ) : ChatMessage
+    data class System(val text: String, val timestamp: Long) : ChatMessage
 }
 
-/**
- * Chat screen state
- */
 data class ChatScreenState(
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
     val isSending: Boolean = false,
-    val isLoading: Boolean = false,
     val errorMessage: String? = null,
     val selectedMessageId: String? = null,
     val showUserMenu: Boolean = false,
     val showAssistantMenu: Boolean = false,
     val editingMessageId: String? = null,
     val editText: String = "",
-    val showFeedbackMenu: Boolean = false,
+    val showFeedbackSheet: Boolean = false,
     val feedbackTargetId: String? = null,
-    val feedbackByMessageId: Map<String, Boolean> = emptyMap()
 )
 
-/**
- * Chat screen - main entry point
- */
+// ─── Main screen ─────────────────────────────────────────────────────────────
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     onBack: () -> Unit,
     onNavigateToSettings: () -> Unit,
-    chatRepository: ChatRepository? = null
+    chatRepository: ChatRepository? = null,
 ) {
-    val context = LocalContext.current
-    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    var state by remember {
-        mutableStateOf(
-            ChatScreenState(
-                messages = listOf(
-                    ChatMessage.System(
-                        text = "سلام! من هم‌سفر هستم. چطور می‌توانم کمکتان کنم؟",
-                        timestamp = System.currentTimeMillis()
-                    )
-                )
-            )
-        )
-    }
-
-    val scope = rememberCoroutineScope()
+    val context         = LocalContext.current
+    val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    val colors          = LocalAppColors.current
+    val scope           = rememberCoroutineScope()
+    val snackbarState   = remember { SnackbarHostState() }
     var sendJob by remember { mutableStateOf<Job?>(null) }
-    DisposableEffect(Unit) {
-        onDispose { sendJob?.cancel() }
+
+    var state by remember {
+        mutableStateOf(ChatScreenState(messages = listOf(
+            ChatMessage.System("سلام! من هم‌سفر هستم. چطور می‌توانم کمکتان کنم؟", System.currentTimeMillis())
+        )))
     }
 
-    suspend fun executeRequest(history: List<ChatProviderMessage>, assistantId: String) {
-        val repository = chatRepository ?: return
-        var failureMessage: String? = null
+    DisposableEffect(Unit) { onDispose { sendJob?.cancel() } }
+
+    // ── Streaming logic ────────────────────────────────────────────────────────
+    suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String) {
+        val repo = chatRepository ?: return
+        var failMsg: String? = null
         try {
-            repository.streamConversation(history).collect { event ->
+            repo.streamConversation(history).collect { event ->
                 when (event) {
                     is ChatRepository.Event.Delta ->
                         state = ChatStateLogic.appendDelta(state, assistantId, event.text)
                     ChatRepository.Event.Done -> Unit
-                    is ChatRepository.Event.Failed -> {
-                        failureMessage = if (event.retryable) {
-                            "ارسال پیام ناموفق بود؛ لطفاً دوباره تلاش کنید."
-                        } else {
-                            "ارسال پیام انجام نشد."
-                        }
-                    }
+                    is ChatRepository.Event.Failed ->
+                        failMsg = if (event.retryable) "لطفاً دوباره تلاش کنید." else "ارسال انجام نشد."
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failureMessage = "ارسال پیام ناموفق بود؛ لطفاً دوباره تلاش کنید."
-        }
-        val failure = failureMessage
-        state = if (failure == null) {
-            ChatStateLogic.succeed(state, assistantId)
-        } else {
-            ChatStateLogic.fail(state, assistantId, failure)
-        }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { failMsg = "خطا در ارتباط با هم‌سفر." }
+        state = if (failMsg == null) ChatStateLogic.succeed(state, assistantId)
+        else ChatStateLogic.fail(state, assistantId, failMsg!!)
     }
 
-    fun startSend(isRetry: Boolean) {
+    fun startSend(isRetry: Boolean = false) {
         if (state.isSending) return
-        val repository = chatRepository
+        if (!isRetry && !ChatStateLogic.canSend(state)) return
+        val repo = chatRepository
+
         if (!isRetry) {
-            if (!ChatStateLogic.canSend(state)) return
-            val userId = UUID.randomUUID().toString()
+            val uid = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
-            val optimisticMessages = state.messages + ChatMessage.User(
-                id = userId,
-                text = state.inputText.trim(),
-                timestamp = now,
-            )
-            val history = ChatRepository.toProviderMessages(optimisticMessages)
-            state = ChatStateLogic.appendUser(state, userId, now)
-            if (repository == null) {
-                state = state.copy(
-                    isSending = false,
-                    errorMessage = "چت هوشمند در این نسخه فعال نیست.",
-                )
+            val optimistic = state.messages + ChatMessage.User(uid, state.inputText.trim(), now)
+            val history = ChatRepository.toProviderMessages(optimistic)
+            state = ChatStateLogic.appendUser(state, uid, now)
+            if (repo == null) {
+                state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
                 return
             }
-            val assistantId = UUID.randomUUID().toString()
-            state = ChatStateLogic.beginAssistant(state, assistantId, System.currentTimeMillis())
-            sendJob = scope.launch { executeRequest(history, assistantId) }
+            val aid = UUID.randomUUID().toString()
+            state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
+            sendJob = scope.launch { doStream(history, aid) }
         } else {
-            if (repository == null) return
+            if (repo == null) return
             val history = ChatRepository.toProviderMessages(state.messages)
             if (history.none { it.role == ChatRole.USER }) return
-            val assistantId = UUID.randomUUID().toString()
-            state = ChatStateLogic.beginAssistant(
-                state.copy(isSending = true, errorMessage = null),
-                assistantId,
-                System.currentTimeMillis(),
-            )
-            sendJob = scope.launch { executeRequest(history, assistantId) }
+            val aid = UUID.randomUUID().toString()
+            state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
+            sendJob = scope.launch { doStream(history, aid) }
         }
     }
 
-    HamsafarScaffold(
-        title = "چت",
-        leadingIcon = Icons.Default.ArrowBack,
-        onLeadingClick = onBack,
-        trailingActions = listOf(
-            TopAppBarAction(
-                icon = Icons.Default.MoreVert,
-                description = "تنظیمات چت",
-                onClick = onNavigateToSettings
-            )
-        )
-    ) { innerPadding ->
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            color = MaterialTheme.colorScheme.background
+    // ── Back handler ───────────────────────────────────────────────────────────
+    fun handleBack() {
+        when {
+            state.showFeedbackSheet || state.showUserMenu || state.showAssistantMenu ->
+                state = state.copy(showFeedbackSheet = false, showUserMenu = false, showAssistantMenu = false, selectedMessageId = null)
+            state.editingMessageId != null ->
+                state = state.copy(editingMessageId = null, editText = "")
+            else -> onBack()
+        }
+    }
+
+    // ── Root layout ────────────────────────────────────────────────────────────
+    AnimatedBackground(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize().imePadding()
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize()
-            ) {
-                // Messages area
-                MessagesArea(
-                    messages = state.messages,
-                    onUserMessageClick = { id ->
-                        state = state.copy(selectedMessageId = id, showUserMenu = true)
+            // Top bar
+            ChatTopBar(
+                isSending = state.isSending,
+                onMenuClick = onNavigateToSettings,
+                onTasksClick = onBack,
+            )
+
+            // Empty state or message list
+            if (state.messages.all { it is ChatMessage.System }) {
+                ChatEmptyState(
+                    modifier = Modifier.weight(1f),
+                    onChipClick = { text ->
+                        state = state.copy(inputText = text)
+                        startSend()
                     },
-                    onAssistantMessageClick = { id ->
-                        state = state.copy(selectedMessageId = id, showAssistantMenu = true)
-                    },
-                    onFeedbackClick = { id ->
-                        state = state.copy(feedbackTargetId = id, showFeedbackMenu = true)
-                    }
                 )
-
-                if (state.errorMessage != null) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = state.errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (chatRepository != null) {
-                                TextButton(onClick = { startSend(isRetry = true) }) {
-                                    Text("تلاش مجدد")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Input area
-                InputArea(
-                    text = state.inputText,
-                    onTextChange = { state = state.copy(inputText = it) },
-                    onSend = { startSend(isRetry = false) },
-                    isSending = state.isSending
+            } else {
+                MessageList(
+                    messages   = state.messages,
+                    modifier   = Modifier.weight(1f),
+                    onUserTap  = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
+                    onAsstTap  = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
+                    onFeedback = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                    onLike     = { id ->
+                        state = state.copy(messages = state.messages.map {
+                            if ((it as? ChatMessage.Assistant)?.id == id) it.copy(feedback = true) else it
+                        })
+                    },
+                    onDislike  = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                    onRegenerate = { startSend(isRetry = true) },
                 )
             }
+
+            // Error banner
+            if (state.errorMessage != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    color    = MaterialTheme.colorScheme.errorContainer,
+                    shape    = HamsafarShape.lg,
+                ) {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.errorMessage.orEmpty(), Modifier.weight(1f), color = MaterialTheme.colorScheme.onErrorContainer, fontSize = 13.sp)
+                        if (chatRepository != null) TextButton(onClick = { startSend(true) }) { Text("تلاش دوباره") }
+                    }
+                }
+            }
+
+            // Input
+            ChatInputBar(
+                text       = state.inputText,
+                isSending  = state.isSending,
+                onTextChange = { state = state.copy(inputText = it) },
+                onSend     = { startSend() },
+                onStop     = { sendJob?.cancel(); state = ChatStateLogic.stopStreaming(state) },
+            )
         }
 
-        // User message context menu
+        // SnackbarHost
+        SnackbarHost(snackbarState, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+
+        // User context menu
         if (state.showUserMenu) {
-            val selectedId = state.selectedMessageId
-            val selectedText = (state.messages.find { (it as? ChatMessage.User)?.id == selectedId } as? ChatMessage.User)?.text.orEmpty()
-            if (selectedId != null) {
+            val msgId = state.selectedMessageId ?: ""
+            val msgText = (state.messages.find { (it as? ChatMessage.User)?.id == msgId } as? ChatMessage.User)?.text.orEmpty()
+            MessageContextOverlay(onDismiss = { state = state.copy(showUserMenu = false, selectedMessageId = null) }) {
                 UserMessageMenu(
-                    messageId = selectedId,
-                    messageText = selectedText,
-                    onDismiss = { state = state.copy(showUserMenu = false, selectedMessageId = null) },
-                    onEdit = { text ->
-                        state = state.copy(editingMessageId = selectedId, editText = text, showUserMenu = false)
+                    onEdit   = { state = state.copy(editingMessageId = msgId, editText = msgText, showUserMenu = false) },
+                    onCopy   = {
+                        clipManager?.setPrimaryClip(ClipData.newPlainText("Hamsafar", msgText))
+                        scope.launch { snackbarState.showSnackbar("کپی شد") }
+                        state = state.copy(showUserMenu = false, selectedMessageId = null)
                     },
                     onDelete = {
                         state = state.copy(
-                            messages = state.messages.filterNot { (it as? ChatMessage.User)?.id == selectedId },
-                            showUserMenu = false,
-                            selectedMessageId = null
+                            messages = state.messages.filter { (it as? ChatMessage.User)?.id != msgId },
+                            showUserMenu = false, selectedMessageId = null,
                         )
                     },
-                    onCopy = { clipboardManager?.setPrimaryClip(ClipData.newPlainText("Hamsafar", selectedText)) }
+                    onDismiss = { state = state.copy(showUserMenu = false, selectedMessageId = null) },
                 )
             }
         }
 
-        // Assistant message context menu
+        // Assistant context menu
         if (state.showAssistantMenu) {
-            val selectedId = state.selectedMessageId
-            val selectedText = (state.messages.find { (it as? ChatMessage.Assistant)?.id == selectedId } as? ChatMessage.Assistant)?.text.orEmpty()
-            if (selectedId != null) {
+            val msgId = state.selectedMessageId ?: ""
+            val msgText = (state.messages.find { (it as? ChatMessage.Assistant)?.id == msgId } as? ChatMessage.Assistant)?.text.orEmpty()
+            MessageContextOverlay(onDismiss = { state = state.copy(showAssistantMenu = false, selectedMessageId = null) }) {
                 AssistantMessageMenu(
-                    messageId = selectedId,
-                    onDismiss = { state = state.copy(showAssistantMenu = false, selectedMessageId = null) },
-                    onCopy = { clipboardManager?.setPrimaryClip(ClipData.newPlainText("Hamsafar", selectedText)) },
-                    onFeedback = { state = state.copy(showAssistantMenu = false, showFeedbackMenu = true, feedbackTargetId = selectedId) }
-                )
-            }
-        }
-
-        // Feedback menu
-        if (state.showFeedbackMenu) {
-            val feedbackId = state.feedbackTargetId
-            if (feedbackId != null) {
-                FeedbackMenu(
-                    targetId = feedbackId,
-                    onDismiss = { state = state.copy(showFeedbackMenu = false, feedbackTargetId = null) },
-                    onThumbsUp = {
-                        state = state.copy(
-                            feedbackByMessageId = state.feedbackByMessageId + (feedbackId to true),
-                            showFeedbackMenu = false,
-                            feedbackTargetId = null
-                        )
+                    onCopy     = {
+                        clipManager?.setPrimaryClip(ClipData.newPlainText("Hamsafar", msgText))
+                        scope.launch { snackbarState.showSnackbar("کپی شد") }
+                        state = state.copy(showAssistantMenu = false, selectedMessageId = null)
                     },
-                    onThumbsDown = {
-                        state = state.copy(
-                            feedbackByMessageId = state.feedbackByMessageId + (feedbackId to false),
-                            showFeedbackMenu = false,
-                            feedbackTargetId = null
-                        )
-                    }
+                    onRegenerate = {
+                        state = state.copy(showAssistantMenu = false, selectedMessageId = null)
+                        startSend(isRetry = true)
+                    },
+                    onDislike  = {
+                        state = state.copy(feedbackTargetId = msgId, showFeedbackSheet = true, showAssistantMenu = false)
+                    },
+                    onDismiss  = { state = state.copy(showAssistantMenu = false, selectedMessageId = null) },
                 )
             }
         }
 
         // Edit message overlay
         if (state.editingMessageId != null) {
-            val editingId = state.editingMessageId!!
             EditMessageOverlay(
-                messageId = editingId,
-                initialText = state.editText,
-                onDismiss = { state = state.copy(editingMessageId = null, editText = "") },
-                onSave = { newText ->
+                text      = state.editText,
+                onTextChange = { state = state.copy(editText = it) },
+                onSave    = {
+                    val eid = state.editingMessageId ?: return@EditMessageOverlay
                     state = state.copy(
-                        messages = state.messages.map { message ->
-                            val userMessage = message as? ChatMessage.User
-                            if (userMessage != null && userMessage.id == editingId) {
-                                userMessage.copy(text = newText)
-                            } else {
-                                message
-                            }
+                        messages = state.messages.map {
+                            if ((it as? ChatMessage.User)?.id == eid) it.copy(text = state.editText, editedAt = System.currentTimeMillis()) else it
                         },
-                        editingMessageId = null,
-                        editText = ""
+                        editingMessageId = null, editText = "",
                     )
+                    startSend(isRetry = true)
                 },
-                onTextChange = { state = state.copy(editText = it) }
+                onDismiss = { state = state.copy(editingMessageId = null, editText = "") },
             )
         }
-    }
-}
 
-@Composable
-fun ColumnScope.MessagesArea(
-    messages: List<ChatMessage>,
-    onUserMessageClick: (String) -> Unit,
-    onAssistantMessageClick: (String) -> Unit,
-    onFeedbackClick: (String) -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp)
-            .weight(1f),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        reverseLayout = true
-    ) {
-        items(messages.reversed()) { message ->
-            when (message) {
-                is ChatMessage.User -> UserMessageBubble(
-                    message = message,
-                    onClick = { onUserMessageClick(message.id) },
-                    onFeedbackClick = { onFeedbackClick(message.id) }
-                )
-                is ChatMessage.Assistant -> AssistantMessageBubble(
-                    message = message,
-                    onClick = { onAssistantMessageClick(message.id) },
-                    onFeedbackClick = { onFeedbackClick(message.id) }
-                )
-                is ChatMessage.System -> SystemMessageBubble(message = message)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun UserMessageBubble(
-    message: ChatMessage.User,
-    onClick: () -> Unit,
-    onFeedbackClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.75f)
-                .padding(horizontal = 8.dp)
-        ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(
-                    topStart = 20.dp,
-                    topEnd = 4.dp,
-                    bottomStart = 20.dp,
-                    bottomEnd = 20.dp
-                ),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                onClick = onClick
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        app.hamsafar.android.core.designsystem.HamsafarText(
-                            text = "شما",
-                            style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f))
-                        )
-                        if (message.hasContextMenu) {
-                            androidx.compose.material3.IconButton(onClick = onClick) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "منو",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                    androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 4.dp))
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+        // Feedback bottom sheet
+        if (state.showFeedbackSheet) {
+            FeedbackSheet(
+                onConfirm = { reasons, comment ->
+                    val fid = state.feedbackTargetId ?: ""
+                    state = state.copy(
+                        messages = state.messages.map {
+                            if ((it as? ChatMessage.Assistant)?.id == fid) it.copy(feedback = false) else it
+                        },
+                        showFeedbackSheet = false, feedbackTargetId = null,
                     )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun AssistantMessageBubble(
-    message: ChatMessage.Assistant,
-    onClick: () -> Unit,
-    onFeedbackClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Start
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.75f)
-                .padding(horizontal = 8.dp)
-        ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(
-                    topStart = 4.dp,
-                    topEnd = 20.dp,
-                    bottomStart = 20.dp,
-                    bottomEnd = 20.dp
-                ),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                onClick = onClick
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            app.hamsafar.android.core.designsystem.HamsafarStatusIndicator(
-                                color = MaterialTheme.colorScheme.tertiary,
-                                size = 8.dp
-                            )
-                            app.hamsafar.android.core.designsystem.HamsafarText(
-                                text = "هم‌سفر",
-                                style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            )
-                            if (message.isStreaming) {
-                                androidx.compose.material3.CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.tertiary,
-                                )
-                            }
-                        }
-                        if (message.hasContextMenu) {
-                            androidx.compose.material3.IconButton(onClick = onClick) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "منو",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                    androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 4.dp))
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    // Feedback row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        app.hamsafar.android.core.designsystem.HamsafarText(
-                            text = "این پاسخ چقدر مفید بود؟",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        androidx.compose.material3.IconButton(onClick = onFeedbackClick) {
-                            Icon(
-                                imageVector = Icons.Default.ThumbUp,
-                                contentDescription = "مفید بود",
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        androidx.compose.material3.IconButton(onClick = onFeedbackClick) {
-                            Icon(
-                                imageVector = Icons.Default.ThumbDown,
-                                contentDescription = "مفید نبود",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SystemMessageBubble(message: ChatMessage.System) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Center
-    ) {
-        Surface(
-            modifier = Modifier.padding(horizontal = 32.dp, vertical = 4.dp),
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        ) {
-            app.hamsafar.android.core.designsystem.HamsafarText(
-                text = message.text,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(12.dp)
+                    // TODO: persist reasons + comment to Room feedback table
+                },
+                onDismiss = { state = state.copy(showFeedbackSheet = false, feedbackTargetId = null) },
             )
         }
     }
 }
 
+// ─── Top bar ─────────────────────────────────────────────────────────────────
+
 @Composable
-fun InputArea(
-    text: String,
-    onTextChange: (String) -> Unit,
-    onSend: () -> Unit,
-    isSending: Boolean
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large,
-        shadowElevation = 4.dp
+private fun ChatTopBar(isSending: Boolean, onMenuClick: () -> Unit, onTasksClick: () -> Unit) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            app.hamsafar.android.core.designsystem.HamsafarTextField(
-                value = text,
-                onValueChange = onTextChange,
-                modifier = Modifier.weight(1f),
-                placeholder = "پیام خود را تایپ کنید...",
-                singleLine = false,
-                maxLines = 4
-            )
-            androidx.compose.material3.IconButton(
-                onClick = { if (text.isNotBlank() && !isSending) onSend() },
-                enabled = text.isNotBlank() && !isSending,
-                modifier = Modifier.padding(start = 8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Send,
-                    contentDescription = "ارسال",
-                    tint = if (text.isNotBlank() && !isSending) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
-                    modifier = Modifier.size(24.dp)
-                )
+        // Tasks button (left in RTL = displayed on left)
+        CircleButton(onClick = onTasksClick) {
+            Icon(Icons.Default.Check, "وظایف", tint = colors.ink, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.weight(1f))
+
+        // Centre: avatar + title
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HamsafarAvatarSmall(size = 36.dp)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("هم‌سفر", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("دستیار هوشمند شخصی", color = colors.muted, fontSize = 11.sp)
             }
         }
-    }
-}
 
-// Context Menus
-@Composable
-fun UserMessageMenu(
-    messageId: String,
-    messageText: String,
-    onDismiss: () -> Unit,
-    onEdit: (String) -> Unit,
-    onDelete: () -> Unit,
-    onCopy: () -> Unit
-) {
-    app.hamsafar.android.core.designsystem.HamsafarMenu(
-        expanded = true,
-        onDismissRequest = onDismiss
-    ) {
-        app.hamsafar.android.core.designsystem.HamsafarMenuItem(
-            text = "ویرایش",
-            leadingIcon = { Icon(imageVector = Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-            onClick = { onEdit(messageText); onDismiss() }
-        )
-        app.hamsafar.android.core.designsystem.HamsafarMenuItem(
-            text = "کپی",
-            leadingIcon = { Icon(imageVector = Icons.Default.ContentCopy, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-            onClick = { onCopy(); onDismiss() }
-        )
-        app.hamsafar.android.core.designsystem.HamsafarMenuDivider()
-        app.hamsafar.android.core.designsystem.HamsafarMenuItem(
-            text = "حذف",
-            leadingIcon = { Icon(imageVector = Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-            isDestructive = true,
-            onClick = { onDelete(); onDismiss() }
-        )
-    }
-}
-
-@Composable
-fun AssistantMessageMenu(
-    messageId: String,
-    onDismiss: () -> Unit,
-    onCopy: () -> Unit,
-    onFeedback: () -> Unit
-) {
-    app.hamsafar.android.core.designsystem.HamsafarMenu(
-        expanded = true,
-        onDismissRequest = onDismiss
-    ) {
-        app.hamsafar.android.core.designsystem.HamsafarMenuItem(
-            text = "کپی متن",
-            leadingIcon = { Icon(imageVector = Icons.Default.ContentCopy, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-            onClick = { onCopy(); onDismiss() }
-        )
-        app.hamsafar.android.core.designsystem.HamsafarMenuDivider()
-        app.hamsafar.android.core.designsystem.HamsafarMenuItem(
-            text = "بازخورد",
-            leadingIcon = { Icon(imageVector = Icons.Default.FavoriteBorder, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary) },
-            onClick = { onFeedback(); onDismiss() }
-        )
-    }
-}
-
-@Composable
-fun FeedbackMenu(
-    targetId: String,
-    onDismiss: () -> Unit,
-    onThumbsUp: () -> Unit,
-    onThumbsDown: () -> Unit
-) {
-    app.hamsafar.android.core.designsystem.HamsafarBottomSheet(
-        expanded = true,
-        onDismissRequest = onDismiss
-    ) {
-        app.hamsafar.android.core.designsystem.HamsafarText(
-            text = "بازخورد شما درباره این پاسخ",
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            app.hamsafar.android.core.designsystem.HamsafarSecondaryButton(
-                onClick = { onThumbsUp(); onDismiss() },
-                modifier = Modifier.weight(1f)
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(imageVector = Icons.Default.ThumbUp, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(20.dp).padding(end = 8.dp))
-                    app.hamsafar.android.core.designsystem.HamsafarText(text = "مفید بود")
-                }
-            }
-            app.hamsafar.android.core.designsystem.HamsafarOutlinedButton(
-                onClick = { onThumbsDown(); onDismiss() },
-                modifier = Modifier.weight(1f)
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(imageVector = Icons.Default.ThumbDown, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp).padding(end = 8.dp))
-                    app.hamsafar.android.core.designsystem.HamsafarText(text = "مفید نبود")
-                }
-            }
+        Spacer(Modifier.weight(1f))
+        // Menu button (right in RTL = displayed on right)
+        CircleButton(onClick = onMenuClick) {
+            Icon(Icons.Default.Menu, "منو", tint = colors.ink, modifier = Modifier.size(20.dp))
         }
     }
 }
 
 @Composable
-fun EditMessageOverlay(
-    messageId: String,
-    initialText: String,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
-    onTextChange: (String) -> Unit
-) {
-    var text by remember { mutableStateOf(initialText) }
-    // Sync with initialText if needed
-    if (initialText != text) text = initialText
-
+private fun CircleButton(onClick: () -> Unit, content: @Composable () -> Unit) {
+    val colors = LocalAppColors.current
     Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        // Backdrop
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable { onDismiss() }
-        )
+        modifier = Modifier.size(46.dp).clip(HamsafarShape.full)
+            .background(colors.card.copy(alpha = 0.5f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
 
-        // Dialog
-        Surface(
-            modifier = Modifier
-                .width(320.dp)
-                .align(Alignment.Center),
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 16.dp
+// ─── Empty state ─────────────────────────────────────────────────────────────
+
+@Composable
+private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) -> Unit) {
+    val colors = LocalAppColors.current
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        HamsafarLogo(size = 116.dp)
+        Spacer(Modifier.height(16.dp))
+        Text("HAMSAFAR", color = colors.gold, fontWeight = FontWeight.Bold, letterSpacing = 3.sp, fontSize = 13.sp)
+        Spacer(Modifier.height(8.dp))
+        Text("صبح بخیر", color = colors.muted, fontSize = 14.sp)
+        Spacer(Modifier.height(4.dp))
+        Text("امروز چه کاری از من برمی‌آید؟", color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(24.dp))
+
+        // Stats cards
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            StatsCard("۱۰", "پیام مهم", colors.accent1, Modifier.weight(1f))
+            StatsCard("۴", "کار پیش رو", colors.accent2, Modifier.weight(1f))
+        }
+
+        Spacer(Modifier.height(24.dp))
+
+        // Quick suggestions
+        Text("پیشنهاد سریع", color = colors.muted, fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppChip("خلاصه پیام‌های امروز", onClick = { onChipClick("خلاصه پیام‌های امروز") })
+            AppChip("کارهای عقب‌افتاده", onClick = { onChipClick("کارهای عقب‌افتاده") })
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppChip("پیدا کردن قرارداد", onClick = { onChipClick("پیدا کردن قرارداد") })
+            AppChip("برنامه فردا", onClick = { onChipClick("برنامه فردا") })
+        }
+    }
+}
+
+@Composable
+private fun StatsCard(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
+    val colors = LocalAppColors.current
+    GlassCard(modifier = modifier.height(76.dp), glowColor = color) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(16.dp),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 28.sp)
+            Text(label, color = colors.muted, fontSize = 12.sp)
+        }
+    }
+}
+
+// ─── Message list ─────────────────────────────────────────────────────────────
+
+@Composable
+private fun MessageList(
+    messages: List<ChatMessage>,
+    modifier: Modifier,
+    onUserTap: (String) -> Unit,
+    onAsstTap: (String) -> Unit,
+    onFeedback: (String) -> Unit,
+    onLike: (String) -> Unit,
+    onDislike: (String) -> Unit,
+    onRegenerate: () -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val lastIndex by remember { derivedStateOf { messages.size - 1 } }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(lastIndex)
+    }
+
+    LazyColumn(
+        state    = listState,
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(messages, key = { m ->
+            when (m) {
+                is ChatMessage.User      -> m.id
+                is ChatMessage.Assistant -> m.id
+                is ChatMessage.System    -> m.timestamp.toString()
+            }
+        }) { msg ->
+            AnimatedVisibility(visible = true, enter = fadeIn(tween(300)) + slideInVertically { it / 2 }) {
+                when (msg) {
+                    is ChatMessage.User      -> UserBubble(msg, onTap = { onUserTap(msg.id) })
+                    is ChatMessage.Assistant -> AssistantBubble(msg, onTap = { onAsstTap(msg.id) }, onLike = { onLike(msg.id) }, onDislike = { onDislike(msg.id) }, onRegenerate = onRegenerate)
+                    is ChatMessage.System    -> SystemBubble(msg)
+                }
+            }
+        }
+    }
+}
+
+// ─── Bubble components ────────────────────────────────────────────────────────
+
+@Composable
+private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
+    val colors = LocalAppColors.current
+    val grad   = Brush.linearGradient(listOf(Color(0xFF6D28D9), Color(0xFFA21CAF), Color(0xFFBE185D)))
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Box(
+            modifier = Modifier.widthIn(max = 320.dp).padding(start = 48.dp)
+                .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
         ) {
             Column(
-                modifier = Modifier.padding(24.dp)
+                modifier = Modifier.clip(
+                    RoundedCornerShape(topStart = 22.dp, topEnd = 4.dp, bottomStart = 22.dp, bottomEnd = 22.dp)
+                ).background(grad).padding(14.dp)
             ) {
-                app.hamsafar.android.core.designsystem.HamsafarText(
-                    text = "ویرایش پیام",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
-                )
-                app.hamsafar.android.core.designsystem.HamsafarTextField(
-                    value = text,
-                    onValueChange = { onTextChange(it); text = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = "متن پیام را ویرایش کنید",
-                    singleLine = false,
-                    maxLines = 4
-                )
-                androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 24.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    app.hamsafar.android.core.designsystem.HamsafarTextButton(onClick = onDismiss) {
-                        Text("انصراف")
+                Text(msg.text, color = Color.White, fontSize = 15.sp, lineHeight = 24.sp)
+                if (msg.editedAt != null) {
+                    Text("ویرایش‌شده", color = Color.White.copy(0.6f), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantBubble(
+    msg: ChatMessage.Assistant,
+    onTap: () -> Unit,
+    onLike: () -> Unit,
+    onDislike: () -> Unit,
+    onRegenerate: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    val grad   = Brush.verticalGradient(listOf(colors.accent1, colors.accent2))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start,
+        verticalAlignment = Alignment.Top,
+    ) {
+        HamsafarAvatarSmall(size = 26.dp, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
+        Box(
+            modifier = Modifier.widthIn(max = 320.dp).padding(end = 48.dp)
+                .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
+        ) {
+            GlassCard(cornerRadius = 22.dp, glowColor = colors.accent1) {
+                Column(Modifier.padding(14.dp)) {
+                    // Header
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Left gold bar
+                        Box(Modifier.width(3.dp).height(18.dp).clip(HamsafarShape.full).background(
+                            Brush.verticalGradient(listOf(colors.gold, colors.accent2))
+                        ))
+                        Spacer(Modifier.width(8.dp))
+                        Text("هم‌سفر", color = colors.gold, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        if (msg.isStreaming) {
+                            Spacer(Modifier.width(8.dp))
+                            StreamingIndicator()
+                        }
+                        if (msg.isStopped) {
+                            Spacer(Modifier.width(8.dp))
+                            Text("متوقف شد", color = colors.muted, fontSize = 10.sp)
+                        }
                     }
-                    androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(start = 8.dp))
-                    app.hamsafar.android.core.designsystem.HamsafarPrimaryButton(onClick = { onSave(text); onDismiss() }) {
-                        Text("ذخیره")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text       = msg.text.ifBlank { if (msg.isStreaming) "" else "…" },
+                        color      = colors.ink,
+                        fontSize   = 15.sp,
+                        lineHeight = 29.sp,
+                    )
+                    if (msg.isStreaming && msg.text.isNotBlank()) {
+                        BlinkCursor()
+                    }
+
+                    // Action bar
+                    if (!msg.isStreaming) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            val likeColor = if (msg.feedback == true) colors.accent1 else colors.muted
+                            val dislikeColor = if (msg.feedback == false) MaterialTheme.colorScheme.error else colors.muted
+                            IconButton(onClick = onLike, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Default.ThumbUp, "پسندیدم", tint = likeColor, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = onDislike, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Default.ThumbDown, "نپسندیدم", tint = dislikeColor, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Default.Refresh, "از سرگیری", tint = colors.muted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingIndicator() {
+    val transition = rememberInfiniteTransition(label = "spin")
+    val alpha by transition.animateFloat(0.3f, 1f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "a")
+    Text("●", color = LocalAppColors.current.accent1.copy(alpha), fontSize = 10.sp)
+}
+
+@Composable
+private fun BlinkCursor() {
+    val transition = rememberInfiniteTransition(label = "blink")
+    val alpha by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "b")
+    Text("▎", color = LocalAppColors.current.accent1.copy(alpha), fontSize = 14.sp)
+}
+
+@Composable
+private fun SystemBubble(msg: ChatMessage.System) {
+    val colors = LocalAppColors.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+        Text(
+            text     = msg.text,
+            color    = colors.muted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(vertical = 4.dp)
+                .clip(HamsafarShape.full)
+                .background(colors.card.copy(0.5f))
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+    }
+}
+
+// ─── Input bar ───────────────────────────────────────────────────────────────
+
+@Composable
+private fun ChatInputBar(
+    text: String,
+    isSending: Boolean,
+    onTextChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val colors    = LocalAppColors.current
+    val transition = rememberInfiniteTransition(label = "border")
+    // Rotating border sweep (8s)
+    val sweep by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(8000, easing = LinearEasing), RepeatMode.Restart), label = "s")
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        // The input capsule
+        Box(
+            modifier = Modifier.weight(1f).height(56.dp)
+                .drawBehind {
+                    // Rotating border
+                    val radius = size.height / 2
+                    drawRoundRect(
+                        brush = Brush.sweepGradient(
+                            listOf(colors.accent1, colors.accent2, colors.gold, colors.accent1),
+                            center = Offset(size.width / 2, size.height / 2),
+                        ),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+                    )
+                }
+                .padding(2.dp)
+                .clip(HamsafarShape.full)
+                .background(colors.card),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Add, "افزودن", tint = colors.muted, modifier = Modifier.size(20.dp).clickable {})
+                Spacer(Modifier.width(8.dp))
+                BasicTextField(
+                    value       = text,
+                    onValueChange = onTextChange,
+                    enabled     = !isSending,
+                    textStyle   = MaterialTheme.typography.bodyMedium.copy(color = colors.ink),
+                    modifier    = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        if (text.isEmpty()) Text(
+                            if (isSending) "هم‌سفر در حال پاسخ است…" else "برای هم‌سفر بنویس…",
+                            color = colors.muted, fontSize = 14.sp,
+                        )
+                        inner()
+                    },
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(Icons.Default.Mic, "میکروفون", tint = colors.muted, modifier = Modifier.size(20.dp).clickable {})
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        // Send / Stop button
+        Box(
+            modifier = Modifier.size(52.dp).clip(HamsafarShape.full).clickable {
+                if (isSending) onStop() else if (text.isNotBlank()) onSend()
+            },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isSending) {
+                // Stop button (pulsing)
+                val alpha by rememberInfiniteTransition(label = "p").animateFloat(0.6f, 1f, infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "pa")
+                Box(
+                    modifier = Modifier.fillMaxSize().background(
+                        Brush.radialGradient(listOf(colors.accent1.copy(alpha), colors.accent2.copy(alpha)))
+                    ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Stop, "توقف", tint = Color.White, modifier = Modifier.size(22.dp))
+                }
+            } else {
+                val enabled = text.isNotBlank()
+                Box(
+                    modifier = Modifier.fillMaxSize().background(
+                        if (enabled) Brush.linearGradient(listOf(colors.accent1, colors.accent2))
+                        else Brush.radialGradient(listOf(colors.muted.copy(0.3f), colors.muted.copy(0.3f)))
+                    ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Send, "ارسال", tint = if (enabled) colors.buttonText else colors.muted, modifier = Modifier.size(22.dp))
+                }
+            }
+        }
+    }
+}
+
+// ─── Context menus ────────────────────────────────────────────────────────────
+
+@Composable
+private fun BoxScope.MessageContextOverlay(
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(Color.Black.copy(0.55f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun UserMessageMenu(
+    onEdit: () -> Unit,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    GlassCard(modifier = Modifier.width(236.dp)) {
+        Column(Modifier.padding(8.dp)) {
+            MenuRow(Icons.Default.Edit,        "ویرایش", LocalAppColors.current.accent1,  onEdit)
+            MenuRow(Icons.Default.ContentCopy, "کپی",    LocalAppColors.current.muted,    onCopy)
+            androidx.compose.material3.HorizontalDivider(color = LocalAppColors.current.line, modifier = Modifier.padding(vertical = 4.dp))
+            MenuRow(Icons.Default.Delete,      "حذف",    MaterialTheme.colorScheme.error, onDelete)
+        }
+    }
+}
+
+@Composable
+private fun AssistantMessageMenu(
+    onCopy: () -> Unit,
+    onRegenerate: () -> Unit,
+    onDislike: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    GlassCard(modifier = Modifier.width(236.dp)) {
+        Column(Modifier.padding(8.dp)) {
+            MenuRow(Icons.Default.ContentCopy, "کپی متن",        colors.muted,   onCopy)
+            MenuRow(Icons.Default.Refresh,     "از سرگیری پاسخ", colors.accent1, onRegenerate)
+            androidx.compose.material3.HorizontalDivider(color = colors.line, modifier = Modifier.padding(vertical = 4.dp))
+            MenuRow(Icons.Default.FavoriteBorder, "بازخورد",     colors.accent2, onDislike)
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, color: Color, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(HamsafarShape.sm).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, label, tint = color, modifier = Modifier.size(18.dp))
+        Text(label, color = LocalAppColors.current.ink, fontSize = 14.sp)
+    }
+}
+
+// ─── Edit overlay ─────────────────────────────────────────────────────────────
+
+@Composable
+private fun BoxScope.EditMessageOverlay(
+    text: String,
+    onTextChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(0.55f)).clickable(onClick = onDismiss),
+        contentAlignment = Alignment.Center,
+    ) {
+        GlassCard(modifier = Modifier.fillMaxWidth().padding(32.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                Text("ویرایش پیام", color = LocalAppColors.current.ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Text("پاسخ‌های بعد از این پیام دوباره تولید می‌شوند", color = LocalAppColors.current.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
+                androidx.compose.foundation.layout.Box(
+                    modifier = Modifier.fillMaxWidth().clip(HamsafarShape.md)
+                        .background(LocalAppColors.current.chip).padding(12.dp)
+                ) {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = LocalAppColors.current.ink),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("انصراف") }
+                    Spacer(Modifier.width(8.dp))
+                    GradientButton(onClick = onSave, modifier = Modifier.width(160.dp), height = 44.dp) {
+                        Text("ذخیره و ارسال مجدد", color = LocalAppColors.current.buttonText, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── Feedback sheet ───────────────────────────────────────────────────────────
+
+@Composable
+private fun BoxScope.FeedbackSheet(
+    onConfirm: (List<String>, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors   = LocalAppColors.current
+    val reasons  = listOf("نادرست بود", "ناقص بود", "بی‌ربط بود", "طولانی بود", "لحن مناسب نبود")
+    val selected = remember { mutableStateOf(setOf<String>()) }
+    var comment  by remember { mutableStateOf("") }
+
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(0.5f)).clickable(onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        GlassCard(cornerRadius = 30.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp)) {
+                Text("چه چیزی خوب نبود؟", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    reasons.take(3).forEach { r ->
+                        AppChip(r, selected = r in selected.value, onClick = {
+                            selected.value = if (r in selected.value) selected.value - r else selected.value + r
+                        }, modifier = Modifier.weight(1f))
+                    }
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    reasons.drop(3).forEach { r ->
+                        AppChip(r, selected = r in selected.value, onClick = {
+                            selected.value = if (r in selected.value) selected.value - r else selected.value + r
+                        })
+                    }
+                }
+                BasicTextField(
+                    value = comment, onValueChange = { comment = it },
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.ink),
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clip(HamsafarShape.md)
+                        .background(colors.chip).padding(12.dp),
+                    decorationBox = { inner ->
+                        if (comment.isEmpty()) Text("توضیح بیشتر (اختیاری)", color = colors.muted, fontSize = 13.sp)
+                        inner()
+                    },
+                )
+                Text(
+                    "بازخورد تو روی همین گوشی ذخیره می‌شود.",
+                    color = colors.muted, fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("انصراف") }
+                    GradientButton(onClick = { onConfirm(selected.value.toList(), comment) }, modifier = Modifier.weight(1f), height = 48.dp) {
+                        Text("ثبت بازخورد", color = colors.buttonText)
                     }
                 }
             }

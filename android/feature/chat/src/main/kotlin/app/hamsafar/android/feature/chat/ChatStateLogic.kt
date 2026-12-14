@@ -88,4 +88,13 @@ internal object ChatStateLogic {
         }
         return state.copy(messages = messages, isSending = false, errorMessage = errorMessage)
     }
+
+    fun stopStreaming(state: ChatScreenState): ChatScreenState =
+        state.copy(
+            messages  = state.messages.map { message ->
+                val a = message as? ChatMessage.Assistant
+                if (a != null && a.isStreaming) a.copy(isStreaming = false, isStopped = true) else message
+            },
+            isSending = false,
+        )
 }

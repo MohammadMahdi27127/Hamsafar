@@ -296,14 +296,23 @@ object HamsafarSpacing {
 }
 
 /**
- * Border radius constants
+ * Shape tokens (Section 2.3).  Named xs..xxl + pill for forward use;
+ * legacy aliases small/medium/large/extraLarge kept for backward compat.
  */
 object HamsafarShape {
-    val small = RoundedCornerShape(8.dp)
-    val medium = RoundedCornerShape(12.dp)
-    val large = RoundedCornerShape(16.dp)
-    val extraLarge = RoundedCornerShape(24.dp)
-    val full = RoundedCornerShape(50.dp)
+    val xs         = RoundedCornerShape(12.dp)
+    val sm         = RoundedCornerShape(16.dp)
+    val md         = RoundedCornerShape(20.dp)
+    val lg         = RoundedCornerShape(24.dp)
+    val xl         = RoundedCornerShape(28.dp)
+    val xxl        = RoundedCornerShape(32.dp)
+    val full       = RoundedCornerShape(50)   // pill / circle
+
+    // Backward compat aliases
+    val small      = xs
+    val medium     = sm
+    val large      = lg
+    val extraLarge = xl
 }
 
 /**

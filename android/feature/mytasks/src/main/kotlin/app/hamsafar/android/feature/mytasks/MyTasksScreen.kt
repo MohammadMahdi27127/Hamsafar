@@ -1,387 +1,67 @@
 package app.hamsafar.android.feature.mytasks
 
-import app.hamsafar.android.core.designsystem.HamsafarScaffold
+import app.hamsafar.android.core.designsystem.AnimatedBackground
+import app.hamsafar.android.core.designsystem.GlassCard
+import app.hamsafar.android.core.designsystem.GradientButton
+import app.hamsafar.android.core.designsystem.HamsafarAvatarSmall
 import app.hamsafar.android.core.designsystem.HamsafarShape
-import app.hamsafar.android.core.designsystem.HamsafarPrimaryButton
-import app.hamsafar.android.core.designsystem.HamsafarSecondaryButton
-import app.hamsafar.android.core.designsystem.HamsafarText
-import app.hamsafar.android.core.designsystem.HamsafarEmptyState
-import app.hamsafar.android.core.designsystem.HamsafarChip
-import app.hamsafar.android.core.designsystem.HamsafarStatusIndicator
-import app.hamsafar.android.core.designsystem.HamsafarSearchField
-import app.hamsafar.android.core.designsystem.TopAppBarAction
+import app.hamsafar.android.core.designsystem.IconTile
+import app.hamsafar.android.core.designsystem.LocalAppColors
+import app.hamsafar.android.core.designsystem.darken
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Flag
-import androidx.compose.material.icons.filled.PriorityHigh
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.WatchLater
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
-/**
- * My Tasks screen - task list with filtering
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun MyTasksScreen(
-    tasks: List<TaskItem>,
-    onBack: () -> Unit,
-    onAddTask: () -> Unit,
-    onTaskClick: (TaskItem) -> Unit,
-    onTaskEdit: (TaskItem) -> Unit,
-    onTaskDelete: (TaskItem) -> Unit,
-    onTaskComplete: (TaskItem) -> Unit
-) {
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf(TaskFilter.ALL) }
+// ─── Data model ───────────────────────────────────────────────────────────────
 
-    // Filter tasks
-    val filteredTasks = tasks.filter { task ->
-        val matchesFilter = when (selectedFilter) {
-            TaskFilter.ALL -> true
-            TaskFilter.PENDING -> task.status == TaskStatus.PENDING
-            TaskFilter.COMPLETED -> task.status == TaskStatus.COMPLETED
-            TaskFilter.HIGH_PRIORITY -> task.priority == TaskPriority.HIGH
-        }
-        val matchesSearch = task.title.lowercase().contains(searchQuery.lowercase()) ||
-            task.description?.lowercase()?.contains(searchQuery.lowercase()) == true
-        matchesFilter && matchesSearch
-    }.sortedWith(compareByDescending<TaskItem> { it.priority.order }.thenBy { it.dueDate })
-
-    HamsafarScaffold(
-        title = "کارهای من",
-        leadingIcon = Icons.Default.ArrowBack,
-        onLeadingClick = onBack,
-        trailingActions = listOf(
-            app.hamsafar.android.core.designsystem.TopAppBarAction(
-                icon = Icons.Default.Add,
-                description = "افزودن کار",
-                onClick = onAddTask
-            )
-        )
-    ) { innerPadding ->
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Search and filters
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, top = innerPadding.calculateTopPadding() + 8.dp, end = 16.dp, bottom = 8.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-                        // Search field
-                        app.hamsafar.android.core.designsystem.HamsafarSearchField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = "جستجو در کارها..."
-                        )
-
-                        // Filter chips
-                        androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            TaskFilter.entries.forEach { filter ->
-                                val isSelected = selectedFilter == filter
-                                app.hamsafar.android.core.designsystem.HamsafarChip(
-                                    text = filter.displayName,
-                                    selected = isSelected,
-                                    onClick = { selectedFilter = filter },
-                                    modifier = Modifier.padding(horizontal = 4.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Task list
-                if (tasks.isEmpty()) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp),
-                        color = MaterialTheme.colorScheme.background
-                    ) {
-                        app.hamsafar.android.core.designsystem.HamsafarEmptyState(
-                            icon = Icons.Default.Assignment,
-                            title = "هنوز کارهایی ثبت نشده",
-                            message = "با دکمه + اولین کار خود را اضافه کنید",
-                            actionText = "افزودن کار",
-                            onAction = onAddTask
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp)
-                            .weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(filteredTasks) { task ->
-                            TaskItemCard(
-                                task = task,
-                                onClick = { onTaskClick(task) },
-                                onEdit = { onTaskEdit(task) },
-                                onDelete = { onTaskDelete(task) },
-                                onComplete = { onTaskComplete(task) }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun TaskItemCard(
-    task: TaskItem,
-    onClick: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    onComplete: () -> Unit
-) {
-    val (icon, priorityColor) = when (task.priority) {
-        TaskPriority.HIGH -> Icons.Default.PriorityHigh to MaterialTheme.colorScheme.error
-        TaskPriority.MEDIUM -> Icons.Default.Flag to MaterialTheme.colorScheme.tertiary
-        TaskPriority.LOW -> Icons.Default.WatchLater to MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
-    val isCompleted = task.status == TaskStatus.COMPLETED
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large,
-        color = if (isCompleted) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        else MaterialTheme.colorScheme.surface,
-        onClick = onClick
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp)
-        ) {
-            // Header row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Priority indicator
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(
-                                when (task.priority) {
-                                    TaskPriority.HIGH -> MaterialTheme.colorScheme.error
-                                    TaskPriority.MEDIUM -> MaterialTheme.colorScheme.tertiary
-                                    TaskPriority.LOW -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                RoundedCornerShape(4.dp)
-                            )
-                    )
-                    // Title
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = task.title,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            textDecoration = if (isCompleted) androidx.compose.ui.text.style.TextDecoration.LineThrough else null
-                        ),
-                        color = if (isCompleted) MaterialTheme.colorScheme.onSurfaceVariant
-                        else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-
-                // Status badge
-                if (isCompleted) {
-                    app.hamsafar.android.core.designsystem.HamsafarChip(
-                        text = "انجام شده",
-                        modifier = Modifier.padding(start = 8.dp),
-                        selected = true,
-                        enabled = false,
-                        leadingIcon = { Icon(imageVector = Icons.Default.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp)) }
-                    )
-                }
-
-                androidx.compose.material3.IconButton(onClick = onDelete) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "حذف کار",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            // Description
-            task.description?.let {
-                androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 8.dp))
-                app.hamsafar.android.core.designsystem.HamsafarText(
-                    text = it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            // Meta info row
-            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Due date
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CalendarMonth,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = task.dueDate,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                // Due time
-                task.dueTime?.let { time ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Schedule,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        app.hamsafar.android.core.designsystem.HamsafarText(
-                            text = time,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // Reminder
-                if (task.hasReminder) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        app.hamsafar.android.core.designsystem.HamsafarStatusIndicator(
-                            color = MaterialTheme.colorScheme.tertiary,
-                            size = 6.dp
-                        )
-                        app.hamsafar.android.core.designsystem.HamsafarText(
-                            text = "یادآوری: ${task.reminderTime}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.tertiary
-                        )
-                    }
-                }
-
-                // Priority chip
-                app.hamsafar.android.core.designsystem.HamsafarChip(
-                    text = task.priority.displayName,
-                    leadingIcon = { Icon(imageVector = icon, contentDescription = null, tint = if (task.priority == TaskPriority.HIGH) Color.White else priorityColor) },
-                    selected = false,
-                    onClick = null,
-                    enabled = false
-                )
-            }
-
-            // Action buttons (only for incomplete tasks)
-            if (!isCompleted) {
-                androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 16.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    app.hamsafar.android.core.designsystem.HamsafarSecondaryButton(
-                        onClick = onEdit,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(imageVector = Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp).padding(end = 4.dp))
-                            app.hamsafar.android.core.designsystem.HamsafarText(text = "ویرایش")
-                        }
-                    }
-                    app.hamsafar.android.core.designsystem.HamsafarPrimaryButton(
-                        onClick = onComplete,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp).padding(end = 4.dp))
-                            app.hamsafar.android.core.designsystem.HamsafarText(text = "انجام")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Data classes
 data class TaskItem(
     val id: String,
     val title: String,
@@ -391,31 +71,218 @@ data class TaskItem(
     val priority: TaskPriority,
     val status: TaskStatus,
     val hasReminder: Boolean,
-    val reminderTime: String?
+    val reminderTime: String?,
 )
 
 enum class TaskFilter(val displayName: String) {
-    ALL("همه"),
-    PENDING("در انتظار"),
-    COMPLETED("انجام شده"),
-    HIGH_PRIORITY("اولویت بالا")
+    ALL("همه"), PENDING("در انتظار"), COMPLETED("انجام شده"), HIGH_PRIORITY("اولویت بالا")
 }
 
 enum class TaskPriority(val displayName: String, val order: Int) {
-    HIGH("بالا", 0),
-    MEDIUM("متوسط", 1),
-    LOW("پایین", 2)
+    HIGH("بالا", 0), MEDIUM("متوسط", 1), LOW("پایین", 2)
 }
 
-enum class TaskStatus {
-    PENDING,
-    IN_PROGRESS,
-    COMPLETED,
-    CANCELLED
+enum class TaskStatus { PENDING, IN_PROGRESS, COMPLETED, CANCELLED }
+enum class SortOrder  { DUE_DATE, PRIORITY, TITLE }
+
+// ─── Screen ───────────────────────────────────────────────────────────────────
+
+@Composable
+fun MyTasksScreen(
+    tasks: List<TaskItem>,
+    onBack: () -> Unit,
+    onAddTask: () -> Unit,
+    onTaskClick: (TaskItem) -> Unit,
+    onTaskEdit: (TaskItem) -> Unit,
+    onTaskDelete: (TaskItem) -> Unit,
+    onTaskComplete: (TaskItem) -> Unit,
+) {
+    val colors = LocalAppColors.current
+    val done  = tasks.count { it.status == TaskStatus.COMPLETED }
+    val total = tasks.size
+    val progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
+    val animProg by animateFloatAsState(progress, tween(1000, easing = FastOutSlowInEasing), label = "prog")
+
+    AnimatedBackground(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top bar
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier.size(44.dp).clip(HamsafarShape.full)
+                        .background(colors.card.copy(0.5f)).clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Default.ArrowBack, "بازگشت", tint = colors.ink, modifier = Modifier.size(20.dp)) }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("کارهای من", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 24.sp)
+                    Text("فهرست کارها و یادآوری‌های تو", color = colors.muted, fontSize = 13.sp)
+                }
+                Box(
+                    modifier = Modifier.size(44.dp).clip(HamsafarShape.full)
+                        .background(colors.card.copy(0.5f)).clickable(onClick = onAddTask),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Default.Add, "افزودن", tint = colors.ink, modifier = Modifier.size(20.dp)) }
+            }
+
+            // Stats row
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TaskStatCard("باقی‌مانده", (total - done).toString(), colors.gold, Modifier.weight(1f))
+                TaskStatCard("انجام‌شده",  done.toString(),            colors.accent2, Modifier.weight(1f))
+            }
+
+            // Progress bar
+            Box(
+                modifier = Modifier.fillMaxWidth().height(6.dp).padding(horizontal = 16.dp)
+                    .clip(HamsafarShape.full).background(colors.chip)
+                    .drawBehind {
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(listOf(colors.accent1, colors.accent2)),
+                            size  = Size(size.width * animProg, size.height),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2),
+                        )
+                    }
+            )
+
+            // List
+            if (tasks.isEmpty()) {
+                Box(Modifier.fillMaxSize().weight(1f), Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Default.CheckCircle, null, tint = colors.muted, modifier = Modifier.size(64.dp))
+                        Text("هنوز کاری ثبت نشده", color = colors.muted, modifier = Modifier.padding(top = 12.dp))
+                        Text("با دکمه + اولین کار را اضافه کنید", color = colors.muted, fontSize = 12.sp)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(tasks, key = { it.id }) { task ->
+                        TaskCard(
+                            task       = task,
+                            onComplete = { onTaskComplete(task) },
+                            onEdit     = { onTaskEdit(task) },
+                            onDelete   = { onTaskDelete(task) },
+                            onClick    = { onTaskClick(task) },
+                        )
+                    }
+                }
+            }
+
+            // Gradient CTA
+            Box(Modifier.fillMaxWidth().padding(16.dp)) {
+                GradientButton(onClick = onAddTask) {
+                    Icon(Icons.Default.Add, null, tint = colors.buttonText, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("افزودن کار جدید", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
 }
 
-enum class SortOrder {
-    DUE_DATE,
-    PRIORITY,
-    TITLE
+@Composable
+private fun TaskStatCard(label: String, value: String, color: Color, modifier: Modifier) {
+    GlassCard(modifier = modifier.height(76.dp), glowColor = color) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            IconTile(color = color, size = 36.dp) {
+                Icon(if (label == "باقی‌مانده") Icons.Default.Schedule else Icons.Default.CheckCircle,
+                    null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            Column {
+                Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 32.sp)
+                Text(label, color = LocalAppColors.current.muted, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskCard(
+    task: TaskItem,
+    onComplete: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val colors    = LocalAppColors.current
+    val isDone    = task.status == TaskStatus.COMPLETED
+    val checkBg   by animateColorAsState(
+        if (isDone) colors.accent1 else Color.Transparent, tween(200), label = "chk"
+    )
+
+    GlassCard(
+        modifier     = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        cornerRadius = 20.dp,
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Checkbox
+                Box(
+                    modifier = Modifier.size(28.dp).clip(HamsafarShape.full)
+                        .background(
+                            if (isDone) Brush.linearGradient(listOf(colors.accent1, colors.accent2))
+                            else Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
+                        )
+                        .background(if (isDone) Color.Transparent else colors.chip, HamsafarShape.full)
+                        .clickable(onClick = onComplete),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isDone) Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+
+                // Title + edit btn
+                Text(
+                    task.title,
+                    color      = if (isDone) colors.muted else colors.ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize   = 17.sp,
+                    textDecoration = if (isDone) TextDecoration.LineThrough else null,
+                    modifier   = Modifier.weight(1f),
+                )
+                IconButton(onClick = onEdit, modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Default.Edit, "ویرایش", tint = colors.muted, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Meta chips row
+            Row(
+                modifier = Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Date
+                MetaChip(Icons.Default.CalendarMonth, task.dueDate, colors.gold)
+                // Time
+                task.dueTime?.let { MetaChip(Icons.Default.Schedule, it, colors.muted) }
+                // Reminder
+                if (task.hasReminder) {
+                    MetaChip(Icons.Default.Notifications, task.reminderTime ?: "یادآور", colors.accent1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetaChip(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, color: Color) {
+    Row(
+        modifier = Modifier.clip(HamsafarShape.full).background(color.copy(0.12f)).padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(12.dp))
+        Text(text, color = color, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
 }

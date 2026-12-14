@@ -1,38 +1,34 @@
 package app.hamsafar.android.feature.settings
 
-import app.hamsafar.android.core.designsystem.HamsafarScaffold
-import app.hamsafar.android.core.designsystem.HamsafarScrollableContent
-import app.hamsafar.android.core.designsystem.HamsafarSectionHeader
-import app.hamsafar.android.core.designsystem.HamsafarShape
-import app.hamsafar.android.core.designsystem.HamsafarText
-import app.hamsafar.android.core.designsystem.HamsafarDivider
-import app.hamsafar.android.core.designsystem.HamsafarPageHeader
-import app.hamsafar.android.core.designsystem.HamsafarSwitch
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Storage
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -41,358 +37,235 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.hamsafar.android.core.designsystem.AnimatedBackground
+import app.hamsafar.android.core.designsystem.AppChip
+import app.hamsafar.android.core.designsystem.GlassCard
+import app.hamsafar.android.core.designsystem.HamsafarAppTheme
+import app.hamsafar.android.core.designsystem.HamsafarShape
+import app.hamsafar.android.core.designsystem.HamsafarThemeManager
+import app.hamsafar.android.core.designsystem.IconTile
+import app.hamsafar.android.core.designsystem.LocalAppColors
 
 /**
- * Settings screen
+ * Settings screen (Section 3.7 / reference image 153904).
+ * Three identity cards, then concise setting rows, then a version footer.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onNavigateToTheme: () -> Unit = {},
+    themeManager: HamsafarThemeManager? = null,
 ) {
-    var darkTheme by remember { mutableStateOf(true) }
-    var notificationsEnabled by remember { mutableStateOf(true) }
-    var autoSync by remember { mutableStateOf(true) }
-    var language by remember { mutableStateOf("فارسی") }
-    val storageUsed by remember { mutableStateOf("۲.۳ گیگابایت از ۵ گیگابایت") }
+    val colors = LocalAppColors.current
+    val context = LocalContext.current
+    var smartEnabled by remember { mutableStateOf(true) }
 
-    HamsafarScaffold(
-        title = "تنظیمات",
-        leadingIcon = Icons.Default.ArrowBack,
-        onLeadingClick = onBack
-    ) { innerPadding ->
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
+    AnimatedBackground {
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         ) {
-            HamsafarScrollableContent(
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                    start = 16.dp,
-                    top = innerPadding.calculateTopPadding() + 8.dp,
-                    end = 16.dp,
-                    bottom = 16.dp
-                )
+            // ── Top bar ────────────────────────────────────────────────
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Profile section
-                ProfileSection()
-
-                app.hamsafar.android.core.designsystem.HamsafarDivider()
-
-                // Appearance
-                AppearanceSection(
-                    darkTheme = darkTheme,
-                    onDarkThemeChange = { darkTheme = it },
-                    language = language,
-                    onLanguageChange = { language = it }
-                )
-
-                app.hamsafar.android.core.designsystem.HamsafarDivider()
-
-                // Notifications
-                NotificationsSection(
-                    notificationsEnabled = notificationsEnabled,
-                    onNotificationsChange = { notificationsEnabled = it },
-                    autoSync = autoSync,
-                    onAutoSyncChange = { autoSync = it }
-                )
-
-                app.hamsafar.android.core.designsystem.HamsafarDivider()
-
-                // Storage
-                StorageSection(storageUsed = storageUsed)
-
-                app.hamsafar.android.core.designsystem.HamsafarDivider()
-
-                // Security
-                SecuritySection()
-
-                app.hamsafar.android.core.designsystem.HamsafarDivider()
-
-                // Danger zone
-                DangerZoneSection()
-            }
-        }
-    }
-}
-
-@Composable
-fun ProfileSection() {
-    app.hamsafar.android.core.designsystem.HamsafarPageHeader(
-        title = "پروفایل"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        app.hamsafar.android.core.designsystem.HamsafarDrawerHeader(
-            userName = "کاربر هم‌سفر",
-            userEmail = "user@hamsafar.app",
-            avatarInitials = "کس"
-        )
-    }
-}
-
-@Composable
-fun AppearanceSection(
-    darkTheme: Boolean,
-    onDarkThemeChange: (Boolean) -> Unit,
-    language: String,
-    onLanguageChange: (String) -> Unit
-) {
-    app.hamsafar.android.core.designsystem.HamsafarSectionHeader(
-        title = "نمایش"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        Column {
-            SettingRow(
-                icon = Icons.Default.Palette,
-                title = "تم تاریک",
-                description = "استفاده از تم تاریک در کل برنامه",
-                trailingContent = {
-                    HamsafarSwitch(
-                        checked = darkTheme,
-                        onCheckedChange = onDarkThemeChange
-                    )
+                Spacer(Modifier.width(46.dp))
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("تنظیمات", color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("مدیریت حساب و ترجیحات", color = colors.muted, fontSize = 12.sp)
                 }
-            )
-            app.hamsafar.android.core.designsystem.HamsafarDivider()
-            SettingRow(
-                icon = Icons.Default.Language,
-                title = "زبان",
-                description = "زبان رابط کاربری",
-                trailingContent = {
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = language,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            )
-        }
-    }
-}
-
-@Composable
-fun NotificationsSection(
-    notificationsEnabled: Boolean,
-    onNotificationsChange: (Boolean) -> Unit,
-    autoSync: Boolean,
-    onAutoSyncChange: (Boolean) -> Unit
-) {
-    app.hamsafar.android.core.designsystem.HamsafarSectionHeader(
-        title = "اعلان‌ها و همگام‌سازی"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        Column {
-            SettingRow(
-                icon = Icons.Default.Notifications,
-                title = "اعلان‌ها",
-                description = "دریافت اعلان‌های برنامه",
-                trailingContent = {
-                    HamsafarSwitch(
-                        checked = notificationsEnabled,
-                        onCheckedChange = onNotificationsChange
-                    )
-                }
-            )
-            app.hamsafar.android.core.designsystem.HamsafarDivider()
-            SettingRow(
-                icon = Icons.Default.Settings,
-                title = "همگام‌سازی خودکار",
-                description = "همگام‌سازی داده‌ها در پس‌زمینه",
-                trailingContent = {
-                    HamsafarSwitch(
-                        checked = autoSync,
-                        onCheckedChange = onAutoSyncChange
-                    )
-                }
-            )
-        }
-    }
-}
-
-@Composable
-fun StorageSection(storageUsed: String) {
-    app.hamsafar.android.core.designsystem.HamsafarSectionHeader(
-        title = "فضای ذخیره‌سازی"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        Column {
-            SettingRow(
-                icon = Icons.Default.Storage,
-                title = "مصرف حافظه",
-                description = storageUsed,
-                trailingContent = {
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = "۷۰٪",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
-                        )
-                    )
-                }
-            )
-            app.hamsafar.android.core.designsystem.HamsafarDivider()
-            // Progress bar
-            androidx.compose.foundation.layout.Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-                    .height(8.dp)
-            ) {
-                androidx.compose.foundation.layout.Box(
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.7f)
-                        .height(8.dp)
-                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
+                        .size(46.dp)
+                        .clip(HamsafarShape.full)
+                        .background(colors.card)
+                        .clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Menu, contentDescription = "بستن", tint = colors.ink, modifier = Modifier.size(22.dp))
+                }
+            }
+
+            // ── Identity cards ─────────────────────────────────────────
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                InfoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = Icons.Default.Shield,
+                    color = colors.gold,
+                    label = "کاربر همسفر",
+                    value = "نام کاربر",
+                )
+                InfoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = Icons.Default.Phone,
+                    color = Color(0xFF60A5FA),
+                    label = "دستگاه",
+                    value = "Android",
+                )
+                InfoCard(
+                    modifier = Modifier.weight(1f),
+                    icon = Icons.Default.Person,
+                    color = Color(0xFF2DD4BF),
+                    label = "حساب",
+                    value = "شخصی",
                 )
             }
-            app.hamsafar.android.core.designsystem.HamsafarDivider()
-            SettingRow(
-                icon = Icons.Default.DeleteForever,
-                title = "پاک کردن کش",
-                description = "حذف فایل‌های موقت برنامه",
-                trailingContent = {
-                    androidx.compose.material3.TextButton(
-                        onClick = { /* clear cache */ },
-                        enabled = false
-                    ) {
-                        Text("پاک کردن")
-                    }
-                }
-            )
-        }
-    }
-}
 
-@Composable
-fun SecuritySection() {
-    app.hamsafar.android.core.designsystem.HamsafarSectionHeader(
-        title = "امنیت و حریم خصوصی"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        Column {
-            SettingRow(
-                icon = Icons.Default.Lock,
-                title = "قفل برنامه",
-                description = "حفاظت از برنامه با اثر انگشت یا رمز",
-                trailingContent = {
-                    androidx.compose.material3.TextButton(onClick = { }, enabled = false) {
-                        Text("تنظیم")
-                    }
-                }
-            )
-            app.hamsafar.android.core.designsystem.HamsafarDivider()
-            SettingRow(
-                icon = Icons.Default.Person,
-                title = "مدیریت داده‌ها",
-                description = "صادرات، حذف یا خروج از حساب",
-                trailingContent = {
-                    androidx.compose.material3.TextButton(onClick = { }, enabled = false) {
-                        Text("مدیریت")
-                    }
-                }
-            )
-        }
-    }
-}
+            Spacer(Modifier.height(10.dp))
 
-@Composable
-fun DangerZoneSection() {
-    app.hamsafar.android.core.designsystem.HamsafarSectionHeader(
-        title = "منطقه خطرناک"
-    )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = app.hamsafar.android.core.designsystem.HamsafarShape.large
-    ) {
-        Column {
-            SettingRow(
-                icon = Icons.Default.DeleteForever,
-                title = "حذف حساب کاربری",
-                description = "حذف دائمی تمام داده‌ها و حساب",
-                isDestructive = true,
-                trailingContent = {
-                    app.hamsafar.android.core.designsystem.HamsafarTextButton(
-                        onClick = { },
-                        enabled = false
-                    ) {
-                        app.hamsafar.android.core.designsystem.HamsafarText(
-                            text = "حذف حساب",
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                color = MaterialTheme.colorScheme.error
-                            )
+            // ── Setting rows ───────────────────────────────────────────
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SettingRow(
+                    icon = Icons.Default.AutoAwesome,
+                    iconColor = Color(0xFF2DD4BF),
+                    title = "هوش شخصی‌سازی‌شده",
+                    subtitle = "مدیریت حافظه و ترجیحات",
+                    stateChip = {
+                        AppChip(
+                            text = if (smartEnabled) "فعال" else "غیرفعال",
+                            color = Color(0xFF2DD4BF),
+                            selected = smartEnabled,
                         )
-                    }
-                }
+                    },
+                    onClick = { smartEnabled = !smartEnabled },
+                )
+
+                SettingRow(
+                    icon = Icons.Default.Palette,
+                    iconColor = Color(0xFF8B7CF6),
+                    title = "تم اپلیکیشن",
+                    subtitle = "انتخاب رنگ و ظاهر همسفر",
+                    stateChip = {
+                        AppChip(
+                            text = themeName(themeManager?.current),
+                            color = Color(0xFF8B7CF6),
+                            selected = false,
+                        )
+                    },
+                    onClick = onNavigateToTheme,
+                )
+
+                SettingRow(
+                    icon = Icons.Default.Shield,
+                    iconColor = Color(0xFF60A5FA),
+                    title = "دسترسی‌ها",
+                    subtitle = "مجوزهای اعلان و تقویم کوکل",
+                    stateChip = null,
+                    onClick = {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        )
+                        context.startActivity(intent)
+                    },
+                )
+
+                SettingRow(
+                    icon = Icons.Default.Speed,
+                    iconColor = colors.gold,
+                    title = "میزان استفاده از موبایل",
+                    subtitle = "این قابلیت در نسخه بعد اضافه می‌شود",
+                    stateChip = { AppChip(text = "به‌زودی", color = colors.gold, selected = true) },
+                    onClick = { },
+                )
+            }
+
+            // ── Footer ─────────────────────────────────────────────────
+            Spacer(Modifier.height(28.dp))
+            Text(
+                text = "همسفر • نسخه ۰.۱.۰",
+                color = colors.muted,
+                fontSize = 12.sp,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center,
             )
+            Spacer(Modifier.height(28.dp))
         }
     }
 }
 
 @Composable
-fun SettingRow(
+private fun InfoCard(
+    modifier: Modifier = Modifier,
     icon: ImageVector,
-    title: String,
-    description: String,
-    trailingContent: @Composable () -> Unit,
-    isDestructive: Boolean = false,
-    modifier: Modifier = Modifier
+    color: Color,
+    label: String,
+    value: String,
 ) {
-    val textColor = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val colors = LocalAppColors.current
+    GlassCard(modifier = modifier.height(104.dp), cornerRadius = 20.dp, glowColor = color) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            IconTile(color, size = 36.dp, cornerRadius = 11.dp) {
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            Text(label, color = colors.muted, fontSize = 11.sp)
+            Text(value, color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(Color.Transparent, RoundedCornerShape(12.dp))
-            .padding(vertical = 4.dp)
+@Composable
+private fun SettingRow(
+    icon: ImageVector,
+    iconColor: Color,
+    title: String,
+    subtitle: String,
+    stateChip: (@Composable () -> Unit)?,
+    onClick: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    GlassCard(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        cornerRadius = 20.dp,
+        glowColor = iconColor,
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(24.dp)
-                )
-                Column {
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = textColor
-                    )
-                    app.hamsafar.android.core.designsystem.HamsafarText(
-                        text = description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            IconTile(iconColor, size = 44.dp, cornerRadius = 14.dp) {
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
             }
-            trailingContent()
+            Column(Modifier.weight(1f)) {
+                Text(title, color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = colors.muted, fontSize = 12.sp)
+            }
+            if (stateChip != null) {
+                stateChip()
+            } else {
+                Icon(
+                    Icons.Default.KeyboardArrowLeft,
+                    contentDescription = null,
+                    tint = colors.muted,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
     }
+}
+
+/** Held chip slot so rows can render either a chip or a chevron. */
+private fun themeName(theme: HamsafarAppTheme?): String = when (theme) {
+    HamsafarAppTheme.SUNSET_PURPLE -> "غروب بنفش"
+    HamsafarAppTheme.TEAL_BLUE -> "آبی فیروزه‌ای"
+    else -> "شب فیروزه‌ای"
 }
