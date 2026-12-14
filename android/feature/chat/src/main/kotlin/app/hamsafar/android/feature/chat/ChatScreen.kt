@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import app.hamsafar.android.core.designsystem.AnimatedBackground
 import app.hamsafar.android.core.designsystem.AppChip
 import app.hamsafar.android.core.designsystem.GlassCard
@@ -475,8 +477,16 @@ fun ChatScreen(
         voiceTranscript = ""
         voiceError = null
         voiceExpectedAssistantId = null
-        voiceState = VoiceModeState.IDLE
-        startVoiceListening()
+        voiceState = VoiceModeState.READY_FOR_NEXT_TURN
+    }
+
+    fun openTtsSettings() {
+        val ttsIntent = Intent("com.android.settings.TTS_SETTINGS")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val fallback = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(ttsIntent) }
+            .onFailure { runCatching { context.startActivity(fallback) } }
     }
 
     fun stopVoiceListening() {
@@ -867,6 +877,7 @@ fun ChatScreen(
                 onStopListening = { stopVoiceListening() },
                 onStopSpeaking = { stopSpeaking() },
                 onReplay = { replayReply() },
+                onOpenTtsSettings = { openTtsSettings() },
                 onEnd = { endVoiceMode() },
             )
         }

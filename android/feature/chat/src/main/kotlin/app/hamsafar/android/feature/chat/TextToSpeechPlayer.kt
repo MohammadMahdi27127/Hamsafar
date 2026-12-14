@@ -1,6 +1,7 @@
 package app.hamsafar.android.feature.chat
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -60,6 +61,10 @@ internal object MarkdownSpeech {
 class PersianTextToSpeech(private val context: Context) {
 
     var onReady: (Boolean) -> Unit = {}
+        set(value) {
+            field = value
+            persianAvailable?.let(value)
+        }
     var onDone: () -> Unit = {}
     var onError: (() -> Unit) = {}
 
@@ -68,30 +73,79 @@ class PersianTextToSpeech(private val context: Context) {
     private var lastUtteranceId: String? = null
     private var released = false
 
+    private var candidates: List<String?> = emptyList()
+    private var candidateIndex = 0
+    private var generation = 0
+
     var persianAvailable: Boolean? = null
+        private set
+
+    /** Engine package that answered in Persian, or null while undecided. */
+    var enginePackage: String? = null
         private set
 
     init {
         startEngine()
     }
 
+    /**
+     * Persian voice data is not part of every installed engine (Google TTS
+     * ships it without fa-IR). Try the system default first, then every
+     * installed TTS engine, and keep the first one that reports fa support.
+     */
     private fun startEngine() {
-        val created = TextToSpeech(context.applicationContext) { status -> handleInit(status) }
-        engine = created
-        pendingInitStatus?.let { handleInit(it) }
+        candidates = buildCandidates()
+        candidateIndex = 0
+        tryNextEngine()
+    }
+
+    private fun buildCandidates(): List<String?> {
+        val result = mutableListOf<String?>(null)
+        val services = runCatching {
+            context.packageManager.queryIntentServices(
+                Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE),
+                0,
+            )
+        }.getOrDefault(emptyList())
+        services.mapNotNull { it.serviceInfo?.packageName }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .forEach { result += it }
+        android.util.Log.i("HamsafarTts", "candidates=$result")
+        return result
+    }
+
+    private fun tryNextEngine() {
+        if (released) return
+        if (candidateIndex >= candidates.size) {
+            persianAvailable = false
+            onReady(false)
+            return
+        }
+        val name = candidates[candidateIndex]
+        generation++
+        val attempt = generation
+        engine = TextToSpeech(
+            context.applicationContext,
+            { status -> if (attempt == generation) handleInit(status) },
+            name,
+        )
+        pendingInitStatus?.let {
+            pendingInitStatus = null
+            handleInit(it)
+        }
     }
 
     private fun handleInit(status: Int) {
+        android.util.Log.i("HamsafarTts", "init engine=${candidates.getOrNull(candidateIndex)} status=$status")
         if (engine == null) {
             pendingInitStatus = status
             return
         }
         if (status != TextToSpeech.SUCCESS) {
-            persianAvailable = false
-            onReady(false)
+            discardAndTryNext()
             return
         }
-        applyPersianLanguage()
         engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
 
@@ -108,15 +162,57 @@ class PersianTextToSpeech(private val context: Context) {
                 onError()
             }
         })
-        onReady(persianAvailable == true)
+        if (applyPersianLanguage()) {
+            enginePackage = candidates[candidateIndex]
+            onReady(true)
+        } else {
+            discardAndTryNext()
+        }
     }
 
-    private fun applyPersianLanguage() {
-        val tts = engine ?: return
-        val result = runCatching { tts.setLanguage(Locale("fa", "IR")) }
-            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-        persianAvailable = result >= TextToSpeech.LANG_AVAILABLE
+    private fun discardAndTryNext() {
+        val old = engine
+        engine = null
+        runCatching { old?.shutdown() }
+        candidateIndex++
+        tryNextEngine()
+    }
+
+    private fun applyPersianLanguage(): Boolean {
+        val tts = engine ?: return false
+        val locales = listOf(
+            Locale("fa", "IR"),
+            Locale("fa"),
+            Locale.forLanguageTag("fa-IR"),
+        )
+        var chosen: Locale? = null
+        var lastResult = TextToSpeech.LANG_NOT_SUPPORTED
+        for (locale in locales) {
+            val result = runCatching { tts.setLanguage(locale) }
+                .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            lastResult = result
+            if (result >= TextToSpeech.LANG_AVAILABLE) {
+                chosen = locale
+                break
+            }
+        }
+        if (chosen == null) {
+            android.util.Log.w("HamsafarTts", "no fa on ${candidates.getOrNull(candidateIndex)} last=$lastResult")
+            persianAvailable = false
+            return lastResult >= TextToSpeech.LANG_AVAILABLE
+        }
+        runCatching {
+            tts.voices
+                ?.firstOrNull {
+                    it.locale.language.equals("fa", ignoreCase = true) &&
+                        !it.isNetworkConnectionRequired
+                }
+                ?.let { voice -> tts.voice = voice }
+        }
+        persianAvailable = true
+        android.util.Log.i("HamsafarTts", "fa ok on ${candidates.getOrNull(candidateIndex)}")
         runCatching { tts.setSpeechRate(0.95f) }
+        return true
     }
 
     /** Speaks cleaned text. Returns false when Persian TTS is unavailable. */

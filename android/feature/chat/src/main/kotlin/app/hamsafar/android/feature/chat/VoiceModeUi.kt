@@ -68,6 +68,7 @@ internal fun VoiceModeOverlay(
     onStopListening: () -> Unit,
     onStopSpeaking: () -> Unit,
     onReplay: () -> Unit,
+    onOpenTtsSettings: () -> Unit,
     onEnd: () -> Unit,
 ) {
     val colors = LocalAppColors.current
@@ -119,11 +120,14 @@ internal fun VoiceModeOverlay(
                 if (ttsAvailable == false) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "پخش صوتی فارسی روی این دستگاه نصب نیست؛ پاسخ به‌صورت متن نمایش داده می‌شود.",
+                        "پخش صوتی فارسی روی این دستگاه نصب نیست. یک موتور گفتار فارسی (مثل eSpeak) نصب کنید؛ پاسخ فعلاً متنی نمایش داده می‌شود.",
                         color = colors.muted,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center,
                     )
+                    TextButton(onClick = onOpenTtsSettings) {
+                        Text("نصب/تنظیم موتور صوتی", color = colors.accent1, fontSize = 13.sp)
+                    }
                 }
                 if (errorMessage != null) {
                     Spacer(Modifier.height(8.dp))
