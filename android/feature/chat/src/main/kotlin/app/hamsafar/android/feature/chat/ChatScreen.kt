@@ -33,6 +33,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
@@ -75,6 +78,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ThumbDown
@@ -107,6 +111,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -176,6 +181,8 @@ fun ChatScreen(
     onConversationIdChanged: (String?) -> Unit = {},
     onNewChat: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
+    workspaceMode: ChatWorkspaceMode = ChatWorkspaceMode.CHAT,
+    onWorkspaceModeChange: ((ChatWorkspaceMode) -> Unit)? = null,
 ) {
     val context         = LocalContext.current
     val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -695,7 +702,16 @@ fun ChatScreen(
             // Top bar
             ChatTopBar(
                 isSending = state.isSending,
-                subtitle = if (conversationType == ConversationType.PLANNER) "دستیار برنامه‌ریزی" else "دستیار هوشمند شخصی",
+                workspaceMode = workspaceMode,
+                onWorkspaceModeChange = { mode ->
+                    if (mode == ChatWorkspaceMode.SEARCH) {
+                        scope.launch {
+                            snackbarState.showSnackbar("جستجو هنوز فعال نشده است.")
+                        }
+                    } else {
+                        onWorkspaceModeChange?.invoke(mode)
+                    }
+                },
                 onMenuClick = onNavigateToSettings,
                 onNewChat = onNewChat?.let { callback -> { beginNewChat(); callback() } },
                 onOpenHistory = onOpenHistory,
@@ -889,7 +905,8 @@ fun ChatScreen(
 @Composable
 private fun ChatTopBar(
     isSending: Boolean,
-    subtitle: String,
+    workspaceMode: ChatWorkspaceMode,
+    onWorkspaceModeChange: (ChatWorkspaceMode) -> Unit,
     onMenuClick: () -> Unit,
     onNewChat: (() -> Unit)?,
     onOpenHistory: (() -> Unit)?,
@@ -913,21 +930,89 @@ private fun ChatTopBar(
             }
         }
         Spacer(Modifier.weight(1f))
-
-        // Centre: avatar + title
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            HamsafarAvatarSmall(size = 36.dp)
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("هم‌سفر", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text(subtitle, color = colors.muted, fontSize = 11.sp)
-            }
-        }
-
+        WorkspaceModeSelector(
+            mode = workspaceMode,
+            onModeChange = onWorkspaceModeChange,
+        )
         Spacer(Modifier.weight(1f))
         // Menu button (right in RTL = displayed on right)
         CircleButton(onClick = onMenuClick) {
             Icon(Icons.Default.Menu, "منو", tint = colors.ink, modifier = Modifier.size(20.dp))
         }
+    }
+}
+
+/**
+ * Compact three-icon mode selector shared by every conversation context:
+ * Planner, reserved Search, and General Chat. Exactly one mode is active;
+ * Search stays visibly reserved until it is implemented.
+ */
+@Composable
+private fun WorkspaceModeSelector(
+    mode: ChatWorkspaceMode,
+    onModeChange: (ChatWorkspaceMode) -> Unit,
+) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier
+            .clip(HamsafarShape.full)
+            .background(colors.card.copy(alpha = 0.55f))
+            .border(1.dp, colors.line.copy(alpha = 0.6f), HamsafarShape.full)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        WorkspaceModeButton(
+            icon = Icons.Default.CalendarMonth,
+            entry = ChatWorkspaceMode.PLANNER,
+            selected = mode == ChatWorkspaceMode.PLANNER,
+            onModeChange = onModeChange,
+        )
+        WorkspaceModeButton(
+            icon = Icons.Default.Search,
+            entry = ChatWorkspaceMode.SEARCH,
+            selected = mode == ChatWorkspaceMode.SEARCH,
+            onModeChange = onModeChange,
+            dimmed = true,
+        )
+        WorkspaceModeButton(
+            icon = Icons.Default.ChatBubble,
+            entry = ChatWorkspaceMode.CHAT,
+            selected = mode == ChatWorkspaceMode.CHAT,
+            onModeChange = onModeChange,
+        )
+    }
+}
+
+@Composable
+private fun WorkspaceModeButton(
+    icon: ImageVector,
+    entry: ChatWorkspaceMode,
+    selected: Boolean,
+    onModeChange: (ChatWorkspaceMode) -> Unit,
+    dimmed: Boolean = false,
+) {
+    val colors = LocalAppColors.current
+    val tint = when {
+        selected -> colors.buttonText
+        dimmed -> colors.muted.copy(alpha = 0.55f)
+        else -> colors.ink
+    }
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(HamsafarShape.full)
+            .then(
+                if (selected) {
+                    Modifier.background(Brush.linearGradient(listOf(colors.accent1, colors.accent2)))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable { onModeChange(entry) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, entry.contentDescription, tint = tint, modifier = Modifier.size(18.dp))
     }
 }
 

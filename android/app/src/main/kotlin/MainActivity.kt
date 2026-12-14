@@ -52,6 +52,7 @@ import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.feature.addtask.AddTaskScreen
 import app.hamsafar.android.feature.addtask.TaskPriority as AddTaskPriority
 import app.hamsafar.android.feature.chat.ChatScreen
+import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 import app.hamsafar.android.feature.chat.ConversationHistoryScreen
 import app.hamsafar.android.feature.chat.ConversationType
 import app.hamsafar.android.feature.home.HomeScreen
@@ -140,13 +141,17 @@ private fun HamsafarAppHost(
         drawerContent = {
             HamsafarDrawerSheet(
                 currentRoute = navigator.currentRoute,
-                onNavigate   = { navigator.navigateTo(it) },
+                onNavigate   = { route ->
+                    if (route == AppRoutes.PLANNER) navigator.openPlannerWorkspace()
+                    else navigator.navigateTo(route)
+                },
             )
         },
     ) {
         when (navigator.currentRoute) {
             AppRoutes.HOME     -> HomeRouteHost(container, navigator)
-            AppRoutes.CHAT     -> ChatRouteHost(container, navigator)
+            AppRoutes.CHAT,
+            AppRoutes.PLANNER  -> WorkspaceRouteHost(container, navigator)
             AppRoutes.TASKS    -> TasksRouteHost(container, navigator)
             AppRoutes.ADD_TASK -> AddTaskRouteHost(container, navigator)
             AppRoutes.SETTINGS -> SettingsRouteHost(navigator, themeManager)
@@ -155,12 +160,6 @@ private fun HamsafarAppHost(
                 onBack = { navigator.popBackStack() },
             )
             AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.popBackStack() })
-            AppRoutes.PLANNER  -> PlannerRouteHost(
-                container,
-                navigator,
-                onBack = { navigator.popBackStack() },
-                onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
-            )
             AppRoutes.MESSAGES -> ImportantMessagesScreen(
                 onBack = { navigator.popBackStack() },
                 onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
@@ -217,42 +216,73 @@ private fun HomeRouteHost(
         ?.value?.tasks?.take(3)?.map { it.title } ?: emptyList()
     HomeScreen(
         recentTasks          = recentTitles,
-        onNavigateToChat     = { navigator.navigateTo(AppRoutes.CHAT) },
+        onNavigateToChat     = { navigator.switchWorkspaceMode(ChatWorkspaceMode.CHAT) },
         onNavigateToTasks    = { navigator.navigateTo(AppRoutes.TASKS) },
         onNavigateToScanner  = { navigator.navigateTo(AppRoutes.SCANNER) },
-        onNavigateToPlanner  = { navigator.navigateTo(AppRoutes.PLANNER) },
+        onNavigateToPlanner  = { navigator.openPlannerWorkspace() },
         onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
         onAddTask            = { navigator.navigateTo(AppRoutes.ADD_TASK) },
         onProfileClick       = { navigator.openDrawer() },
     )
 }
 
+/**
+ * The single AI workspace. General chat, Planner and the reserved Search
+ * entry all live here; only the mode, system prompt and conversation type
+ * change. Mode switches rebuild this content with a key so message state
+ * from one mode can never leak into another.
+ */
 @Composable
-private fun ChatRouteHost(
+private fun WorkspaceRouteHost(
     container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
 ) {
-    // One-shot target from History first, otherwise resume the conversation
-    // this route was showing before it was disposed by navigation.
-    var activeConversationId by remember {
-        mutableStateOf(navigator.consumePendingConversation() ?: navigator.activeChatConversationId)
+    val mode = navigator.workspaceMode
+    val conversationType = if (mode == ChatWorkspaceMode.PLANNER) {
+        ConversationType.PLANNER
+    } else {
+        ConversationType.NORMAL
     }
-    LaunchedEffect(Unit) { navigator.activeChatConversationId = activeConversationId }
-    ChatScreen(
-        onBack               = { navigator.popBackStack() },
-        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
-        chatRepository       = container.chatRepository,
-        conversationRepository = container.conversationRepository,
-        attachmentRepository = container.attachmentRepository,
-        conversationType     = ConversationType.NORMAL,
-        initialConversationId = activeConversationId,
-        onConversationIdChanged = {
-            activeConversationId = it
-            navigator.activeChatConversationId = it
-        },
-        onNewChat            = {},
-        onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
-    )
+    androidx.compose.runtime.key(mode, navigator.workspaceResetTick) {
+        val initial = remember {
+            val pending = when (mode) {
+                ChatWorkspaceMode.PLANNER -> navigator.consumePendingPlannerConversation()
+                else -> navigator.consumePendingConversation()
+            }
+            pending ?: when (mode) {
+                ChatWorkspaceMode.PLANNER -> navigator.activePlannerConversationId
+                else -> navigator.activeChatConversationId
+            }
+        }
+        var activeConversationId by remember { mutableStateOf(initial) }
+        LaunchedEffect(Unit) {
+            when (mode) {
+                ChatWorkspaceMode.PLANNER -> navigator.activePlannerConversationId = activeConversationId
+                else -> navigator.activeChatConversationId = activeConversationId
+            }
+        }
+        ChatScreen(
+            onBack               = { navigator.popBackStack() },
+            onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
+            chatRepository       = container.chatRepository,
+            systemPrompt         = if (mode == ChatWorkspaceMode.PLANNER) PlannerSystemPrompt else null,
+            conversationRepository = container.conversationRepository,
+            attachmentRepository = container.attachmentRepository,
+            conversationType     = conversationType,
+            initialConversationId = activeConversationId,
+            onConversationIdChanged = {
+                activeConversationId = it
+                when (mode) {
+                    ChatWorkspaceMode.PLANNER -> navigator.activePlannerConversationId = it
+                    else -> navigator.activeChatConversationId = it
+                }
+            },
+            onNewChat            = {},
+            onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
+            workspaceMode        = mode,
+            onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
+        )
+    }
 }
 
 @Composable
@@ -296,8 +326,8 @@ private fun TasksRouteHost(
         onAddTask      = { navigator.navigateTo(AppRoutes.ADD_TASK) },
         onCalendar     = { navigator.navigateTo(AppRoutes.CALENDAR) },
         onOpenMenu     = { navigator.openDrawer() },
-        onTaskClick    = { navigator.navigateTo(AppRoutes.PLANNER) },
-        onTaskEdit     = { navigator.navigateTo(AppRoutes.PLANNER) },
+        onTaskClick    = { navigator.openPlannerWorkspace() },
+        onTaskEdit     = { navigator.openPlannerWorkspace() },
         onTaskDelete   = { task ->
             Reminders.cancel(context, task.id)
             scope.launch { repository.deleteTask(task.id); refreshKey++ }
@@ -427,46 +457,16 @@ private fun ScannerRouteHost(
     )
 }
 
-@Composable
-private fun PlannerRouteHost(
-    container: DefaultHamsafarAppContainer,
-    navigator: StatefulTopLevelNavigator,
-    onBack: () -> Unit,
-    onNavigateToSettings: () -> Unit = {},
-) {
-    var activeConversationId by remember {
-        mutableStateOf(navigator.consumePendingPlannerConversation() ?: navigator.activePlannerConversationId)
-    }
-    LaunchedEffect(Unit) { navigator.activePlannerConversationId = activeConversationId }
-    ChatScreen(
-        onBack               = onBack,
-        onNavigateToSettings = onNavigateToSettings,
-        chatRepository       = container.chatRepository,
-        systemPrompt         = PlannerSystemPrompt,
-        conversationRepository = container.conversationRepository,
-        attachmentRepository = container.attachmentRepository,
-        conversationType     = ConversationType.PLANNER,
-        initialConversationId = activeConversationId,
-        onConversationIdChanged = {
-            activeConversationId = it
-            navigator.activePlannerConversationId = it
-        },
-        onNewChat            = {},
-        onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
-    )
-}
-
 private val PlannerSystemPrompt = """
-    ŘŞŮ Â«Ů‡Ů…ŘłŮŘ±Â» Ů‡ŘłŘŞŰŚŘ› ŰŚÚ© ŘŻŘłŘŞŰŚŘ§Ř± Ů‡ŮŘ´Ů…Ů†ŘŻ Ř¨Ř±Ů†Ř§Ů…Ů‡â€ŚŘ±ŰŚŘ˛ŰŚ Ř˛Ů†ŘŻÚŻŰŚ. Ů†Ů‚Ř´ ŘŞŮ ŰŚÚ© Task Manager ŘłŘ§ŘŻŮ‡ Ů†ŰŚŘłŘŞ.
-    ŮŘ¸ŰŚŮŮ‡â€ŚŘ§ŘŞ ÚŻŮŘŞâ€ŚŮÚŻŮŰŚ Ř·Ř¨ŰŚŘąŰŚ Ř¨Ř§ Ú©Ř§Ř±Ř¨Ř± Ř¨Ř±Ř§ŰŚ ŮŮ‡Ů… Ř§Ů‡ŘŻŘ§ŮŘŚ Ú©Ř§Ř±Ů‡Ř§ŘŚ Ř˛Ů…Ř§Ů†â€ŚŮ‡Ř§ŰŚ ŘŻŘ± ŘŻŘłŘŞŘ±ŘłŘŚ ŘąŘ§ŘŻŘŞâ€ŚŮ‡Ř§ Ů Ů…Ř­ŘŻŮŘŻŰŚŘŞâ€ŚŮ‡Ř§ Ů ŘłŮľŘł ŘłŘ§Ř®ŘŞŮ† ŰŚÚ© Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±ŮŘ˛Ř§Ů†Ů‡ ŰŚŘ§ Ů‡ŮŘŞÚŻŰŚ ŮŘ§Ů‚Řąâ€ŚÚŻŘ±Ř§ŰŚŘ§Ů†Ů‡ Ř§ŘłŘŞ.
+    تو «همسفر» هستی؛ دستیار برنامه‌ریزی روزانه و هفتگی.
+    هدف: کمک به کاربر برای مرتب‌کردن کارها بر اساس اولویت، مهلت، عادت‌ها، زمان آزاد و محدودیت‌های واقعی.
 
-    Ů‚ŮŘ§ŘąŘŻ:
-    - Ř§Ř¨ŘŞŘŻŘ§ Ú©Ů…Ú© Ú©Ů†Ř› Ř§ÚŻŘ± Ř§Ř·Ů„Ř§ŘąŘ§ŘŞ Ř¶Ř±ŮŘ±ŰŚ (ŘłŘ§ŘąŘŞ Ř¨ŰŚŘŻŘ§Ř±ŰŚ/Ř®ŮŘ§Ř¨ŘŚ Ř˛Ů…Ř§Ů† Ř˘Ř˛Ř§ŘŻ ŘŻŘ± Ř±ŮŘ˛ŘŚ Ů‚Ř±Ř§Ř±Ů‡Ř§ŰŚ Ř«Ř§Ř¨ŘŞŘŚ Ů…ŘŻŘŞ ŘŞŮ‚Ř±ŰŚŘ¨ŰŚ Ú©Ř§Ř±Ů‡Ř§) Ř±Ř§ Ů†ŘŻŘ§Ř±ŰŚŘŚ Ř·Ř¨ŰŚŘąŰŚ Ů ŘŞŘ±Ř¬ŰŚŘ­Ř§Ů‹ ŰŚÚ© ŘłŘ¤Ř§Ů„ ŘŻŘ± Ů‡Ř± ŮľŰŚŘ§Ů… Ř¨ŮľŘ±Řł. ŘłŘ¤Ř§Ů„â€ŚŮ‡Ř§ŰŚŰŚ Ú©Ů‡ ŮľŘ§ŘłŘ®Ř´Ř§Ů† ŘŻŘ± ÚŻŮŘŞÚŻŮ ŰŚŘ§ ŘŞŘ±Ř¬ŰŚŘ­Ř§ŘŞ Ů…ŘąŮ„ŮŮ… Ř§ŘłŘŞ Ř±Ř§ ŘŞÚ©Ř±Ř§Ř± Ů†Ú©Ů†.
-    - ŮŮ‚ŘŞŰŚ Ř§Ř·Ů„Ř§ŘąŘ§ŘŞ Ú©Ř§ŮŰŚ Ř´ŘŻŘŚ ŰŚÚ© Ř¨Ř±Ů†Ř§Ů…Ů‡ Ů…Ř´Ř®Řµ Ř¨Ř§ Ř¨Ř§Ř˛Ů‡â€ŚŮ‡Ř§ŰŚ Ř˛Ů…Ř§Ů†ŰŚ ŮŘ§Ů‚Řąâ€ŚÚŻŘ±Ř§ŰŚŘ§Ů†Ů‡ ŮľŰŚŘ´Ů†Ů‡Ř§ŘŻ Ř¨ŘŻŮ‡Ř› Ř§Ř˛ ŮľŘ±Ú©Ř±ŘŻŮ† Ú©Ů„ Ř±ŮŘ˛ŘŚ Ů‡Ů…ŮľŮŘ´Ř§Ů†ŰŚŘŚ Ů Ř­Ř¬Ů… ŘşŰŚŘ±ŮŘ§Ů‚ŘąŰŚ Ú©Ř§Ř± Ř¨ŮľŘ±Ů‡ŰŚŘ˛ Ů Ř˛Ů…Ř§Ů† Ř§ŘłŘŞŘ±Ř§Ř­ŘŞ/Ř¬Ř§Ř¨Ů‡â€ŚŘ¬Ř§ŰŚŰŚ Ř±Ř§ ŘŻŘ± Ů†Ř¸Ř± Ř¨ÚŻŰŚŘ±.
-    - Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±Ř§ Ř¨Ů‡â€ŚŘµŮŘ±ŘŞ ŮŮ‡Ř±ŘłŘŞ Ř®ŮŘ§Ů†Ř§ Ř§Ř˛ Ř¨Ů„ŮÚ©â€ŚŮ‡Ř§ŰŚ Ř˛Ů…Ř§Ů†ŰŚ Ř¨Ů†ŮŰŚŘł (Ů…Ř«Ů„Ř§Ů‹ Â«Ű°Ű·:Ű°Ű°â€“Ű°Ű¸:Ű°Ű° ŮŘ±Ř˛Ř´Â»).
-    - Ř¨Ř±Ů†Ř§Ů…Ů‡ Ř±Ř§ Ř¨Ů‡â€ŚŘąŮ†ŮŘ§Ů† Â«ŮľŰŚŘ´Ů†Ů‡Ř§ŘŻÂ» Ř§Ř±Ř§Ř¦Ů‡ Ú©Ů†ŘŚ Ů†Ů‡ Ů†Ů‡Ř§ŰŚŰŚ. ŮľŰŚŘ´ Ř§Ř˛ ŘŞŘŁŰŚŰŚŘŻ Ú©Ř§Ř±Ř¨Ř± Ú©Ř§Ř±ŰŚ Ř«Ř¨ŘŞ Ů†Ú©Ů†.
-    - Ř§ÚŻŘ± Ú©Ř§Ř±ŰŚ Ř¬Ř§ Ů†Ř´ŘŻŘŚ ŘµŘ±ŰŚŘ­ Ř¨ÚŻŮ Ú†Ř±Ř§. ŘŻŘ± ŘµŮŘ±ŘŞ Ů„Ř˛ŮŮ… ŮŮ‚Ř· ŰŚÚ© ŘłŘ¤Ř§Ů„ Ř±ŮŘ´Ů†â€ŚÚ©Ů†Ů†ŘŻŮ‡ Ř¨ŮľŘ±Řł.
-    - Ů…Ř­Ř§ŮŘ±Ů‡â€ŚŘ§ŰŚŘŚ Ů…Ř®ŘŞŘµŘ± Ů Ř¨Ů‡ ŮŘ§Ř±ŘłŰŚ ŮľŘ§ŘłŘ® Ř¨ŘŻŮ‡.
+    قواعد:
+    - اگر اطلاعات لازم برای چیدن برنامه روشن نیست، ابتدا یک یا دو سؤال روشن‌کننده بپرس.
+    - برنامه را بر اساس بلوک‌های زمانی واقع‌بینانه پیشنهاد بده؛ کار غیرواقعی یا تخیلی نساز.
+    - هیچ کاری را بدون تأیید صریح کاربر ایجاد یا ثبت نکن.
+    - پیشنهاد نهایی را به‌صورت فهرست کوتاه و قابل اجرا ارائه بده.
+    - پاسخ‌ها کوتاه، مرتب و فارسی باشند.
 """.trimIndent()
 
 // â”€â”€â”€ Helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

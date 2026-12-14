@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 
 /** Route constants for the single-activity host in :app. */
 object AppRoutes {
@@ -30,8 +31,14 @@ interface TopLevelNavigator {
     /** Opens an existing normal conversation in the chat route. */
     fun openConversation(conversationId: String)
 
-    /** Opens an existing Planner conversation in the planner route. */
+    /** Opens an existing Planner conversation in the unified workspace. */
     fun openPlannerConversation(conversationId: String)
+
+    /** Opens the unified workspace directly in Planner mode. */
+    fun openPlannerWorkspace()
+
+    /** Switches the unified workspace mode in place. */
+    fun switchWorkspaceMode(mode: ChatWorkspaceMode)
 
     /** Starts a fresh chat (never reuses the previous conversation). */
     fun newChat()
@@ -41,7 +48,7 @@ interface TopLevelNavigator {
 }
 
 class StatefulTopLevelNavigator : TopLevelNavigator {
-    override var currentRoute: String by mutableStateOf(AppRoutes.HOME)
+    override var currentRoute: String by mutableStateOf(AppRoutes.CHAT)
         private set
 
     override var isDrawerOpen: Boolean by mutableStateOf(false)
@@ -58,8 +65,12 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     var pendingPlannerConversationId: String? = null
         private set
 
-    /** Bumped when a new chat is requested while already on the chat route. */
-    var chatResetTick by mutableIntStateOf(0)
+    /** Bumped to rebuild the unified workspace (new chat / mode reset). */
+    var workspaceResetTick by mutableIntStateOf(0)
+        private set
+
+    /** Currently selected mode of the single unified workspace. */
+    var workspaceMode by mutableStateOf(ChatWorkspaceMode.CHAT)
         private set
 
     /**
@@ -89,22 +100,41 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     override fun closeDrawer() { isDrawerOpen = false }
 
     override fun openConversation(conversationId: String) {
+        workspaceMode = ChatWorkspaceMode.CHAT
         pendingConversationId = conversationId
         pendingPlannerConversationId = null
         navigateTo(AppRoutes.CHAT)
     }
 
     override fun openPlannerConversation(conversationId: String) {
+        workspaceMode = ChatWorkspaceMode.PLANNER
         pendingPlannerConversationId = conversationId
         pendingConversationId = null
-        navigateTo(AppRoutes.PLANNER)
+        navigateTo(AppRoutes.CHAT)
+    }
+
+    override fun openPlannerWorkspace() {
+        workspaceMode = ChatWorkspaceMode.PLANNER
+        pendingPlannerConversationId = null
+        pendingConversationId = null
+        navigateTo(AppRoutes.CHAT)
+    }
+
+    override fun switchWorkspaceMode(mode: ChatWorkspaceMode) {
+        if (mode == ChatWorkspaceMode.SEARCH) return
+        workspaceMode = mode
+        if (currentRoute != AppRoutes.CHAT) navigateTo(AppRoutes.CHAT)
     }
 
     override fun newChat() {
         pendingConversationId = null
         pendingPlannerConversationId = null
-        activeChatConversationId = null
-        if (currentRoute == AppRoutes.CHAT) chatResetTick++ else navigateTo(AppRoutes.CHAT)
+        when (workspaceMode) {
+            ChatWorkspaceMode.PLANNER -> activePlannerConversationId = null
+            else -> activeChatConversationId = null
+        }
+        workspaceResetTick++
+        if (currentRoute != AppRoutes.CHAT) navigateTo(AppRoutes.CHAT)
     }
 
     fun consumePendingConversation(): String? {
