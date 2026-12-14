@@ -78,14 +78,14 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     GlassCircleButton(
-                        icon = Icons.Default.TaskAlt,
-                        description = "کارهای من",
-                        onClick = onNavigateToTasks,
-                    )
-                    GlassCircleButton(
                         icon = Icons.Default.Menu,
                         description = "منو",
                         onClick = onProfileClick,
+                    )
+                    GlassCircleButton(
+                        icon = Icons.Default.TaskAlt,
+                        description = "کارهای من",
+                        onClick = onNavigateToTasks,
                     )
                 }
 
@@ -109,7 +109,7 @@ fun HomeScreen(
                 Spacer(Modifier.height(22.dp))
                 Text(
                     text = "صبح بخیر",
-                    color = colors.gold,
+                    color = colors.muted,
                     fontSize = 13.sp,
                     modifier = Modifier.fillMaxWidth(),
                     textAlign = TextAlign.Center,
@@ -132,19 +132,19 @@ fun HomeScreen(
                 ) {
                     HomeStatCard(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Default.TaskAlt,
-                        iconColor = Color(0xFF8B5CF6),
-                        value = "۴",
-                        label = "کار پیش رو",
-                        onClick = onNavigateToTasks,
-                    )
-                    HomeStatCard(
-                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.ChatBubble,
                         iconColor = Color(0xFF2DD4BF),
                         value = "۱۰",
                         label = "پیام مهم",
                         onClick = onNavigateToChat,
+                    )
+                    HomeStatCard(
+                        modifier = Modifier.weight(1f),
+                        icon = Icons.Default.TaskAlt,
+                        iconColor = Color(0xFF8B5CF6),
+                        value = "۴",
+                        label = "کار پیش رو",
+                        onClick = onNavigateToTasks,
                     )
                 }
 
@@ -152,15 +152,15 @@ fun HomeScreen(
                 Spacer(Modifier.height(24.dp))
                 Text(
                     text = "پیشنهاد سریع",
-                    color = Color(0xFFE879A6),
+                    color = colors.muted,
                     fontSize = 13.sp,
                     modifier = Modifier.fillMaxWidth(),
-                    textAlign = TextAlign.End,
+                    textAlign = TextAlign.Start,
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.Start),
                 ) {
                     SuggestionChip("خلاصه پیام‌های امروز", onNavigateToChat)
                     SuggestionChip("کارهای عقب‌افتاده", onNavigateToTasks)
@@ -168,7 +168,7 @@ fun HomeScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.Start),
                 ) {
                     SuggestionChip("پیدا کردن قرارداد", onNavigateToChat)
                     SuggestionChip("برنامه فردا", onNavigateToPlanner)

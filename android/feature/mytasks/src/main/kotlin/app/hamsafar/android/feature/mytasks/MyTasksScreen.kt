@@ -12,6 +12,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -96,6 +98,8 @@ fun MyTasksScreen(
     onTaskEdit: (TaskItem) -> Unit,
     onTaskDelete: (TaskItem) -> Unit,
     onTaskComplete: (TaskItem) -> Unit,
+    onCalendar: () -> Unit = {},
+    onOpenMenu: () -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val done  = tasks.count { it.status == TaskStatus.COMPLETED }
@@ -106,25 +110,22 @@ fun MyTasksScreen(
     AnimatedBackground(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Top bar
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier.size(44.dp).clip(HamsafarShape.full)
-                        .background(colors.card.copy(0.5f)).clickable(onClick = onBack),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Default.ArrowBack, "بازگشت", tint = colors.ink, modifier = Modifier.size(20.dp)) }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    CircleIconButton(Icons.Default.Menu, "منو", onOpenMenu)
+                    CircleIconButton(Icons.Default.CalendarMonth, "تقویم", onCalendar)
+                }
+                Column(
+                    modifier = Modifier.align(Alignment.Center).fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Text("کارهای من", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 24.sp)
                     Text("فهرست کارها و یادآوری‌های تو", color = colors.muted, fontSize = 13.sp)
                 }
-                Box(
-                    modifier = Modifier.size(44.dp).clip(HamsafarShape.full)
-                        .background(colors.card.copy(0.5f)).clickable(onClick = onAddTask),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Default.Add, "افزودن", tint = colors.ink, modifier = Modifier.size(20.dp)) }
             }
 
             // Stats row
@@ -132,22 +133,21 @@ fun MyTasksScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                TaskStatCard("باقی‌مانده", (total - done).toString(), colors.gold, Modifier.weight(1f))
-                TaskStatCard("انجام‌شده",  done.toString(),            colors.accent2, Modifier.weight(1f))
+                TaskStatCard(
+                    label = "باقی‌مانده",
+                    value = fa(total - done),
+                    color = colors.gold,
+                    progress = if (total > 0) (total - done).toFloat() / total else 0f,
+                    modifier = Modifier.weight(1f),
+                )
+                TaskStatCard(
+                    label = "انجام‌شده",
+                    value = fa(done),
+                    color = colors.accent2,
+                    progress = animProg,
+                    modifier = Modifier.weight(1f),
+                )
             }
-
-            // Progress bar
-            Box(
-                modifier = Modifier.fillMaxWidth().height(6.dp).padding(horizontal = 16.dp)
-                    .clip(HamsafarShape.full).background(colors.chip)
-                    .drawBehind {
-                        drawRoundRect(
-                            brush = Brush.horizontalGradient(listOf(colors.accent1, colors.accent2)),
-                            size  = Size(size.width * animProg, size.height),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2),
-                        )
-                    }
-            )
 
             // List
             if (tasks.isEmpty()) {
@@ -189,24 +189,78 @@ fun MyTasksScreen(
 }
 
 @Composable
-private fun TaskStatCard(label: String, value: String, color: Color, modifier: Modifier) {
-    GlassCard(modifier = modifier.height(76.dp), glowColor = color) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+private fun CircleIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    Box(
+        modifier = Modifier.size(44.dp).clip(HamsafarShape.full)
+            .background(colors.card.copy(0.5f)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, description, tint = colors.ink, modifier = Modifier.size(20.dp)) }
+}
+
+@Composable
+private fun TaskStatCard(
+    label: String,
+    value: String,
+    color: Color,
+    progress: Float,
+    modifier: Modifier,
+) {
+    val colors = LocalAppColors.current
+    GlassCard(modifier = modifier.height(96.dp), glowColor = color) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(14.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            IconTile(color = color, size = 36.dp) {
-                Icon(if (label == "باقی‌مانده") Icons.Default.Schedule else Icons.Default.CheckCircle,
-                    null, tint = Color.White, modifier = Modifier.size(18.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                IconTile(color = color, size = 36.dp) {
+                    Icon(if (label == "باقی‌مانده") Icons.Default.Schedule else Icons.Default.CheckCircle,
+                        null, tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                Column {
+                    Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 30.sp)
+                    Text(label, color = colors.muted, fontSize = 12.sp)
+                }
             }
-            Column {
-                Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 32.sp)
-                Text(label, color = LocalAppColors.current.muted, fontSize = 12.sp)
+            val p = progress.coerceIn(0f, 1f)
+            Canvas(modifier = Modifier.fillMaxWidth().height(6.dp)) {
+                val h = size.height
+                drawRoundRect(
+                    color = colors.chip,
+                    size = size,
+                    cornerRadius = CornerRadius(h / 2),
+                )
+                if (p > 0f) {
+                    val w = size.width * p
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(listOf(color.copy(alpha = 0.7f), color)),
+                        size = Size(w, h),
+                        cornerRadius = CornerRadius(h / 2),
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = h * 0.5f,
+                        center = Offset(w.coerceIn(h / 2, size.width - h / 2), h / 2),
+                    )
+                } else {
+                    drawCircle(color = color, radius = h * 0.42f, center = Offset(h / 2, h / 2))
+                }
             }
         }
     }
 }
+
+/** Convert Latin digits to Persian digits. */
+private fun fa(n: Int): String = n.toString().map {
+    if (it in '0'..'9') ('۰' + (it - '0')) else it
+}.joinToString("")
 
 @Composable
 private fun TaskCard(

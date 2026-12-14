@@ -252,6 +252,8 @@ private fun TasksRouteHost(
         tasks          = uiTasks,
         onBack         = { navigator.popBackStack() },
         onAddTask      = { navigator.navigateTo(AppRoutes.ADD_TASK) },
+        onCalendar     = { navigator.navigateTo(AppRoutes.CALENDAR) },
+        onOpenMenu     = { navigator.openDrawer() },
         onTaskClick    = { navigator.navigateTo(AppRoutes.PLANNER) },
         onTaskEdit     = { navigator.navigateTo(AppRoutes.PLANNER) },
         onTaskDelete   = { task ->
