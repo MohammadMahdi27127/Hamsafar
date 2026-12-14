@@ -14,9 +14,17 @@ internal object ChatStateLogic {
         state: ChatScreenState,
         id: String,
         timestamp: Long,
+    ): ChatScreenState = appendUserText(state, id, timestamp, state.inputText)
+
+    /** Appends a preset user text (e.g. a structured-question answer). */
+    fun appendUserText(
+        state: ChatScreenState,
+        id: String,
+        timestamp: Long,
+        text: String,
     ): ChatScreenState {
-        if (!canSend(state)) return state
-        val user = ChatMessage.User(id = id, text = state.inputText.trim(), timestamp = timestamp)
+        if (!canSend(state, text)) return state
+        val user = ChatMessage.User(id = id, text = text.trim(), timestamp = timestamp)
         return state.copy(
             messages = state.messages + user,
             inputText = "",

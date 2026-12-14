@@ -1,0 +1,68 @@
+package app.hamsafar.android.feature.chat
+
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import app.hamsafar.android.core.designsystem.LocalAppColors
+import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
+import com.mikepenz.markdown.m3.markdownTypography
+
+/**
+ * Native Markdown rendering for chat bubbles (GFM flavor incl. tables,
+ * code blocks, lists, headings, links). No HTML/WebView. Wide tables and
+ * code blocks scroll horizontally inside the library components.
+ * Safe for partial streaming text: the parser renders what is parseable
+ * so far (incomplete fences/tables appear once closed, never crash).
+ */
+@Composable
+internal fun ChatMarkdown(
+    text: String,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+    isUser: Boolean = false,
+) {
+    val colors = LocalAppColors.current
+    val body = TextStyle(
+        fontSize = 15.sp,
+        lineHeight = 26.sp,
+        color = textColor,
+    )
+    Markdown(
+        content = text,
+        colors = markdownColor(
+            text = textColor,
+            codeBackground = if (isUser) Color.White.copy(alpha = 0.18f) else colors.card.copy(alpha = 0.85f),
+            inlineCodeBackground = if (isUser) Color.White.copy(alpha = 0.18f) else colors.accent1.copy(alpha = 0.16f),
+            dividerColor = if (isUser) Color.White.copy(alpha = 0.4f) else colors.line,
+            tableBackground = if (isUser) Color.White.copy(alpha = 0.10f) else colors.card.copy(alpha = 0.6f),
+        ),
+        typography = markdownTypography(
+            h1 = body.copy(fontSize = 21.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold),
+            h2 = body.copy(fontSize = 19.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold),
+            h3 = body.copy(fontSize = 17.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold),
+            h4 = body.copy(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+            h5 = body.copy(fontSize = 15.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+            h6 = body.copy(fontSize = 15.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+            text = body,
+            paragraph = body,
+            ordered = body,
+            bullet = body,
+            list = body,
+            quote = body,
+            code = body.copy(fontSize = 13.sp, lineHeight = 20.sp, fontFamily = FontFamily.Monospace),
+            inlineCode = body.copy(fontSize = 13.sp, fontFamily = FontFamily.Monospace),
+            link = body.copy(
+                fontWeight = FontWeight.SemiBold,
+                textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+            ),
+            table = body.copy(fontSize = 13.sp, lineHeight = 20.sp),
+        ),
+        modifier = modifier.fillMaxWidth(),
+    )
+}

@@ -47,12 +47,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -79,10 +81,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -154,6 +158,12 @@ fun ChatScreen(
     val scope           = rememberCoroutineScope()
     val snackbarState   = remember { SnackbarHostState() }
     var sendJob by remember { mutableStateOf<Job?>(null) }
+    var scrollSignal by remember { mutableIntStateOf(0) }
+    // Planner system prompt (if any) + structured-question contract for all providers.
+    val effectiveSystemPrompt = listOfNotNull(
+        systemPrompt,
+        StructuredQuestionParser.SYSTEM_PROMPT_FRAGMENT,
+    ).joinToString("\n\n")
 
     var state by remember {
         mutableStateOf(ChatScreenState(messages = listOf(
@@ -183,38 +193,45 @@ fun ChatScreen(
         else ChatStateLogic.fail(state, assistantId, failMsg!!)
     }
 
+    fun sendUserText(text: String) {
+        if (state.isSending) return
+        if (!ChatStateLogic.canSend(state, text)) return
+        val repo = chatRepository
+        val uid = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val optimistic = state.messages + ChatMessage.User(uid, text.trim(), now)
+        val history = buildList {
+            add(ChatProviderMessage(ChatRole.SYSTEM, effectiveSystemPrompt))
+            addAll(ChatRepository.toProviderMessages(optimistic))
+        }
+        state = ChatStateLogic.appendUserText(state, uid, now, text)
+        scrollSignal++
+        if (repo == null) {
+            state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
+            return
+        }
+        val aid = UUID.randomUUID().toString()
+        state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
+        sendJob = scope.launch { doStream(history, aid) }
+    }
+
     fun startSend(isRetry: Boolean = false) {
         if (state.isSending) return
-        if (!isRetry && !ChatStateLogic.canSend(state)) return
-        val repo = chatRepository
-
         if (!isRetry) {
-            val uid = UUID.randomUUID().toString()
-            val now = System.currentTimeMillis()
-            val optimistic = state.messages + ChatMessage.User(uid, state.inputText.trim(), now)
-            val history = buildList {
-                systemPrompt?.let { add(ChatProviderMessage(ChatRole.SYSTEM, it)) }
-                addAll(ChatRepository.toProviderMessages(optimistic))
-            }
-            state = ChatStateLogic.appendUser(state, uid, now)
-            if (repo == null) {
-                state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
-                return
-            }
-            val aid = UUID.randomUUID().toString()
-            state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
-            sendJob = scope.launch { doStream(history, aid) }
-        } else {
-            if (repo == null) return
-            val history = buildList {
-                systemPrompt?.let { add(ChatProviderMessage(ChatRole.SYSTEM, it)) }
-                addAll(ChatRepository.toProviderMessages(state.messages))
-            }
-            if (history.none { it.role == ChatRole.USER }) return
-            val aid = UUID.randomUUID().toString()
-            state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
-            sendJob = scope.launch { doStream(history, aid) }
+            sendUserText(state.inputText)
+            return
         }
+        val repo = chatRepository
+        if (repo == null) return
+        val history = buildList {
+            add(ChatProviderMessage(ChatRole.SYSTEM, effectiveSystemPrompt))
+            addAll(ChatRepository.toProviderMessages(state.messages))
+        }
+        if (history.none { it.role == ChatRole.USER }) return
+        val aid = UUID.randomUUID().toString()
+        state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
+        scrollSignal++
+        sendJob = scope.launch { doStream(history, aid) }
     }
 
     // ── Back handler ───────────────────────────────────────────────────────────
@@ -251,11 +268,14 @@ fun ChatScreen(
                 )
             } else {
                 MessageList(
-                    messages   = state.messages,
-                    modifier   = Modifier.weight(1f),
-                    onUserTap  = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
-                    onAsstTap  = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
-                    onFeedback = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                    messages        = state.messages,
+                    modifier        = Modifier.weight(1f),
+                    forceScrollSignal = scrollSignal,
+                    isSending       = state.isSending,
+                    onUserTap       = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
+                    onAsstTap       = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
+                    onFeedback      = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
+                    onQuestionSubmit = { _, answer -> sendUserText(answer) },
                     onLike     = { id ->
                         state = state.copy(messages = state.messages.map {
                             if ((it as? ChatMessage.Assistant)?.id == id) it.copy(feedback = true) else it
@@ -482,39 +502,136 @@ private fun StatsCard(value: String, label: String, color: Color, modifier: Modi
 private fun MessageList(
     messages: List<ChatMessage>,
     modifier: Modifier,
+    forceScrollSignal: Int,
+    isSending: Boolean,
     onUserTap: (String) -> Unit,
     onAsstTap: (String) -> Unit,
     onFeedback: (String) -> Unit,
+    onQuestionSubmit: (StructuredQuestion, String) -> Unit,
     onLike: (String) -> Unit,
     onDislike: (String) -> Unit,
     onRegenerate: () -> Unit,
 ) {
+    val colors = LocalAppColors.current
     val listState = rememberLazyListState()
-    val lastIndex by remember { derivedStateOf { messages.size - 1 } }
+    val scope = rememberCoroutineScope()
+    var follow by remember { mutableStateOf(true) }
+    var programmaticScroll by remember { mutableStateOf(false) }
+    var previousSize by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(lastIndex)
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val visible = info.visibleItemsInfo
+            if (visible.isEmpty()) {
+                true
+            } else {
+                val last = visible.last()
+                ChatAutoScrollLogic.isAtBottom(
+                    lastVisibleIndex = last.index,
+                    lastItemEndPx = last.offset + last.size,
+                    viewportEndPx = info.viewportEndOffset,
+                    totalItemCount = info.totalItemsCount,
+                )
+            }
+        }
     }
 
-    LazyColumn(
-        state    = listState,
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(messages, key = { m ->
-            when (m) {
-                is ChatMessage.User      -> m.id
-                is ChatMessage.Assistant -> m.id
-                is ChatMessage.System    -> m.timestamp.toString()
+    // Follow mode: user scroll pauses following; returning to bottom resumes.
+    // Programmatic scrolls are ignored so they never cancel following.
+    LaunchedEffect(listState) {
+        snapshotFlow { isAtBottom }.collect { atBottom ->
+            if (!programmaticScroll) {
+                if (atBottom) follow = true
+                else if (listState.isScrollInProgress) follow = false
             }
-        }) { msg ->
-            AnimatedVisibility(visible = true, enter = fadeIn(tween(300)) + slideInVertically { it / 2 }) {
-                when (msg) {
-                    is ChatMessage.User      -> UserBubble(msg, onTap = { onUserTap(msg.id) })
-                    is ChatMessage.Assistant -> AssistantBubble(msg, onTap = { onAsstTap(msg.id) }, onLike = { onLike(msg.id) }, onDislike = { onDislike(msg.id) }, onRegenerate = onRegenerate)
-                    is ChatMessage.System    -> SystemBubble(msg)
+        }
+    }
+
+    suspend fun scrollToBottom(animated: Boolean) {
+        if (messages.isEmpty()) return
+        programmaticScroll = true
+        try {
+            if (animated) listState.animateScrollToItem(messages.lastIndex, Int.MAX_VALUE)
+            else listState.scrollToItem(messages.lastIndex, Int.MAX_VALUE)
+        } finally {
+            programmaticScroll = false
+        }
+    }
+
+    // Send / question submit / retry: resume follow and go to latest.
+    LaunchedEffect(forceScrollSignal) {
+        if (forceScrollSignal == 0) return@LaunchedEffect
+        follow = true
+        scrollToBottom(animated = true)
+    }
+
+    // New messages animate; streaming growth/content changes follow instantly.
+    val lastAssistant = messages.lastOrNull() as? ChatMessage.Assistant
+    val lastTextLength = lastAssistant?.text?.length ?: 0
+    val lastStreaming = lastAssistant?.isStreaming ?: false
+    LaunchedEffect(messages.size, lastTextLength, lastStreaming) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        val isNewMessage = messages.size != previousSize
+        val firstLayout = previousSize == 0
+        previousSize = messages.size
+        if (!follow) return@LaunchedEffect
+        scrollToBottom(animated = isNewMessage && !firstLayout)
+    }
+
+    val lastAssistantIndex = messages.indexOfLast { it is ChatMessage.Assistant }
+
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(
+            state    = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            itemsIndexed(messages, key = { _, m ->
+                when (m) {
+                    is ChatMessage.User      -> m.id
+                    is ChatMessage.Assistant -> m.id
+                    is ChatMessage.System    -> m.timestamp.toString()
                 }
+            }) { index, msg ->
+                AnimatedVisibility(visible = true, enter = fadeIn(tween(300)) + slideInVertically { it / 2 }) {
+                    when (msg) {
+                        is ChatMessage.User      -> UserBubble(msg, onTap = { onUserTap(msg.id) })
+                        is ChatMessage.Assistant -> AssistantBubble(
+                            msg,
+                            questionsEnabled = index == lastAssistantIndex && !isSending,
+                            onQuestionSubmit = onQuestionSubmit,
+                            onTap = { onAsstTap(msg.id) },
+                            onLike = { onLike(msg.id) },
+                            onDislike = { onDislike(msg.id) },
+                            onRegenerate = onRegenerate,
+                        )
+                        is ChatMessage.System    -> SystemBubble(msg)
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = !follow && messages.isNotEmpty(),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+            enter = fadeIn(tween(200)) + slideInVertically { it },
+            exit = fadeOut(tween(150)),
+        ) {
+            Row(
+                modifier = Modifier.clip(HamsafarShape.full)
+                    .background(Brush.linearGradient(listOf(colors.accent1, colors.accent2)))
+                    .clickable {
+                        follow = true
+                        scope.launch { scrollToBottom(animated = true) }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Default.KeyboardArrowDown, "جدیدترین پیام‌ها", tint = colors.buttonText, modifier = Modifier.size(18.dp))
+                Text("جدیدترین پیام‌ها", color = colors.buttonText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -537,7 +654,7 @@ private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
                     RoundedCornerShape(topStart = 22.dp, topEnd = 4.dp, bottomStart = 22.dp, bottomEnd = 22.dp)
                 ).background(grad).padding(14.dp)
             ) {
-                Text(msg.text, color = Color.White, fontSize = 15.sp, lineHeight = 24.sp)
+                ChatMarkdown(text = msg.text, textColor = Color.White, isUser = true)
                 if (msg.editedAt != null) {
                     Text("ویرایش‌شده", color = Color.White.copy(0.6f), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
                 }
@@ -549,6 +666,8 @@ private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
 @Composable
 private fun AssistantBubble(
     msg: ChatMessage.Assistant,
+    questionsEnabled: Boolean,
+    onQuestionSubmit: (StructuredQuestion, String) -> Unit,
     onTap: () -> Unit,
     onLike: () -> Unit,
     onDislike: () -> Unit,
@@ -587,14 +706,28 @@ private fun AssistantBubble(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        text       = msg.text.ifBlank { if (msg.isStreaming) "" else "…" },
-                        color      = colors.ink,
-                        fontSize   = 15.sp,
-                        lineHeight = 29.sp,
-                    )
+                    val parsed = remember(msg.id, msg.text, msg.isStreaming) {
+                        if (msg.isStreaming) {
+                            ParsedAssistantContent(displayText = msg.text, questions = emptyList())
+                        } else {
+                            StructuredQuestionParser.parse(msg.text, msg.id)
+                        }
+                    }
+                    if (parsed.displayText.isNotBlank()) {
+                        ChatMarkdown(text = parsed.displayText, textColor = colors.ink)
+                    } else if (msg.text.isBlank() && !msg.isStreaming) {
+                        Text("…", color = colors.ink, fontSize = 15.sp, lineHeight = 29.sp)
+                    }
                     if (msg.isStreaming && msg.text.isNotBlank()) {
                         BlinkCursor()
+                    }
+                    parsed.questions.forEach { question ->
+                        Spacer(Modifier.height(10.dp))
+                        StructuredQuestionCard(
+                            question = question,
+                            enabled = questionsEnabled && !msg.isStreaming,
+                            onSubmit = { answer -> onQuestionSubmit(question, answer) },
+                        )
                     }
 
                     // Action bar
