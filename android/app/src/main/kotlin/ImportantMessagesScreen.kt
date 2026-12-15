@@ -71,49 +71,13 @@ data class ImportantMessage(
     val isRead: Boolean = false,
 )
 
-private val sampleMessages = listOf(
-    ImportantMessage(
-        id = "1",
-        platform = "تلگرام",
-        sender = "سارا محمدی",
-        receivedAt = "۱۰ دقیقه پیش",
-        type = ImportantMessageType.URGENT,
-        text = "فایل قرارداد تا ساعت ۱۴ امروز باید ارسال بشه، لطفاً سریع چک کن.",
-    ),
-    ImportantMessage(
-        id = "2",
-        platform = "واتس‌اپ",
-        sender = "تیم محصول",
-        receivedAt = "۱ ساعت پیش",
-        type = ImportantMessageType.COMMITMENT,
-        text = "قول دادم نسخه اولیه طراحی صفحه پرداخت رو تا جمعه تحویل بدم.",
-        deadline = "جمعه این هفته",
-    ),
-    ImportantMessage(
-        id = "3",
-        platform = "اینستاگرام",
-        sender = "رضا کریمی",
-        receivedAt = "دیروز",
-        type = ImportantMessageType.REQUEST,
-        text = "می‌تونی لینک مقاله‌ای که درباره‌ش حرف زدیم رو برام بفرستی؟",
-    ),
-    ImportantMessage(
-        id = "4",
-        platform = "تلگرام",
-        sender = "مدیرعامل",
-        receivedAt = "دیروز",
-        type = ImportantMessageType.DECISION,
-        text = "تصمیم گرفتیم کمپین پاییزه رو یک هفته به تعویق بندازیم.",
-    ),
-)
-
 // ─── Screen ──────────────────────────────────────────────────────────────────
 
 private data class MessageFilter(val label: String, val type: ImportantMessageType?)
 
 @Composable
 fun ImportantMessagesScreen(
-    messages: List<ImportantMessage> = sampleMessages,
+    messages: List<ImportantMessage> = emptyList(),
     onBack: () -> Unit = {},
     onConvertToTask: (ImportantMessage) -> Unit = {},
     onDismiss: (ImportantMessage) -> Unit = {},

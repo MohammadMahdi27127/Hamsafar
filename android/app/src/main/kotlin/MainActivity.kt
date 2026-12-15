@@ -444,6 +444,13 @@ private fun WorkspaceRouteHost(
                 else -> navigator.activeChatConversationId = activeConversationId
             }
         }
+        val upcomingTasksCount by produceState<Int?>(initialValue = null) {
+            val tasks = ((container.plannerController.taskListState()
+                as? PlannerScreenState.Content)?.value?.tasks ?: emptyList())
+            value = tasks.count {
+                it.status == PlannerTaskStatus.PENDING || it.status == PlannerTaskStatus.IN_PROGRESS
+            }
+        }
         ChatScreen(
             onBack               = { navigator.popBackStack() },
             onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
@@ -465,6 +472,9 @@ private fun WorkspaceRouteHost(
             onOpenTasks          = { navigator.navigateTo(AppRoutes.TASKS) },
             workspaceMode        = mode,
             onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
+            // پایپ‌لاین استخراج پیام‌های مهم هنوز ساخته نشده است؛ مقدار واقعی فعلی صفر است.
+            importantMessagesCount = 0,
+            upcomingTasksCount   = upcomingTasksCount,
         )
     }
 }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hamsafar launcher foreground: golden hexagon + ring + four-point star,
+     matching the in-app HamsafarLogo emblem (102 refs). Content stays inside
+     the adaptive-icon safe zone (center 66dp of the 108dp viewport). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Hexagon outline -->
+    <path
+        android:pathData="M54,24 L80,39 L80,69 L54,84 L28,69 L28,39 Z"
+        android:strokeWidth="3"
+        android:strokeColor="#F2C94C"
+        android:fillColor="#00000000" />
+
+    <!-- Inner ring -->
+    <path
+        android:pathData="M37,54 a17,17 0 1,0 34,0 a17,17 0 1,0 -34,0"
+        android:strokeWidth="2"
+        android:strokeColor="#F2C94C"
+        android:fillColor="#00000000" />
+
+    <!-- Four-pointed star -->
+    <path
+        android:pathData="M54,41 Q56.5,51.5 67,54 Q56.5,56.5 54,67 Q51.5,56.5 41,54 Q51.5,51.5 54,41 Z"
+        android:fillColor="#FFD23E" />
+
+    <!-- Vertex nodes -->
+    <path
+        android:pathData="M51.8,24 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z
+                          M77.8,39 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z
+                          M77.8,69 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z
+                          M51.8,84 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z
+                          M25.8,69 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z
+                          M25.8,39 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z"
+        android:fillColor="#F2C94C" />
+</vector>

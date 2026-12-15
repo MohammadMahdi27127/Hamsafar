@@ -69,7 +69,7 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
         private set
 
     /** Currently selected mode of the single unified workspace. */
-    var workspaceMode by mutableStateOf(ChatWorkspaceMode.PLANNER)
+    var workspaceMode by mutableStateOf(ChatWorkspaceMode.CHAT)
         private set
 
     /**

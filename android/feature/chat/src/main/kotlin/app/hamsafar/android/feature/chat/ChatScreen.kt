@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -192,6 +193,8 @@ fun ChatScreen(
     onOpenTasks: (() -> Unit)? = null,
     workspaceMode: ChatWorkspaceMode = ChatWorkspaceMode.CHAT,
     onWorkspaceModeChange: ((ChatWorkspaceMode) -> Unit)? = null,
+    importantMessagesCount: Int? = null,
+    upcomingTasksCount: Int? = null,
 ) {
     val context         = LocalContext.current
     val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -877,6 +880,8 @@ fun ChatScreen(
                 state.messages.all { it is ChatMessage.System } -> {
                     ChatEmptyState(
                         modifier = Modifier.weight(1f),
+                        importantMessagesCount = importantMessagesCount,
+                        upcomingTasksCount = upcomingTasksCount,
                         onChipClick = { text ->
                             state = state.copy(inputText = text)
                             startSend()
@@ -1210,7 +1215,12 @@ private fun CircleButton(onClick: () -> Unit, content: @Composable () -> Unit) {
 // ─── Empty state ─────────────────────────────────────────────────────────────
 
 @Composable
-private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) -> Unit) {
+private fun ChatEmptyState(
+    modifier: Modifier = Modifier,
+    importantMessagesCount: Int? = null,
+    upcomingTasksCount: Int? = null,
+    onChipClick: (String) -> Unit,
+) {
     val colors = LocalAppColors.current
     val greeting = remember { ChatStateLogic.greetingForHour(LocalDateTime.now().hour) }
     val headline = "امروز چه کاری از من برمی‌آید؟"
@@ -1237,8 +1247,18 @@ private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) 
 
         // Stats cards
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            StatsCard("۱۰", "پیام مهم", colors.accent1, Modifier.weight(1f))
-            StatsCard("۴", "کار پیش رو", colors.accent2, Modifier.weight(1f))
+            StatsCard(
+                importantMessagesCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
+                "پیام مهم",
+                colors.accent1,
+                Modifier.weight(1f),
+            )
+            StatsCard(
+                upcomingTasksCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
+                "کار پیش رو",
+                colors.accent2,
+                Modifier.weight(1f),
+            )
         }
 
         Spacer(Modifier.height(24.dp))
@@ -1261,10 +1281,10 @@ private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) 
 @Composable
 private fun StatsCard(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
     val colors = LocalAppColors.current
-    GlassCard(modifier = modifier.height(76.dp), glowColor = color) {
+    GlassCard(modifier = modifier.heightIn(min = 76.dp), glowColor = color) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
-            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 28.sp)
             Text(label, color = colors.muted, fontSize = 12.sp)
