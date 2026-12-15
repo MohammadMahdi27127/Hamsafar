@@ -81,6 +81,7 @@ import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 import app.hamsafar.android.feature.chat.ConversationHistoryScreen
 import app.hamsafar.android.feature.chat.ConversationType
 import app.hamsafar.android.feature.mytasks.MyTasksScreen
+import app.hamsafar.android.feature.calendar.SmartCalendarScreen
 import app.hamsafar.android.feature.mytasks.TaskItem
 import app.hamsafar.android.feature.mytasks.TaskPriority as MyTasksPriority
 import app.hamsafar.android.feature.mytasks.TaskStatus as MyTasksStatus
@@ -376,7 +377,7 @@ private fun HamsafarAppHost(
                 onBack = { navigator.popBackStack() },
                 onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
             )
-            AppRoutes.CALENDAR -> PlaceholderScreen("تقویم", onBack = { navigator.popBackStack() })
+            AppRoutes.CALENDAR -> CalendarRouteHost(container, navigator)
             AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.popBackStack() })
             AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
             else               -> WorkspaceRouteHost(container, navigator)
@@ -494,6 +495,32 @@ private fun HistoryRouteHost(
             }
         },
         onNewChat = { navigator.newChat() },
+    )
+}
+
+@Composable
+private fun CalendarRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    SmartCalendarScreen(
+        repository = container.localCalendarRepository,
+        onBack = { navigator.popBackStack() },
+        onOpenDrawer = { navigator.openDrawer() },
+        onCompleteTask = { taskId ->
+            Reminders.cancel(context, taskId)
+            scope.launch { container.plannerRepository.completeTask(taskId) }
+        },
+        // Reuse the existing Planner reminder pipeline (no second system).
+        onScheduleReminder = { id, title, triggerAtMs ->
+            Reminders.schedule(context, id, title, triggerAtMs)
+        },
+        onCancelReminder = { id -> Reminders.cancel(context, id) },
+        // The chat workspace has no prompt-injection channel yet; the
+        // assistant entry opens chat and the user prompt stays theirs.
+        onAskAssistant = { navigator.navigateTo(AppRoutes.CHAT) },
     )
 }
 

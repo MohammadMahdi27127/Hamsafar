@@ -9,6 +9,7 @@ import app.hamsafar.android.core.database.MIGRATION_2_3_CONVERSATIONS
 import app.hamsafar.android.core.database.MIGRATION_3_4_ATTACHMENTS
 import app.hamsafar.android.core.database.MIGRATION_4_5_QUESTION_ANSWERS
 import app.hamsafar.android.core.database.MIGRATION_5_6_BOOKMARKED_CONVERSATIONS
+import app.hamsafar.android.core.database.MIGRATION_6_7_CALENDAR_EVENTS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.ArvanChatCompletionProvider
 import app.hamsafar.android.core.network.ArvanDirectConfig
@@ -18,6 +19,7 @@ import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
 import app.hamsafar.android.feature.planner.PlannerController
+import app.hamsafar.android.feature.calendar.LocalCalendarRepository
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
 import app.hamsafar.android.feature.planner.RoomPlannerLocalStore
@@ -65,6 +67,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             .addMigrations(MIGRATION_3_4_ATTACHMENTS)
             .addMigrations(MIGRATION_4_5_QUESTION_ANSWERS)
             .addMigrations(MIGRATION_5_6_BOOKMARKED_CONVERSATIONS)
+            .addMigrations(MIGRATION_6_7_CALENDAR_EVENTS)
             .build()
     }
 
@@ -151,6 +154,16 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     // Local attachment metadata (URI-only; no byte copies, no upload).
     val attachmentRepository: AttachmentRepository =
         AttachmentRepository(database.attachments())
+
+    // Smart Calendar (local-first, offline): personal events from the
+    // same production database; planner tasks are projected read-only
+    // via plannerTasks() — no second task system is created.
+    val localCalendarRepository: LocalCalendarRepository =
+        LocalCalendarRepository(
+            eventDao = database.calendarEvents(),
+            taskDao = database.plannerTasks(),
+            clock = { clock.nowEpochMs() },
+        )
 
     companion object {
         const val DATABASE_NAME = "hamsafar.db"

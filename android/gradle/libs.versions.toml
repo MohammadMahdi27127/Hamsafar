@@ -14,6 +14,10 @@ work = "2.9.1"
 junit = "4.13.2"
 orgjson = "20240303"
 markdown = "0.35.0"
+# Smart Calendar (feature:calendar): reliable Persian/Hijri conversion.
+# Time4J is a maintained pure-Java date/time library; its PersianCalendar
+# and HijriCalendar (Umalqura variant) replace hand-written formulas.
+time4j = "5.9.3"
 
 [libraries]
 androidx-activity-ktx = { group = "androidx.activity", name = "activity-ktx", version.ref = "androidx-activity" }
@@ -30,6 +34,7 @@ androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx"
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "orgjson" }
 markdown-m3 = { group = "com.mikepenz", name = "multiplatform-markdown-renderer-m3", version.ref = "markdown" }
+time4j-base = { group = "net.time4j", name = "time4j-base", version.ref = "time4j" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

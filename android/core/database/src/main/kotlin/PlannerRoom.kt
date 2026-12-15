@@ -248,8 +248,9 @@ interface SyncOutboxDao {
         ChatMessageEntity::class,
         ChatAttachmentEntity::class,
         QuestionAnswerEntity::class,
+        CalendarEventEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class HamsafarDatabase : RoomDatabase() {
@@ -260,4 +261,5 @@ abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun conversations(): ConversationDao
     abstract fun attachments(): AttachmentDao
     abstract fun questionAnswers(): QuestionAnswerDao
+    abstract fun calendarEvents(): CalendarEventDao
 }
