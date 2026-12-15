@@ -76,6 +76,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Shares generated chat PDF exports (cacheDir/exports). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- WorkManager: custom Configuration.Provider in
              HamsafarApplication supplies ScannerWorkerFactory with real
              dependencies; the default initializer must be disabled. -->

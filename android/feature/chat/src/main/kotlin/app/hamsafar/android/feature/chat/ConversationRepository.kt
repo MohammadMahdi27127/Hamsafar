@@ -108,6 +108,7 @@ class ConversationRepository(
                     messageCount = 1,
                     isArchived = false,
                     isDeleted = false,
+                    isBookmarked = false,
                     titleCustomized = false,
                     schemaVersion = schemaVersion,
                     syncVersion = initialSyncVersion,
@@ -227,6 +228,11 @@ class ConversationRepository(
         io { dao.deleteConversationById(conversationId) }
     }
 
+    /** Marks or unmarks (نشان) a conversation; the flag drives the star in History. */
+    suspend fun setBookmarked(conversationId: String, bookmarked: Boolean) = writeMutex.withLock {
+        io { dao.setBookmarked(conversationId, bookmarked) }
+    }
+
     private suspend fun <T> io(block: () -> T): T = withContext(ioDispatcher) { block() }
 
     private fun escapeLike(value: String): String = value
@@ -254,6 +260,7 @@ private fun ConversationEntity.toModel(): StoredConversation = StoredConversatio
     lastMessagePreview = lastMessagePreview,
     messageCount = messageCount,
     isArchived = isArchived,
+    isBookmarked = isBookmarked,
     titleCustomized = titleCustomized,
 )
 

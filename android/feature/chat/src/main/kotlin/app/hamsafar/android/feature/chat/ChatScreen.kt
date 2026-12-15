@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -77,9 +78,12 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
@@ -185,6 +189,7 @@ fun ChatScreen(
     onConversationIdChanged: (String?) -> Unit = {},
     onNewChat: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
+    onOpenTasks: (() -> Unit)? = null,
     workspaceMode: ChatWorkspaceMode = ChatWorkspaceMode.CHAT,
     onWorkspaceModeChange: ((ChatWorkspaceMode) -> Unit)? = null,
 ) {
@@ -203,6 +208,9 @@ fun ChatScreen(
     var voiceReply by remember { mutableStateOf("") }
     var voiceError by remember { mutableStateOf<String?>(null) }
     var voiceExpectedAssistantId by remember { mutableStateOf<String?>(null) }
+    var showChatMenu by remember { mutableStateOf(false) }
+    var showDeleteConversationConfirm by remember { mutableStateOf(false) }
+    var conversationBookmarked by remember { mutableStateOf(false) }
     var voiceTarget by remember { mutableStateOf(SttTarget.NONE) }
     var composerBaseText by remember { mutableStateOf("") }
     var ttsPersianAvailable by remember { mutableStateOf<Boolean?>(null) }
@@ -290,6 +298,17 @@ fun ChatScreen(
             }
         )
         isLoadingHistory = false
+    }
+
+    // Bookmark (نشان) flag of the active conversation, kept in sync from Room.
+    LaunchedEffect(conversationId) {
+        val cid = conversationId
+        val repo = conversationRepository
+        conversationBookmarked = if (cid == null || repo == null) {
+            false
+        } else {
+            runCatching { repo.loadConversation(cid)?.isBookmarked == true }.getOrDefault(false)
+        }
     }
 
     fun persistAssistant(cid: String?, assistantId: String) {
@@ -521,6 +540,70 @@ fun ChatScreen(
         scrollSignal++
     }
 
+    /** Starts a fresh chat: host callback (remount) when wired, else local reset. */
+    fun startNewChatFromMenu() {
+        showChatMenu = false
+        val callback = onNewChat
+        if (callback != null) callback.invoke() else beginNewChat()
+    }
+
+    fun exportCurrentChatPdf() {
+        showChatMenu = false
+        val snapshot = state.messages
+        scope.launch {
+            val uri = runCatching {
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    ChatPdfExporter.export(context, snapshot)
+                }
+            }.getOrNull()
+            if (uri == null) {
+                snackbarState.showSnackbar("ساخت PDF ناموفق بود.")
+                return@launch
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(shareIntent, "خروجی چت (PDF)"))
+            }.onFailure {
+                snackbarState.showSnackbar("برنامه‌ای برای اشتراک PDF پیدا نشد.")
+            }
+        }
+    }
+
+    fun toggleConversationBookmark() {
+        showChatMenu = false
+        val cid = conversationId
+        val repo = conversationRepository
+        if (cid == null || repo == null) {
+            scope.launch { snackbarState.showSnackbar("ابتدا یک گفتگو شروع کن.") }
+            return
+        }
+        val next = !conversationBookmarked
+        conversationBookmarked = next
+        scope.launch {
+            runCatching { repo.setBookmarked(cid, next) }
+            snackbarState.showSnackbar(if (next) "گفتگو نشان شد" else "نشان گفتگو برداشته شد")
+        }
+    }
+
+    fun deleteCurrentConversation() {
+        showDeleteConversationConfirm = false
+        showChatMenu = false
+        val cid = conversationId
+        val repo = conversationRepository
+        scope.launch {
+            if (cid != null && repo != null) {
+                runCatching { repo.deleteConversation(cid) }
+            }
+            snackbarState.showSnackbar("گفتگو حذف شد")
+            val callback = onNewChat
+            if (callback != null) callback.invoke() else beginNewChat()
+        }
+    }
+
     // ── Voice Mode + attachment handlers ──────────────────────────────────────
 
     fun startVoiceListening() {
@@ -747,6 +830,8 @@ fun ChatScreen(
     fun handleBack() {
         when {
             voiceOpen -> endVoiceMode()
+            showDeleteConversationConfirm -> showDeleteConversationConfirm = false
+            showChatMenu -> showChatMenu = false
             state.showFeedbackSheet || state.showUserMenu || state.showAssistantMenu ->
                 state = state.copy(showFeedbackSheet = false, showUserMenu = false, showAssistantMenu = false, selectedMessageId = null)
             state.editingMessageId != null ->
@@ -757,6 +842,10 @@ fun ChatScreen(
 
     // ── Root layout ────────────────────────────────────────────────────────────
     androidx.activity.compose.BackHandler { handleBack() }
+
+    // The top-bar end icon is a check-in-circle (→ My Tasks) until the first
+    // real message, then it becomes the three-dot chat menu.
+    val chatStarted = state.messages.any { it is ChatMessage.User || it is ChatMessage.Assistant }
 
     AnimatedBackground(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -774,7 +863,9 @@ fun ChatScreen(
                         onWorkspaceModeChange?.invoke(mode)
                     }
                 },
-                onMenuClick = onNavigateToSettings,
+                chatStarted = chatStarted,
+                onOpenTasks = onOpenTasks,
+                onChatMenuClick = { showChatMenu = true },
                 onOpenHistory = onOpenHistory,
             )
 
@@ -900,6 +991,29 @@ fun ChatScreen(
             }
         }
 
+        // Chat options menu (three-dot, top-left drawer panel)
+        if (showChatMenu) {
+            ChatOptionsOverlay(
+                bookmarked = conversationBookmarked,
+                onDismiss = { showChatMenu = false },
+                onExportPdf = { exportCurrentChatPdf() },
+                onNewChat = { startNewChatFromMenu() },
+                onToggleBookmark = { toggleConversationBookmark() },
+                onDeleteClick = {
+                    showChatMenu = false
+                    showDeleteConversationConfirm = true
+                },
+            )
+        }
+
+        // Delete conversation confirmation
+        if (showDeleteConversationConfirm) {
+            DeleteConversationConfirmOverlay(
+                onDismiss = { showDeleteConversationConfirm = false },
+                onConfirm = { deleteCurrentConversation() },
+            )
+        }
+
         // Edit message overlay
         if (state.editingMessageId != null) {
             EditMessageOverlay(
@@ -969,7 +1083,9 @@ fun ChatScreen(
 private fun ChatTopBar(
     workspaceMode: ChatWorkspaceMode,
     onWorkspaceModeChange: (ChatWorkspaceMode) -> Unit,
-    onMenuClick: () -> Unit,
+    chatStarted: Boolean,
+    onOpenTasks: (() -> Unit)?,
+    onChatMenuClick: () -> Unit,
     onOpenHistory: (() -> Unit)?,
 ) {
     val colors = LocalAppColors.current
@@ -990,10 +1106,17 @@ private fun ChatTopBar(
             mode = workspaceMode,
             onModeChange = onWorkspaceModeChange,
         )
-        // End side (RTL: left): overflow menu.
+        // End side (RTL: left): check-in-circle → My Tasks before the chat
+        // starts; three-dot chat menu once the conversation has begun.
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-            CircleButton(onClick = onMenuClick) {
-                Icon(Icons.Default.MoreVert, "گزینه‌ها", tint = colors.ink, modifier = Modifier.size(20.dp))
+            if (chatStarted) {
+                CircleButton(onClick = onChatMenuClick) {
+                    Icon(Icons.Default.MoreVert, "گزینه‌های گفتگو", tint = colors.ink, modifier = Modifier.size(20.dp))
+                }
+            } else if (onOpenTasks != null) {
+                CircleButton(onClick = onOpenTasks) {
+                    Icon(Icons.Default.CheckCircle, "کارهای من", tint = colors.accent1, modifier = Modifier.size(20.dp))
+                }
             }
         }
     }
@@ -1747,6 +1870,76 @@ private fun AssistantMessageMenu(
             MenuRow(Icons.Default.Refresh,     "از سرگیری پاسخ", colors.accent1, onRegenerate)
             androidx.compose.material3.HorizontalDivider(color = colors.line, modifier = Modifier.padding(vertical = 4.dp))
             MenuRow(Icons.Default.FavoriteBorder, "بازخورد",     colors.accent2, onDislike)
+        }
+    }
+}
+
+/** Three-dot chat menu: a panel dropping from the top-bar icon (end side). */
+@Composable
+private fun BoxScope.ChatOptionsOverlay(
+    bookmarked: Boolean,
+    onDismiss: () -> Unit,
+    onExportPdf: () -> Unit,
+    onNewChat: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onDeleteClick: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(Color.Black.copy(0.35f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.TopEnd,
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(top = 64.dp, end = 12.dp)
+                .clickable(onClick = { /* consume taps on the panel itself */ }),
+        ) {
+            GlassCard(modifier = Modifier.width(252.dp)) {
+                Column(Modifier.padding(8.dp)) {
+                    MenuRow(Icons.Default.PictureAsPdf, "خروجی چت به صورت PDF", colors.muted, onExportPdf)
+                    MenuRow(Icons.Default.Add, "چت جدید", colors.accent1, onNewChat)
+                    MenuRow(
+                        if (bookmarked) Icons.Default.Star else Icons.Default.StarBorder,
+                        if (bookmarked) "برداشتن نشان از چت" else "نشان کردن چت",
+                        colors.gold,
+                        onToggleBookmark,
+                    )
+                    androidx.compose.material3.HorizontalDivider(color = colors.line, modifier = Modifier.padding(vertical = 4.dp))
+                    MenuRow(Icons.Default.Delete, "حذف گفتگو", MaterialTheme.colorScheme.error, onDeleteClick)
+                }
+            }
+        }
+    }
+}
+
+/** Centered confirmation before deleting the active conversation. */
+@Composable
+private fun BoxScope.DeleteConversationConfirmOverlay(
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    MessageContextOverlay(onDismiss = onDismiss) {
+        GlassCard(modifier = Modifier.fillMaxWidth().padding(32.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                Text("حذف گفتگو", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "این گفتگو و همهٔ پیام‌هایش برای همیشه حذف می‌شود. کارها و برنامه‌های ثبت‌شده دست نمی‌خورند.",
+                    color = colors.muted,
+                    fontSize = 13.sp,
+                    lineHeight = 21.sp,
+                )
+                Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("انصراف") }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = onConfirm) {
+                        Text("حذف", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
         }
     }
 }

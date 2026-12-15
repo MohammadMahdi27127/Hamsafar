@@ -460,8 +460,9 @@ private fun WorkspaceRouteHost(
                     else -> navigator.activeChatConversationId = it
                 }
             },
-            onNewChat            = {},
+            onNewChat            = { navigator.newChat() },
             onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
+            onOpenTasks          = { navigator.navigateTo(AppRoutes.TASKS) },
             workspaceMode        = mode,
             onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
         )

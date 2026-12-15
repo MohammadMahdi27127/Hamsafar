@@ -38,6 +38,7 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
 
     testImplementation(libs.junit)
     // JVM org.json: android.jar's org.json is stubbed in unit tests.

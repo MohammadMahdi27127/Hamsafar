@@ -29,6 +29,7 @@ data class StoredConversation(
     val lastMessagePreview: String,
     val messageCount: Int,
     val isArchived: Boolean,
+    val isBookmarked: Boolean = false,
     val titleCustomized: Boolean,
 )
 

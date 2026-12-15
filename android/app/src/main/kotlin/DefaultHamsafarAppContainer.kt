@@ -8,6 +8,7 @@ import app.hamsafar.android.core.database.MIGRATION_1_2_SCANNER
 import app.hamsafar.android.core.database.MIGRATION_2_3_CONVERSATIONS
 import app.hamsafar.android.core.database.MIGRATION_3_4_ATTACHMENTS
 import app.hamsafar.android.core.database.MIGRATION_4_5_QUESTION_ANSWERS
+import app.hamsafar.android.core.database.MIGRATION_5_6_BOOKMARKED_CONVERSATIONS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.ArvanChatCompletionProvider
 import app.hamsafar.android.core.network.ArvanDirectConfig
@@ -63,6 +64,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             .addMigrations(MIGRATION_2_3_CONVERSATIONS)
             .addMigrations(MIGRATION_3_4_ATTACHMENTS)
             .addMigrations(MIGRATION_4_5_QUESTION_ANSWERS)
+            .addMigrations(MIGRATION_5_6_BOOKMARKED_CONVERSATIONS)
             .build()
     }
 

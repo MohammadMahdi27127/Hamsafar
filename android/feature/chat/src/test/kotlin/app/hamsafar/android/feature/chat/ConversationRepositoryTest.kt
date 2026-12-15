@@ -113,6 +113,22 @@ class ConversationRepositoryTest {
     }
 
     @Test
+    fun `bookmark toggles the conversation flag`() = runBlocking {
+        val dao = FakeConversationDao()
+        val repository = repo(dao)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "مهم", 10L)
+
+        assertFalse(repository.loadConversation("c1")!!.isBookmarked)
+
+        repository.setBookmarked("c1", true)
+        assertTrue(repository.loadConversation("c1")!!.isBookmarked)
+        assertTrue(dao.rows.getValue("c1").isBookmarked)
+
+        repository.setBookmarked("c1", false)
+        assertFalse(repository.loadConversation("c1")!!.isBookmarked)
+    }
+
+    @Test
     fun `delete removes only the selected conversation and its messages`() = runBlocking {
         val dao = FakeConversationDao()
         val repository = repo(dao)
@@ -339,6 +355,10 @@ private class FakeConversationDao : ConversationDao {
     override fun deleteConversationById(id: String) {
         rows.remove(id)
         messages.values.filter { it.conversationId == id }.map { it.id }.forEach { messages.remove(it) }
+    }
+
+    override fun setBookmarked(id: String, bookmarked: Boolean) {
+        rows[id]?.let { rows[id] = it.copy(isBookmarked = bookmarked, syncVersion = it.syncVersion + 1) }
     }
 
     override fun updateCount(id: String, count: Int) {

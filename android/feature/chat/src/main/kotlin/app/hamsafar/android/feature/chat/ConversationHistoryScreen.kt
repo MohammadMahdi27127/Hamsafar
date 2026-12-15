@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -298,6 +299,15 @@ private fun ConversationCard(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     Spacer(Modifier.width(6.dp))
+                    if (conversation.isBookmarked) {
+                        Icon(
+                            Icons.Default.Star,
+                            "نشان‌شده",
+                            tint = colors.gold,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
                     if (isPlanner) {
                         AppChip("برنامه‌ریز", selected = true, onClick = null)
                     }

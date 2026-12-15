@@ -48,6 +48,8 @@ data class ConversationEntity(
     val messageCount: Int,
     val isArchived: Boolean,
     val isDeleted: Boolean,
+    /** True when the user bookmarked (نشان) this conversation from the chat menu. */
+    val isBookmarked: Boolean,
     /** True once the user renamed it; automatic title updates must not override. */
     val titleCustomized: Boolean,
     val schemaVersion: Int,
@@ -272,6 +274,12 @@ interface ConversationDao {
     )
     fun setPreview(id: String, preview: String)
 
+    @Query(
+        "UPDATE chat_conversations SET isBookmarked = :bookmarked, syncVersion = syncVersion + 1 " +
+            "WHERE id = :id"
+    )
+    fun setBookmarked(id: String, bookmarked: Boolean)
+
     @Query("DELETE FROM chat_conversations WHERE id = :id")
     fun deleteConversationById(id: String)
 
@@ -376,5 +384,17 @@ val MIGRATION_4_5_QUESTION_ANSWERS: Migration = object : Migration(4, 5) {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_answers_conversationId` ON `question_answers` (`conversationId`)")
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_answers_messageId` ON `question_answers` (`messageId`)")
+    }
+}
+
+/**
+ * v5 -> v6: adds the conversation bookmark flag (نشان کردن چت).
+ * Existing conversations default to not bookmarked.
+ */
+val MIGRATION_5_6_BOOKMARKED_CONVERSATIONS: Migration = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "ALTER TABLE `chat_conversations` ADD COLUMN `isBookmarked` INTEGER NOT NULL DEFAULT 0"
+        )
     }
 }
