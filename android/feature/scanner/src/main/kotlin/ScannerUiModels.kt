@@ -40,17 +40,34 @@ data class OverviewUi(
 
 data class DeviceUi(val device: DeviceSnapshot?, val memory: MemorySnapshot?)
 
-data class AppsUi(val count: Int, val apps: List<AppSummary>, val note: String?)
+/** A discovered media file merged across the large/old collector passes. */
+data class DiscoveredFileUi(
+    val file: FileCandidate,
+    val isLarge: Boolean,
+    val isOld: Boolean,
+)
+
+data class AppsUi(
+    val count: Int,
+    val apps: List<AppSummary>,
+    val note: String?,
+    val permissionsByPackage: Map<String, AppPermissionsSnapshot> = emptyMap(),
+    val usageByPackage: Map<String, UsageEntry> = emptyMap(),
+    val usageWindowHours: Int? = null,
+)
 
 data class PermissionsUi(
     val states: List<ScannerPermissionState>,
     val maxDangerousGranted: Int?,
+    /** Per-app audit rows from the same scan snapshot (local-only). */
+    val perApp: List<AppPermissionsSnapshot> = emptyList(),
 )
 
 data class StorageUi(
     val volumes: List<VolumeSnapshot>,
     val largeFileCount: Int,
     val oldFileCount: Int,
+    val discoveredFiles: List<DiscoveredFileUi> = emptyList(),
 )
 
 data class FindingsUi(val items: List<ScannerFinding>)
@@ -65,8 +82,6 @@ object ScannerUiMapper {
     const val USAGE_AREA = "usage"
     const val MEDIA_AREA = "media_files"
     const val APPS_AREA = "apps"
-
-    private const val MAX_APPS_SHOWN = 50
 
     fun limitationsOf(coverages: List<ScanCoverage>): List<String> =
         coverages
@@ -148,14 +163,18 @@ object ScannerUiMapper {
         val coverages = snapshot?.coverages.orEmpty()
         permissionRequired(coverages, APPS_AREA)?.let { return it }
         if (snapshot == null) return ScannerSectionState.Empty("No app inventory was collected in the last scan.")
-        val shown = snapshot.visibleApps.take(MAX_APPS_SHOWN)
-        val note = if (snapshot.visibleApps.size > MAX_APPS_SHOWN) {
-            "Showing first $MAX_APPS_SHOWN of ${snapshot.visibleApps.size} apps visible to Hamsafar."
-        } else {
-            "Apps visible to Hamsafar on this device (platform visibility rules apply)."
-        }
+        // Full visible inventory (no artificial cap): the overview count
+        // and this list always describe the same scan session records.
+        val note = "Apps visible to Hamsafar on this device (platform visibility rules apply)."
         return ScannerSectionState.Content(
-            AppsUi(count = snapshot.visibleApps.size, apps = shown, note = note),
+            AppsUi(
+                count = snapshot.visibleApps.size,
+                apps = snapshot.visibleApps,
+                note = note,
+                permissionsByPackage = snapshot.appPermissions.associateBy { it.packageName },
+                usageByPackage = snapshot.usage?.entries.orEmpty().associateBy { it.packageName },
+                usageWindowHours = snapshot.usage?.windowHours,
+            ),
             limitations = limitationsOf(coverages),
         )
     }
@@ -172,7 +191,11 @@ object ScannerUiMapper {
             return ScannerSectionState.Empty("No permission audit was collected in the last scan.")
         }
         return ScannerSectionState.Content(
-            PermissionsUi(states = states, maxDangerousGranted = snapshot?.maxDangerousGranted),
+            PermissionsUi(
+                states = states,
+                maxDangerousGranted = snapshot?.maxDangerousGranted,
+                perApp = snapshot?.appPermissions.orEmpty(),
+            ),
             limitations = limitationsOf(snapshot?.coverages.orEmpty()),
         )
     }
@@ -186,13 +209,30 @@ object ScannerUiMapper {
         if (isLoading) return ScannerSectionState.Loading
         if (session == null) return ScannerSectionState.Empty("No scan yet.")
         val coverages = snapshot?.coverages.orEmpty()
-        permissionRequired(coverages, MEDIA_AREA)?.let { return it }
+        // Volume sizes do not need media permission; a missing media
+        // permission is surfaced via limitations (media_files area),
+        // not by hiding otherwise-valid storage data. The Files detail
+        // distinguishes "no files found" from "permission required" by
+        // that same coverage.
         if (snapshot == null) return ScannerSectionState.Empty("No storage information was collected in the last scan.")
+        val merged = LinkedHashMap<Long, DiscoveredFileUi>()
+        snapshot.largeFiles.forEach { f ->
+            merged[f.mediaStoreId] = DiscoveredFileUi(f, isLarge = true, isOld = false)
+        }
+        snapshot.oldFiles.forEach { f ->
+            val prev = merged[f.mediaStoreId]
+            merged[f.mediaStoreId] = DiscoveredFileUi(
+                file = prev?.file ?: f,
+                isLarge = prev?.isLarge ?: false,
+                isOld = true,
+            )
+        }
         return ScannerSectionState.Content(
             StorageUi(
                 volumes = snapshot.volumes,
-                largeFileCount = findings.count { it.category == "large_file" },
-                oldFileCount = findings.count { it.category == "old_file" },
+                largeFileCount = snapshot.largeFiles.size,
+                oldFileCount = snapshot.oldFiles.size,
+                discoveredFiles = merged.values.toList(),
             ),
             limitations = limitationsOf(coverages),
         )

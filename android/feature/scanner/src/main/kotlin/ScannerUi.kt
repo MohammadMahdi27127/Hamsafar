@@ -108,6 +108,124 @@ fun ScannerScreen(
         isScanning = false
     }
 
+    // ── Internal detail navigation (section B.12). Filter/sort/scroll
+    // state lives here so returning from a sub-detail (app/file/finding)
+    // restores the list exactly as it was left. ────────────────────────
+    var detail by remember { mutableStateOf<ScannerDestination?>(null) }
+    var selectedAppPackage by remember { mutableStateOf<String?>(null) }
+    var selectedFileId by remember { mutableStateOf<Long?>(null) }
+    var selectedFindingId by remember { mutableStateOf<String?>(null) }
+
+    var appsQuery by remember { mutableStateOf("") }
+    var appsSort by remember { mutableStateOf(ScannerDetailLogic.AppSort.NAME) }
+    var appsFilter by remember { mutableStateOf(ScannerDetailLogic.AppFilter.ALL) }
+    val appsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+
+    var filesQuery by remember { mutableStateOf("") }
+    var filesSort by remember { mutableStateOf(ScannerDetailLogic.FileSort.SIZE_DESC) }
+    var filesFilter by remember { mutableStateOf(ScannerDetailLogic.FileFilter.ALL) }
+    val filesListState = androidx.compose.foundation.lazy.rememberLazyListState()
+
+    var permQuery by remember { mutableStateOf("") }
+    var permGroup by remember { mutableStateOf<String?>(null) }
+    var permStatus by remember { mutableStateOf(ScannerDetailLogic.PermissionStatusFilter.ALL) }
+    val permsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+
+    var findingSeverity by remember { mutableStateOf<FindingSeverity?>(null) }
+    val findingsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+
+    val selectedApp = selectedAppPackage
+    val selectedFile = selectedFileId
+    val selectedFinding = selectedFindingId
+    when {
+        selectedApp != null -> {
+            AppDetailScreen(state = apps, packageName = selectedApp, onBack = { selectedAppPackage = null })
+            return
+        }
+        selectedFile != null -> {
+            FileDetailScreen(state = storage, mediaStoreId = selectedFile, onBack = { selectedFileId = null })
+            return
+        }
+        selectedFinding != null -> {
+            FindingDetailScreen(
+                state = findings, findingId = selectedFinding,
+                onBack = { selectedFindingId = null },
+                onFileClick = { selectedFileId = it },
+            )
+            return
+        }
+        detail != null -> {
+            when (detail) {
+                ScannerDestination.APPS -> AppsDetailScreen(
+                    state = apps, query = appsQuery, onQueryChange = { appsQuery = it },
+                    sort = appsSort, onSortChange = { appsSort = it },
+                    filter = appsFilter, onFilterChange = { appsFilter = it },
+                    listState = appsListState, onBack = { detail = null },
+                    onAppClick = { selectedAppPackage = it },
+                )
+                ScannerDestination.FILES -> FilesDetailScreen(
+                    state = storage, query = filesQuery, onQueryChange = { filesQuery = it },
+                    sort = filesSort, onSortChange = { filesSort = it },
+                    filter = filesFilter, onFilterChange = { filesFilter = it },
+                    listState = filesListState, onBack = { detail = null },
+                    onFileClick = { selectedFileId = it },
+                    onOpenMediaSettings = onOpenMediaSettings,
+                )
+                ScannerDestination.PERMISSIONS -> PermissionsDetailScreen(
+                    state = permissions, appsState = apps,
+                    query = permQuery, onQueryChange = { permQuery = it },
+                    groupKey = permGroup, onGroupChange = { permGroup = it },
+                    status = permStatus, onStatusChange = { permStatus = it },
+                    listState = permsListState, onBack = { detail = null },
+                    onAppClick = { selectedAppPackage = it },
+                )
+                ScannerDestination.STORAGE -> StorageDetailScreen(
+                    state = storage, onBack = { detail = null },
+                    onFilesClick = { detail = ScannerDestination.FILES },
+                    onOpenMediaSettings = onOpenMediaSettings,
+                )
+                ScannerDestination.DEVICE -> DeviceDetailScreen(state = device, onBack = { detail = null })
+                ScannerDestination.FINDINGS -> FindingsDetailScreen(
+                    state = findings, severityFilter = findingSeverity,
+                    onSeverityChange = { findingSeverity = it },
+                    listState = findingsListState, onBack = { detail = null },
+                    onFindingClick = { selectedFindingId = it },
+                )
+                ScannerDestination.ACCESS_MANAGEMENT -> AccessDetailScreen(
+                    state = access, onBack = { detail = null },
+                    onOpenUsageSettings = onOpenUsageSettings,
+                    onOpenMediaSettings = onOpenMediaSettings,
+                )
+                null -> Unit
+            }
+            return
+        }
+    }
+
+    // ── Overview values derived from the same scan-session records the
+    // detail screens read (no decorative numbers). ────────────────────
+    val findingsCount = (findings as? ScannerSectionState.Content)?.value?.items?.size
+    val appsCount = (apps as? ScannerSectionState.Content)?.value?.count
+    val permissionsCount = (permissions as? ScannerSectionState.Content)?.value?.perApp?.size
+    val storageContent = (storage as? ScannerSectionState.Content)?.value
+    val internalVolume = storageContent?.volumes?.firstOrNull { it.locationKey == "internal" }
+        ?: storageContent?.volumes?.firstOrNull()
+    val freePercent = internalVolume?.let { volume ->
+        val total = volume.totalBytes
+        val available = volume.availableBytes
+        if (total != null && available != null && total > 0) {
+            ((available * 100) / total).toInt()
+        } else null
+    }
+    val hasNoScan = overview is ScannerSectionState.Empty ||
+        findings is ScannerSectionState.Empty
+    fun countValue(count: Int?): String = count?.let { faNum(it) } ?: "—"
+    fun countSubtitle(count: Int?, label: String): String = when {
+        count != null -> label
+        hasNoScan -> "بدون اسکن"
+        else -> "در حال بارگذاری"
+    }
+
     AnimatedBackground(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -161,16 +279,36 @@ fun ScannerScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                ToolCard("پاکسازی‌کننده", "بررسی شد", null, Icons.Default.Security, Color(0xFF2DD4BF), Modifier.weight(1f))
-                ToolCard("فایل‌های بلااستفاده", "۲", "قابل بررسی‌شده", Icons.Default.Folder, Color(0xFF8B7CF6), Modifier.weight(1f))
+                ToolCard(
+                    "بررسی امنیتی", countValue(findingsCount), countSubtitle(findingsCount, "یافته ثبت‌شده"),
+                    Icons.Default.Security, Color(0xFF2DD4BF), Modifier.weight(1f),
+                    onClick = { detail = ScannerDestination.FINDINGS }
+                )
+                ToolCard(
+                    "فایل‌های بلااستفاده", countValue(storageContent?.discoveredFiles?.size),
+                    countSubtitle(storageContent?.discoveredFiles?.size, "قابل بررسی در اسکن"),
+                    Icons.Default.Folder, Color(0xFF8B7CF6), Modifier.weight(1f),
+                    onClick = { detail = ScannerDestination.FILES }
+                )
             }
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                ToolCard("مدیریت برنامه‌ها", "۷۷", "۲۹ مورد بررسی", Icons.Default.Apps, Color(0xFFFB923C), Modifier.weight(1f), showDot = true)
-                ToolCard("فضای ذخیره‌سازی", "۹۶٪", "۲.۰ گیگ آزاد", Icons.Default.Storage, colors.gold, Modifier.weight(1f))
+                ToolCard(
+                    "مدیریت برنامه‌ها", countValue(appsCount),
+                    countSubtitle(appsCount, "برنامه قابل مشاهده"),
+                    Icons.Default.Apps, Color(0xFFFB923C), Modifier.weight(1f), showDot = true,
+                    onClick = { detail = ScannerDestination.APPS }
+                )
+                ToolCard(
+                    "فضای ذخیره‌سازی",
+                    freePercent?.let { "${faNum(it)}٪" } ?: "—",
+                    if (freePercent != null) "${faBytes(internalVolume?.availableBytes)} آزاد" else countSubtitle(null, ""),
+                    Icons.Default.Storage, colors.gold, Modifier.weight(1f),
+                    onClick = { detail = ScannerDestination.STORAGE }
+                )
             }
 
             // ── Thin progress bar ──────────────────────────────────────
@@ -203,7 +341,7 @@ fun ScannerScreen(
                             onCancelScan()
                         } else {
                             isScanning = true
-                            onRunScan(ScanReportType.INVENTORY)
+                            onRunScan(ScanReportType.HYGIENE)
                         }
                     },
                     height = 54.dp,
@@ -215,6 +353,48 @@ fun ScannerScreen(
                     )
                 }
             }
+            // ── Scan details entry points (all state-backed) ───────────
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "جزئیات اسکن",
+                color = colors.ink,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                modifier = Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+            )
+            DetailRow(
+                title = "دستگاه و حافظه",
+                subtitle = countSubtitle(
+                    (device as? ScannerSectionState.Content)?.value?.device?.model?.let { 1 },
+                    "مشخصات و RAM آخرین اسکن",
+                ),
+                icon = Icons.Default.Memory,
+                color = Color(0xFF38BDF8),
+                onClick = { detail = ScannerDestination.DEVICE },
+            )
+            DetailRow(
+                title = "مجوزهای برنامه‌ها",
+                subtitle = countSubtitle(permissionsCount, "برنامه بررسی‌شده از نظر مجوز"),
+                icon = Icons.Default.Security,
+                color = Color(0xFF8B7CF6),
+                onClick = { detail = ScannerDestination.PERMISSIONS },
+            )
+            DetailRow(
+                title = "یافته‌های امنیتی",
+                subtitle = countSubtitle(findingsCount, "یافته ثبت‌شده در اسکن"),
+                icon = Icons.Default.Assignment,
+                color = Color(0xFFF2C94C),
+                onClick = { detail = ScannerDestination.FINDINGS },
+            )
+            DetailRow(
+                title = "مدیریت دسترسی‌ها",
+                subtitle = "Usage Access و دسترسی رسانه",
+                icon = Icons.Default.CheckCircle,
+                color = Color(0xFF2DD4BF),
+                onClick = { detail = ScannerDestination.ACCESS_MANAGEMENT },
+            )
             Spacer(Modifier.height(28.dp))
         }
     }
@@ -231,10 +411,11 @@ private fun ToolCard(
     color: Color,
     modifier: Modifier,
     showDot: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = LocalAppColors.current
     GlassCard(
-        modifier = modifier.height(132.dp).clickable { },
+        modifier = modifier.height(132.dp).clickable { onClick?.invoke() },
         cornerRadius = 22.dp,
         glowColor = color,
     ) {
@@ -258,6 +439,36 @@ private fun ToolCard(
             Text(title, color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             if (subtitle != null) {
                 Text(subtitle, color = colors.muted, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+// ─── Detail entry row ─────────────────────────────────────────────────────────
+
+@Composable
+private fun DetailRow(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    color: Color,
+    onClick: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    GlassCard(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+            .clickable(onClick = onClick),
+        cornerRadius = 18.dp,
+        glowColor = color,
+    ) {
+        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconTile(color, size = 40.dp, cornerRadius = 12.dp) {
+                Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = colors.muted, fontSize = 12.sp)
             }
         }
     }

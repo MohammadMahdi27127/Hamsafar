@@ -5,6 +5,8 @@ import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.app.usage.StorageStatsManager
+import android.app.usage.UsageStatsManager
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
@@ -12,7 +14,6 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
-import android.app.usage.UsageStatsManager
 import android.os.Process
 import java.io.File
 
@@ -98,6 +99,14 @@ class AndroidInstalledAppsCollector(private val context: Context) : InstalledApp
                 packageName = info.packageName,
                 label = appInfo?.let { pm.getApplicationLabel(it)?.toString() },
                 versionName = info.versionName,
+                versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    info.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION") info.versionCode.toLong()
+                },
+                firstInstallEpochMs = info.firstInstallTime.takeIf { it > 0 },
+                lastUpdateEpochMs = info.lastUpdateTime.takeIf { it > 0 },
+                storageBytes = appStorageBytes(pm, info),
             )
         }
         // Visibility-filtered by the platform: absence != not installed.
@@ -116,7 +125,34 @@ class AndroidInstalledAppsCollector(private val context: Context) : InstalledApp
             packageName = info.packageName,
             label = info.applicationInfo?.let { pm.getApplicationLabel(it)?.toString() },
             versionName = info.versionName,
+            versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION") info.versionCode.toLong()
+            },
+            firstInstallEpochMs = info.firstInstallTime.takeIf { it > 0 },
+            lastUpdateEpochMs = info.lastUpdateTime.takeIf { it > 0 },
+            storageBytes = appStorageBytes(pm, info),
         )
+    }
+
+    /**
+     * Per-app size via the public [StorageStatsManager] (API 26+).
+     * Querying another uid's stats requires Usage Access on most
+     * builds; any SecurityException/restriction becomes null
+     * (unknown), never a guessed zero. Hidden size APIs are not used.
+     */
+    private fun appStorageBytes(pm: PackageManager, info: PackageInfo): Long? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val manager = context.getSystemService(StorageStatsManager::class.java) ?: return null
+        val appInfo: ApplicationInfo = info.applicationInfo ?: return null
+        return runCatching {
+            val stats = manager.queryStatsForUid(
+                android.os.storage.StorageManager.UUID_DEFAULT,
+                appInfo.uid,
+            )
+            (stats.appBytes + stats.dataBytes + stats.cacheBytes).takeIf { it >= 0 }
+        }.getOrNull()
     }
 }
 
@@ -138,12 +174,23 @@ class AndroidAppPermissionsCollector(private val context: Context) : AppPermissi
     private fun snapshotOf(pm: PackageManager, info: PackageInfo): AppPermissionsSnapshot {
         val requested = info.requestedPermissions?.toList().orEmpty()
         val flags = info.requestedPermissionsFlags ?: IntArray(0)
-        var dangerousGranted = 0
+        val granted = mutableListOf<String>()
+        val dangerous = mutableListOf<String>()
         requested.forEachIndexed { index, permission ->
-            val granted = index < flags.size && (flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
-            if (granted && isDangerous(pm, permission)) dangerousGranted++
+            val isGranted = index < flags.size &&
+                (flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+            if (isGranted) {
+                granted += permission
+                if (isDangerous(pm, permission)) dangerous += permission
+            }
         }
-        return AppPermissionsSnapshot(info.packageName, requested, dangerousGranted)
+        return AppPermissionsSnapshot(
+            packageName = info.packageName,
+            requestedPermissions = requested,
+            grantedDangerousCount = dangerous.size,
+            grantedPermissions = granted,
+            dangerousPermissions = dangerous,
+        )
     }
 
     private fun isDangerous(pm: PackageManager, permission: String): Boolean = try {
@@ -177,7 +224,13 @@ class AndroidUsageStatsCollector(private val context: Context) : UsageStatsColle
         }
         val entries = stats
             .filter { it.totalTimeInForeground > 0 }
-            .map { UsageEntry(it.packageName, it.totalTimeInForeground) }
+            .map {
+                UsageEntry(
+                    it.packageName,
+                    it.totalTimeInForeground,
+                    it.lastTimeUsed.takeIf { t -> t > 0 },
+                )
+            }
         return UsageSnapshot(windowHours, entries) to ScanCoverage("usage", CoverageStatus.COMPLETE)
     }
 }

@@ -6,6 +6,26 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Scanner media access (MediaStore discovery, requested on the
+         first-run permissions page): granular media permissions on
+         API 33+, scoped external-storage read below that. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- Scanner usage/storage stats: declared here; the actual app-op
+         grant is given by the user on the system Usage Access screen
+         (first-run page links there). -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+
+    <!-- Complete installed-app inventory for the Scanner (Android 11+
+         package visibility). Without it the inventory is filtered by
+         the platform and counts/details under-report. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <!--
       Package visibility (Android 11+): SpeechRecognizer and TextToSpeech
       resolve installed platform engines/services; without these the app

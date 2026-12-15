@@ -151,11 +151,65 @@ object ScannerJson {
                             put("packageName", a.packageName)
                             put("label", a.label ?: JSONObject.NULL)
                             put("versionName", a.versionName ?: JSONObject.NULL)
+                            if (a.versionCode != null) put("versionCode", a.versionCode)
+                            if (a.firstInstallEpochMs != null) put("firstInstallEpochMs", a.firstInstallEpochMs)
+                            if (a.lastUpdateEpochMs != null) put("lastUpdateEpochMs", a.lastUpdateEpochMs)
+                            if (a.storageBytes != null) put("storageBytes", a.storageBytes)
                         }
                     )
                 }
             }
         )
+        root.put(
+            "appPermissions", JSONArray().apply {
+                snapshot.appPermissions.forEach { p ->
+                    put(
+                        JSONObject().apply {
+                            put("packageName", p.packageName)
+                            put("requestedPermissions", JSONArray(p.requestedPermissions))
+                            put("grantedDangerousCount", p.grantedDangerousCount)
+                            put("grantedPermissions", JSONArray(p.grantedPermissions))
+                            put("dangerousPermissions", JSONArray(p.dangerousPermissions))
+                        }
+                    )
+                }
+            }
+        )
+        snapshot.usage?.let { u ->
+            root.put(
+                "usage", JSONObject().apply {
+                    put("windowHours", u.windowHours)
+                    put(
+                        "entries", JSONArray().apply {
+                            u.entries.forEach { e ->
+                                put(
+                                    JSONObject().apply {
+                                        put("packageName", e.packageName)
+                                        put("foregroundMs", e.foregroundMs)
+                                        if (e.lastUsedEpochMs != null) put("lastUsedEpochMs", e.lastUsedEpochMs)
+                                    }
+                                )
+                            }
+                        }
+                    )
+                }
+            )
+        }
+        fun JSONArray.putFiles(files: List<FileCandidate>) {
+            files.forEach { f ->
+                put(
+                    JSONObject().apply {
+                        put("mediaStoreId", f.mediaStoreId)
+                        put("sizeBytes", f.sizeBytes)
+                        put("modifiedAtEpochMs", f.modifiedAtEpochMs)
+                        put("localDisplayName", f.localDisplayName ?: JSONObject.NULL)
+                        put("mimeType", f.mimeType ?: JSONObject.NULL)
+                    }
+                )
+            }
+        }
+        root.put("largeFiles", JSONArray().apply { putFiles(snapshot.largeFiles) })
+        root.put("oldFiles", JSONArray().apply { putFiles(snapshot.oldFiles) })
         snapshot.maxDangerousGranted?.let { root.put("maxDangerousGranted", it) }
         root.put(
             "coverages", JSONArray().apply {
@@ -213,8 +267,58 @@ object ScannerJson {
                         packageName = a.optString("packageName"),
                         label = a.optNullableString("label"),
                         versionName = a.optNullableString("versionName"),
+                        versionCode = if (a.has("versionCode") && !a.isNull("versionCode")) a.optLong("versionCode") else null,
+                        firstInstallEpochMs = if (a.has("firstInstallEpochMs") && !a.isNull("firstInstallEpochMs")) a.optLong("firstInstallEpochMs") else null,
+                        lastUpdateEpochMs = if (a.has("lastUpdateEpochMs") && !a.isNull("lastUpdateEpochMs")) a.optLong("lastUpdateEpochMs") else null,
+                        storageBytes = if (a.has("storageBytes") && !a.isNull("storageBytes")) a.optLong("storageBytes") else null,
                     )
                 }
+            }
+            val appPermissions = mutableListOf<AppPermissionsSnapshot>()
+            root.optJSONArray("appPermissions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val p = arr.getJSONObject(i)
+                    fun JSONArray?.strings(): List<String> =
+                        if (this == null) emptyList()
+                        else (0 until length()).map { optString(it) }
+                    appPermissions += AppPermissionsSnapshot(
+                        packageName = p.optString("packageName"),
+                        requestedPermissions = p.optJSONArray("requestedPermissions").strings(),
+                        grantedDangerousCount = p.optInt("grantedDangerousCount"),
+                        grantedPermissions = p.optJSONArray("grantedPermissions").strings(),
+                        dangerousPermissions = p.optJSONArray("dangerousPermissions").strings(),
+                    )
+                }
+            }
+            val usage = root.optJSONObject("usage")?.let { u ->
+                val entries = mutableListOf<UsageEntry>()
+                u.optJSONArray("entries")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val e = arr.getJSONObject(i)
+                        entries += UsageEntry(
+                            packageName = e.optString("packageName"),
+                            foregroundMs = e.optLong("foregroundMs"),
+                            lastUsedEpochMs = if (e.has("lastUsedEpochMs") && !e.isNull("lastUsedEpochMs")) e.optLong("lastUsedEpochMs") else null,
+                        )
+                    }
+                }
+                UsageSnapshot(windowHours = u.optInt("windowHours"), entries = entries)
+            }
+            fun parseFiles(key: String): List<FileCandidate> {
+                val out = mutableListOf<FileCandidate>()
+                root.optJSONArray(key)?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val f = arr.getJSONObject(i)
+                        out += FileCandidate(
+                            mediaStoreId = f.optLong("mediaStoreId"),
+                            sizeBytes = f.optLong("sizeBytes"),
+                            modifiedAtEpochMs = f.optLong("modifiedAtEpochMs"),
+                            localDisplayName = f.optNullableString("localDisplayName"),
+                            mimeType = f.optNullableString("mimeType"),
+                        )
+                    }
+                }
+                return out
             }
             val coverages = mutableListOf<ScanCoverage>()
             root.optJSONArray("coverages")?.let { arr ->
@@ -232,6 +336,10 @@ object ScannerJson {
                 visibleApps = apps,
                 maxDangerousGranted = if (root.has("maxDangerousGranted")) root.optInt("maxDangerousGranted") else null,
                 coverages = coverages,
+                appPermissions = appPermissions,
+                usage = usage,
+                largeFiles = parseFiles("largeFiles"),
+                oldFiles = parseFiles("oldFiles"),
             )
         }.getOrNull()
     }

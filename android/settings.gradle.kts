@@ -29,5 +29,5 @@ include(
     ":core:notifications", ":core:tool-api", ":core:tool-runtime",
     ":core:permissions", ":core:testing",
     ":feature:chat", ":feature:planner", ":feature:calendar", ":feature:scanner",
-    ":feature:extensions", ":feature:settings", ":feature:home", ":feature:addtask", ":feature:mytasks",
+    ":feature:extensions", ":feature:settings", ":feature:addtask", ":feature:mytasks",
 )

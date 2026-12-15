@@ -96,6 +96,22 @@ class ChatStateLogicTest {
     }
 
     @Test
+    fun `greeting follows the local hour`() {
+        assertEquals("شب بخیر", ChatStateLogic.greetingForHour(0))
+        assertEquals("شب بخیر", ChatStateLogic.greetingForHour(4))
+        assertEquals("صبح بخیر", ChatStateLogic.greetingForHour(5))
+        assertEquals("صبح بخیر", ChatStateLogic.greetingForHour(8))
+        assertEquals("صبح بخیر", ChatStateLogic.greetingForHour(11))
+        assertEquals("ظهر بخیر", ChatStateLogic.greetingForHour(12))
+        assertEquals("ظهر بخیر", ChatStateLogic.greetingForHour(13))
+        assertEquals("ظهر بخیر", ChatStateLogic.greetingForHour(15))
+        assertEquals("عصر بخیر", ChatStateLogic.greetingForHour(16))
+        assertEquals("عصر بخیر", ChatStateLogic.greetingForHour(18))
+        assertEquals("شب بخیر", ChatStateLogic.greetingForHour(19))
+        assertEquals("شب بخیر", ChatStateLogic.greetingForHour(23))
+    }
+
+    @Test
     fun `composer send appends attachments and clears composer list`() {
         val attachment = ChatAttachment(
             id = "att1",

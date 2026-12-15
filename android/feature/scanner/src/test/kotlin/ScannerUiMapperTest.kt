@@ -46,10 +46,53 @@ class ScannerUiMapperTest {
     }
 
     @Test
-    fun storageRequiresMediaPermissionState() {
+    fun storageKeepsVolumesButSurfacesMediaLimitation() {
+        // Volume sizes do not need media permission: the storage section is
+        // Content carrying the media_files limitation (distinct from
+        // "no files found"), while the Files detail uses that limitation
+        // to show the permission-required explanation.
         val state = ScannerUiMapper.storage(session, snapshot, emptyList(), isLoading = false)
-        assertTrue(state is ScannerSectionState.PermissionRequired)
-        assertEquals("media_files", (state as ScannerSectionState.PermissionRequired).area)
+        val content = state as ScannerSectionState.Content<StorageUi>
+        assertEquals(1, content.value.volumes.size)
+        assertTrue(content.value.discoveredFiles.isEmpty())
+        assertTrue(content.limitations.any { it.startsWith("media_files") })
+    }
+
+    @Test
+    fun storageMergesLargeAndOldFilesById() {
+        val large = FileCandidate(7L, 2_000_000_000L, 100L, "big.mp4", "video/mp4")
+        val oldSame = FileCandidate(7L, 2_000_000_000L, 100L, "big.mp4", "video/mp4")
+        val oldOnly = FileCandidate(9L, 10L, 50L, "old.jpg", "image/jpeg")
+        val snap = snapshot.copy(largeFiles = listOf(large), oldFiles = listOf(oldSame, oldOnly))
+        val content = ScannerUiMapper.storage(
+            session, snap, emptyList(), isLoading = false,
+        ) as ScannerSectionState.Content<StorageUi>
+        assertEquals(2, content.value.discoveredFiles.size)
+        val merged = content.value.discoveredFiles.first { it.file.mediaStoreId == 7L }
+        assertTrue(merged.isLarge && merged.isOld)
+        assertEquals(1, content.value.largeFileCount)
+        assertEquals(2, content.value.oldFileCount)
+    }
+
+    @Test
+    fun appsCountMatchesInventoryAndCarriesJoinedData() {
+        val snap = snapshot.copy(
+            appPermissions = listOf(
+                AppPermissionsSnapshot(
+                    "com.example.alpha", listOf("android.permission.CAMERA"), 1,
+                    grantedPermissions = listOf("android.permission.CAMERA"),
+                    dangerousPermissions = listOf("android.permission.CAMERA"),
+                )
+            ),
+            usage = UsageSnapshot(24, listOf(UsageEntry("com.example.alpha", 60_000L, 123L))),
+        )
+        val content = ScannerUiMapper.apps(
+            session, snap, isLoading = false,
+        ) as ScannerSectionState.Content<AppsUi>
+        assertEquals(content.value.count, content.value.apps.size)
+        assertEquals(1, content.value.permissionsByPackage["com.example.alpha"]?.grantedDangerousCount)
+        assertEquals(123L, content.value.usageByPackage["com.example.alpha"]?.lastUsedEpochMs)
+        assertEquals(24, content.value.usageWindowHours)
     }
 
     @Test

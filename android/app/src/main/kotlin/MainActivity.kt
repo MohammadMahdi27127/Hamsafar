@@ -1,31 +1,49 @@
 package app.hamsafar.android
 
 import android.Manifest
+import android.app.AppOpsManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,12 +57,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.work.WorkManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import app.hamsafar.android.core.designsystem.AnimatedBackground
+import app.hamsafar.android.core.designsystem.GlassCard
 import app.hamsafar.android.core.designsystem.GradientButton
 import app.hamsafar.android.core.designsystem.HamsafarDrawerSheet
 import app.hamsafar.android.core.designsystem.HamsafarLogo
+import app.hamsafar.android.core.designsystem.IconTile
 import app.hamsafar.android.core.designsystem.HamsafarAppTheme
 import app.hamsafar.android.core.designsystem.HamsafarTheme
 import app.hamsafar.android.core.designsystem.HamsafarThemeManager
@@ -55,7 +80,6 @@ import app.hamsafar.android.feature.chat.ChatScreen
 import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 import app.hamsafar.android.feature.chat.ConversationHistoryScreen
 import app.hamsafar.android.feature.chat.ConversationType
-import app.hamsafar.android.feature.home.HomeScreen
 import app.hamsafar.android.feature.mytasks.MyTasksScreen
 import app.hamsafar.android.feature.mytasks.TaskItem
 import app.hamsafar.android.feature.mytasks.TaskPriority as MyTasksPriority
@@ -86,18 +110,13 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private lateinit var themeManager: HamsafarThemeManager
 
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Reminders.ensureChannel(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        // Note: no runtime permission is requested here. On the very
+        // first launch the user lands on FirstRunPermissionsScreen,
+        // which explains and requests every permission the app needs
+        // (media, microphone, notifications, Usage Access) up front.
 
         val prefs = getSharedPreferences("hamsafar_settings", MODE_PRIVATE)
         val savedName = prefs.getString("theme", null)
@@ -110,8 +129,200 @@ class MainActivity : ComponentActivity() {
         val container = (application as HamsafarApplication).container
         setContent {
             HamsafarTheme(themeManager = themeManager) {
-                HamsafarAppHost(container, themeManager)
+                var firstRunDone by remember {
+                    mutableStateOf(prefs.getBoolean("first_run_permissions_done", false))
+                }
+                if (firstRunDone) {
+                    HamsafarAppHost(container, themeManager)
+                } else {
+                    FirstRunPermissionsScreen(
+                        onDone = {
+                            prefs.edit().putBoolean("first_run_permissions_done", true).apply()
+                            firstRunDone = true
+                        },
+                    )
+                }
             }
+        }
+    }
+}
+
+// ─── First-run permissions page ───────────────────────────────────────────────
+
+/** One permission the first-run page explains and requests. */
+private data class FirstRunPermission(
+    val permission: String?, // null = special access (Usage Access settings)
+    val title: String,
+    val description: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val color: Color,
+)
+
+private fun firstRunPermissions(): List<FirstRunPermission> = buildList {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(FirstRunPermission(Manifest.permission.READ_MEDIA_IMAGES, "تصاویر و ویدیوها", "برای اینکه اسکنر بتواند فایل‌های بزرگ و قدیمی را پیدا و در بخش جزئیات نمایش دهد.", Icons.Default.Folder, Color(0xFF8B7CF6)))
+        add(FirstRunPermission(Manifest.permission.READ_MEDIA_VIDEO, "ویدیوها", "برای کشف فایل‌های ویدیویی بزرگ در حافظه دستگاه.", Icons.Default.Folder, Color(0xFF8B7CF6)))
+        add(FirstRunPermission(Manifest.permission.READ_MEDIA_AUDIO, "صوت‌ها", "برای کشف فایل‌های صوتی بزرگ در حافظه دستگاه.", Icons.Default.Folder, Color(0xFF8B7CF6)))
+    } else {
+        add(FirstRunPermission(Manifest.permission.READ_EXTERNAL_STORAGE, "فایل‌ها و رسانه", "برای اینکه اسکنر بتواند فایل‌های بزرگ و قدیمی را پیدا و در بخش جزئیات نمایش دهد.", Icons.Default.Folder, Color(0xFF8B7CF6)))
+    }
+    add(FirstRunPermission(
+        permission = null,
+        title = "آمار استفاده از برنامه‌ها",
+        description = "برای نمایش مدت استفاده، آخرین استفاده و حجم هر برنامه در اسکنر. این دسترسی فقط از تنظیمات سیستم داده می‌شود.",
+        icon = Icons.Default.AccessTime,
+        color = Color(0xFFFB923C),
+    ))
+    add(FirstRunPermission(Manifest.permission.RECORD_AUDIO, "میکروفون", "برای ارسال پیام صوتی در گفتگو با همسفر.", Icons.Default.Mic, Color(0xFF38BDF8)))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(FirstRunPermission(Manifest.permission.POST_NOTIFICATIONS, "اعلان‌ها", "برای یادآوری کارها و رویدادهای برنامه‌ریزی‌شده.", Icons.Default.Notifications, Color(0xFFF2C94C)))
+    }
+}
+
+private fun isUsageAccessGranted(context: android.content.Context): Boolean {
+    val ops = context.getSystemService(AppOpsManager::class.java) ?: return false
+    return runCatching {
+        ops.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+        ) == AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
+}
+
+/**
+ * First-launch page: explains every permission the app needs and
+ * requests them all from here, before the workspace opens. Runtime
+ * permissions go through the system dialog in one batch; Usage
+ * Access opens the system settings screen (the only way Android
+ * grants it) and the status is re-checked on return. The user may
+ * continue with some permissions denied — the app then degrades
+ * honestly (Scanner shows permission-required states) and grants
+ * can be given later from the Scanner access-management screen.
+ */
+@Composable
+private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
+    val colors = LocalAppColors.current
+    val context = LocalContext.current
+    val permissions = remember { firstRunPermissions() }
+    var tick by remember { mutableIntStateOf(0) }
+
+    // Recheck live status whenever the user returns from a system
+    // dialog/settings screen (Usage Access toggle happens there).
+    val owner = context as? LifecycleOwner
+    DisposableEffect(owner) {
+        if (owner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) tick++
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+
+    fun isGranted(item: FirstRunPermission): Boolean {
+        // tick is read here so recomposition re-evaluates statuses.
+        tick
+        return if (item.permission == null) {
+            isUsageAccessGranted(context)
+        } else if (item.permission == Manifest.permission.READ_MEDIA_IMAGES) {
+            context.checkSelfPermission(item.permission) == PackageManager.PERMISSION_GRANTED ||
+                context.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            context.checkSelfPermission(item.permission) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    val runtimeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { tick++ }
+
+    val missingRuntime = permissions.mapNotNull { item ->
+        item.permission?.takeIf { !isGranted(item) }
+    }
+    val allGranted = permissions.all { isGranted(it) }
+
+    AnimatedBackground(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            HamsafarLogo(size = 72.dp)
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "به همسفر خوش آمدید",
+                color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 24.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "برای اینکه همه بخش‌ها درست کار کنند، همسفر در اولین اجرا مجوزهای زیر را از شما می‌خواهد. هر مجوز فقط برای همان کاربرد استفاده می‌شود و می‌توانید بعداً آن را پس بگیرید.",
+                color = colors.muted, fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(20.dp))
+            permissions.forEach { item ->
+                val granted = isGranted(item)
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    cornerRadius = 18.dp,
+                    glowColor = item.color,
+                ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(item.color, size = 44.dp, cornerRadius = 12.dp) {
+                            Icon(item.icon, null, tint = Color.White, modifier = Modifier.size(22.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(item.title, color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(item.description, color = colors.muted, fontSize = 12.sp)
+                        }
+                        if (granted) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = "اعطا شده", tint = Color(0xFF2DD4BF), modifier = Modifier.size(24.dp))
+                        } else if (item.permission == null) {
+                            Box(
+                                modifier = Modifier
+                                    .background(colors.card)
+                                    .clickable {
+                                        runCatching {
+                                            context.startActivity(
+                                                android.content.Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "رفتن به تنظیمات",
+                                    color = colors.accent1, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (!allGranted && missingRuntime.isNotEmpty()) {
+                GradientButton(
+                    onClick = { runtimeLauncher.launch(missingRuntime.toTypedArray()) },
+                    height = 54.dp,
+                ) {
+                    Text("درخواست همه مجوزها", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            GradientButton(onClick = onDone, height = 54.dp) {
+                Text(
+                    if (allGranted) "شروع استفاده از همسفر" else "ادامه",
+                    color = colors.buttonText, fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (allGranted) "همه مجوزهای لازم آماده است."
+                else "مجوزهای داده‌نشده را بعداً از «مدیریت دسترسی‌ها» در بخش اسکنر می‌توانید اعطا کنید؛ اسکنر تا آن موقع آن بخش را «نیازمند دسترسی» نشان می‌دهد.",
+                color = colors.muted, fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -149,7 +360,6 @@ private fun HamsafarAppHost(
         },
     ) {
         when (navigator.currentRoute) {
-            AppRoutes.HOME     -> HomeRouteHost(container, navigator)
             AppRoutes.CHAT,
             AppRoutes.PLANNER  -> WorkspaceRouteHost(container, navigator)
             AppRoutes.TASKS    -> TasksRouteHost(container, navigator)
@@ -164,10 +374,10 @@ private fun HamsafarAppHost(
                 onBack = { navigator.popBackStack() },
                 onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
             )
-            AppRoutes.CALENDAR -> PlaceholderScreen("ŘŞŮ‚ŮŰŚŮ…", onBack = { navigator.popBackStack() })
+            AppRoutes.CALENDAR -> PlaceholderScreen("تقویم", onBack = { navigator.popBackStack() })
             AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.popBackStack() })
             AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
-            else               -> HomeRouteHost(container, navigator)
+            else               -> WorkspaceRouteHost(container, navigator)
         }
     }
 }
@@ -183,7 +393,7 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Button(onClick = onBack, modifier = Modifier.align(Alignment.Start)) {
-                Text("â† Ř¨Ř§Ř˛ÚŻŘ´ŘŞ")
+                Text("← بازگشت")
             }
             HamsafarLogo(size = 80.dp, modifier = Modifier.padding(top = 48.dp))
             Text(
@@ -193,7 +403,7 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
                 style    = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
             )
             Text(
-                text     = "Ř¨Ů‡â€ŚŘ˛ŮŘŻŰŚâ€¦",
+                text     = "به‌زودی…",
                 color    = colors.muted,
                 modifier = Modifier.padding(top = 8.dp),
             )
@@ -203,35 +413,6 @@ private fun PlaceholderScreen(title: String, onBack: () -> Unit) {
 
 // â”€â”€â”€ Route hosts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-@Composable
-private fun HomeRouteHost(
-    container: DefaultHamsafarAppContainer,
-    navigator: StatefulTopLevelNavigator,
-) {
-    val controller = container.plannerController
-    val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
-        initialValue = PlannerScreenState.Loading
-    ) { value = controller.taskListState() }
-    val recentTitles = (tasksState as? PlannerScreenState.Content)
-        ?.value?.tasks?.take(3)?.map { it.title } ?: emptyList()
-    HomeScreen(
-        recentTasks          = recentTitles,
-        onNavigateToChat     = { navigator.switchWorkspaceMode(ChatWorkspaceMode.CHAT) },
-        onNavigateToTasks    = { navigator.navigateTo(AppRoutes.TASKS) },
-        onNavigateToScanner  = { navigator.navigateTo(AppRoutes.SCANNER) },
-        onNavigateToPlanner  = { navigator.openPlannerWorkspace() },
-        onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
-        onAddTask            = { navigator.navigateTo(AppRoutes.ADD_TASK) },
-        onProfileClick       = { navigator.openDrawer() },
-    )
-}
-
-/**
- * The single AI workspace. General chat, Planner and the reserved Search
- * entry all live here; only the mode, system prompt and conversation type
- * change. Mode switches rebuild this content with a key so message state
- * from one mode can never leak into another.
- */
 @Composable
 private fun WorkspaceRouteHost(
     container: DefaultHamsafarAppContainer,
@@ -453,6 +634,24 @@ private fun ScannerRouteHost(
         onCancelScan = {
             lastSessionId?.let { WorkManager.getInstance(context).cancelUniqueWork("scanner-scan-$it") }
             refreshKey++
+        },
+        onOpenUsageSettings = {
+            runCatching {
+                context.startActivity(
+                    android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        },
+        onOpenMediaSettings = {
+            runCatching {
+                context.startActivity(
+                    android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null),
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
         },
     )
 }

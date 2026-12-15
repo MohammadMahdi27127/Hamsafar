@@ -109,7 +109,6 @@ dependencies {
     implementation(project(":feature:planner"))
     implementation(project(":feature:chat"))
     implementation(project(":feature:settings"))
-    implementation(project(":feature:home"))
     implementation(project(":feature:addtask"))
     implementation(project(":feature:mytasks"))
     implementation(libs.androidx.activity.ktx)

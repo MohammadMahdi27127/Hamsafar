@@ -71,6 +71,55 @@ class ScannerJsonTest {
     }
 
     @Test
+    fun snapshotCodecRoundTripsDetailFieldsAndToleratesOldJson() {
+        val snapshot = ScannerLocalSnapshot(
+            visibleApps = listOf(
+                AppSummary(
+                    "com.example.alpha", "Alpha", "1.0",
+                    versionCode = 42L, firstInstallEpochMs = 100L,
+                    lastUpdateEpochMs = 200L, storageBytes = 999L,
+                ),
+                AppSummary("com.example.beta", null, null),
+            ),
+            appPermissions = listOf(
+                AppPermissionsSnapshot(
+                    "com.example.alpha",
+                    listOf("android.permission.CAMERA"),
+                    grantedDangerousCount = 1,
+                    grantedPermissions = listOf("android.permission.CAMERA"),
+                    dangerousPermissions = listOf("android.permission.CAMERA"),
+                )
+            ),
+            usage = UsageSnapshot(24, listOf(UsageEntry("com.example.alpha", 5_000L, 777L))),
+            largeFiles = listOf(FileCandidate(42L, 2_000_000_000L, 111L, "big.mp4", "video/mp4")),
+            oldFiles = listOf(FileCandidate(43L, 10L, 222L, "old.jpg", null)),
+        )
+        val restored = ScannerJson.snapshotFromJson(ScannerJson.snapshotToJson(snapshot))!!
+        assertEquals(42L, restored.visibleApps[0].versionCode)
+        assertEquals(999L, restored.visibleApps[0].storageBytes)
+        assertNull(restored.visibleApps[1].storageBytes)
+        assertEquals(1, restored.appPermissions.size)
+        assertEquals(
+            listOf("android.permission.CAMERA"),
+            restored.appPermissions[0].dangerousPermissions,
+        )
+        assertEquals(777L, restored.usage?.entries?.first()?.lastUsedEpochMs)
+        assertEquals(42L, restored.largeFiles[0].mediaStoreId)
+        assertEquals("big.mp4", restored.largeFiles[0].localDisplayName)
+        assertEquals("old.jpg", restored.oldFiles[0].localDisplayName)
+        assertNull(restored.oldFiles[0].mimeType)
+
+        // Old payloads (pre-detail fields) still parse with empty defaults.
+        val legacy = """{"visibleApps":[{"packageName":"com.example.alpha","label":"Alpha","versionName":"1.0"}]}"""
+        val legacyRestored = ScannerJson.snapshotFromJson(legacy)!!
+        assertEquals("com.example.alpha", legacyRestored.visibleApps[0].packageName)
+        assertNull(legacyRestored.visibleApps[0].storageBytes)
+        assertTrue(legacyRestored.appPermissions.isEmpty())
+        assertNull(legacyRestored.usage)
+        assertTrue(legacyRestored.largeFiles.isEmpty())
+    }
+
+    @Test
     fun mapFromJsonRestoresEvidenceMaps() {
         val parsed = ScannerJson.mapFromJson("""{"free_percent":7,"nested":{"a":1}}""")
         assertEquals(7L, parsed?.get("free_percent"))

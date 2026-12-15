@@ -26,7 +26,6 @@ import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Route
@@ -115,8 +114,7 @@ fun HamsafarDrawerSheet(
             Spacer(Modifier.height(8.dp))
 
             // Items 1-5
-            DrawerItem(route = "home",     icon = Icons.Default.Home,          label = "صفحه اصلی",          color = ColorTeal,    current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "planner",  icon = Icons.Default.Route,         label = "برنامه‌ریز من",       color = ColorPurple,  current = currentRoute, onNav = onNavigate)
+            DrawerItem(route = "planner",  icon = Icons.Default.Route,         label = "صفحه اصلی",       color = ColorPurple,  current = currentRoute, onNav = onNavigate)
             DrawerItem(route = "tasks",    icon = Icons.Default.CheckCircle,   label = "کارهای من",           color = ColorTeal,    current = currentRoute, onNav = onNavigate)
             DrawerItem(route = "messages", icon = Icons.Default.Message,       label = "پیام‌های مهم",        color = ColorBlue,    current = currentRoute, onNav = onNavigate)
             DrawerItem(route = "calendar", icon = Icons.Default.CalendarMonth, label = "تقویم",               color = ColorGold,    current = currentRoute, onNav = onNavigate)

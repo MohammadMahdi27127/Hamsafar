@@ -22,6 +22,14 @@ internal object ChatStateLogic {
         else -> ChatComposerAction.VOICE
     }
 
+    /** Time-of-day greeting for the empty state, derived from the local hour. */
+    fun greetingForHour(hour: Int): String = when (hour) {
+        in 5..11 -> "صبح بخیر"
+        in 12..15 -> "ظهر بخیر"
+        in 16..18 -> "عصر بخیر"
+        else -> "شب بخیر"
+    }
+
     fun appendUser(
         state: ChatScreenState,
         id: String,

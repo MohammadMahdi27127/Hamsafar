@@ -74,7 +74,6 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -118,6 +117,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.time.LocalDateTime
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -701,7 +701,6 @@ fun ChatScreen(
         ) {
             // Top bar
             ChatTopBar(
-                isSending = state.isSending,
                 workspaceMode = workspaceMode,
                 onWorkspaceModeChange = { mode ->
                     if (mode == ChatWorkspaceMode.SEARCH) {
@@ -713,7 +712,6 @@ fun ChatScreen(
                     }
                 },
                 onMenuClick = onNavigateToSettings,
-                onNewChat = onNewChat?.let { callback -> { beginNewChat(); callback() } },
                 onOpenHistory = onOpenHistory,
             )
 
@@ -904,11 +902,9 @@ fun ChatScreen(
 
 @Composable
 private fun ChatTopBar(
-    isSending: Boolean,
     workspaceMode: ChatWorkspaceMode,
     onWorkspaceModeChange: (ChatWorkspaceMode) -> Unit,
     onMenuClick: () -> Unit,
-    onNewChat: (() -> Unit)?,
     onOpenHistory: (() -> Unit)?,
 ) {
     val colors = LocalAppColors.current
@@ -916,28 +912,24 @@ private fun ChatTopBar(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left (RTL): explicit new-chat + history entries.
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (onNewChat != null) {
-                CircleButton(onClick = onNewChat) {
-                    Icon(Icons.Default.Add, "گفتگوی جدید", tint = colors.ink, modifier = Modifier.size(20.dp))
-                }
-            }
+        // Start side (RTL: right): history entry.
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             if (onOpenHistory != null) {
                 CircleButton(onClick = onOpenHistory) {
                     Icon(Icons.Default.History, "تاریخچه گفتگوها", tint = colors.ink, modifier = Modifier.size(20.dp))
                 }
             }
         }
-        Spacer(Modifier.weight(1f))
+        // Mode selector, exactly centered.
         WorkspaceModeSelector(
             mode = workspaceMode,
             onModeChange = onWorkspaceModeChange,
         )
-        Spacer(Modifier.weight(1f))
-        // Menu button (right in RTL = displayed on right)
-        CircleButton(onClick = onMenuClick) {
-            Icon(Icons.Default.Menu, "منو", tint = colors.ink, modifier = Modifier.size(20.dp))
+        // End side (RTL: left): overflow menu.
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            CircleButton(onClick = onMenuClick) {
+                Icon(Icons.Default.MoreVert, "گزینه‌ها", tint = colors.ink, modifier = Modifier.size(20.dp))
+            }
         }
     }
 }
@@ -1032,6 +1024,15 @@ private fun CircleButton(onClick: () -> Unit, content: @Composable () -> Unit) {
 @Composable
 private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) -> Unit) {
     val colors = LocalAppColors.current
+    val greeting = remember { ChatStateLogic.greetingForHour(LocalDateTime.now().hour) }
+    val headline = "امروز چه کاری از من برمی‌آید؟"
+    var typedHeadline by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        for (index in 1..headline.length) {
+            typedHeadline = headline.substring(0, index)
+            kotlinx.coroutines.delay(70)
+        }
+    }
     Column(
         modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1041,9 +1042,9 @@ private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) 
         Spacer(Modifier.height(16.dp))
         Text("HAMSAFAR", color = colors.gold, fontWeight = FontWeight.Bold, letterSpacing = 3.sp, fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
-        Text("صبح بخیر", color = colors.muted, fontSize = 14.sp)
+        Text(greeting, color = colors.muted, fontSize = 14.sp)
         Spacer(Modifier.height(4.dp))
-        Text("امروز چه کاری از من برمی‌آید؟", color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text(typedHeadline.ifEmpty { " " }, color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(24.dp))
 
         // Stats cards

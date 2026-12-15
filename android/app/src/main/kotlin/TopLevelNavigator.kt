@@ -8,7 +8,6 @@ import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 
 /** Route constants for the single-activity host in :app. */
 object AppRoutes {
-    const val HOME      = "home"
     const val CHAT      = "chat"
     const val TASKS     = "tasks"
     const val ADD_TASK  = "add_task"
@@ -70,7 +69,7 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
         private set
 
     /** Currently selected mode of the single unified workspace. */
-    var workspaceMode by mutableStateOf(ChatWorkspaceMode.CHAT)
+    var workspaceMode by mutableStateOf(ChatWorkspaceMode.PLANNER)
         private set
 
     /**
@@ -92,8 +91,8 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     }
 
     override fun popBackStack() {
-        currentRoute = if (backStack.isEmpty()) AppRoutes.HOME
-        else backStack.removeAt(backStack.lastIndex)
+        if (backStack.isEmpty()) return
+        currentRoute = backStack.removeAt(backStack.lastIndex)
     }
 
     override fun openDrawer()  { isDrawerOpen = true  }

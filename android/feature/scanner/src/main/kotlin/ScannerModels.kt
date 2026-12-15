@@ -74,17 +74,35 @@ data class VolumeSnapshot(
 
 data class StorageSnapshot(val volumes: List<VolumeSnapshot>)
 
-/** Local-only: [label]/[versionName] stay on device. */
-data class AppSummary(val packageName: String, val label: String?, val versionName: String?)
+/** Local-only: [label]/[versionName] stay on device. Null metadata means
+ *  the platform withheld it — never a fabricated zero. */
+data class AppSummary(
+    val packageName: String,
+    val label: String?,
+    val versionName: String?,
+    val versionCode: Long? = null,
+    val firstInstallEpochMs: Long? = null,
+    val lastUpdateEpochMs: Long? = null,
+    /** App+data+cache size from StorageStatsManager; null = unavailable. */
+    val storageBytes: Long? = null,
+)
 
 data class AppPermissionsSnapshot(
     val packageName: String,
     /** Local-only full list; only aggregates may sync. */
     val requestedPermissions: List<String>,
     val grantedDangerousCount: Int,
+    /** Requested permissions actually granted (observable via flags). */
+    val grantedPermissions: List<String> = emptyList(),
+    /** Granted subset whose protection level is dangerous. */
+    val dangerousPermissions: List<String> = emptyList(),
 )
 
-data class UsageEntry(val packageName: String, val foregroundMs: Long)
+data class UsageEntry(
+    val packageName: String,
+    val foregroundMs: Long,
+    val lastUsedEpochMs: Long? = null,
+)
 
 data class UsageSnapshot(val windowHours: Int, val entries: List<UsageEntry>)
 
@@ -219,4 +237,11 @@ data class ScannerLocalSnapshot(
     val visibleApps: List<AppSummary> = emptyList(),
     val maxDangerousGranted: Int? = null,
     val coverages: List<ScanCoverage> = emptyList(),
+    /** Per-app permission audit (local-only detail for Apps/Permissions). */
+    val appPermissions: List<AppPermissionsSnapshot> = emptyList(),
+    /** Usage window entries (local-only; null = Usage Access unavailable). */
+    val usage: UsageSnapshot? = null,
+    /** MediaStore candidates found by this scan (local-only detail). */
+    val largeFiles: List<FileCandidate> = emptyList(),
+    val oldFiles: List<FileCandidate> = emptyList(),
 )

@@ -378,6 +378,10 @@ class ScannerRepository(
                 visibleApps = apps.orEmpty(),
                 maxDangerousGranted = appPermissions?.maxOfOrNull { it.grantedDangerousCount },
                 coverages = coverages,
+                appPermissions = appPermissions.orEmpty(),
+                usage = usage,
+                largeFiles = largeFiles,
+                oldFiles = oldFiles,
             ),
         )
         store.savePermissionStates(sid, permissionStatesFrom(coverages, clockEpochMs()))
