@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">هم‌سفر</string>
+    <!-- FSI..PDI isolate keeps the Persian digits from being reordered. -->
+    <string name="settings_version">⁨هم‌سفر · نسخه ۰٫۱٫۰⁩</string>
+</resources>

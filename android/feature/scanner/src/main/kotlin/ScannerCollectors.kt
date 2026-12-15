@@ -30,6 +30,13 @@ fun interface StorageCollector {
 fun interface InstalledAppsCollector {
     /** One bounded page of *visible* packages (platform-filtered). */
     suspend fun collectPage(offset: Int, limit: Int): Pair<List<AppSummary>, ScanCoverage>
+
+    /**
+     * Per-app size (app+data+cache) via the platform storage-stats
+     * API, or null when Android withholds it (no Usage Access /
+     * restricted) — never a guessed zero. Default: unsupported.
+     */
+    suspend fun storageBytesFor(packageName: String): Long? = null
 }
 
 interface AppPermissionsCollector {

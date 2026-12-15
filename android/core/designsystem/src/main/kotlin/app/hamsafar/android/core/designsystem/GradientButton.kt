@@ -76,7 +76,7 @@ fun GradientButton(
                 drawRoundRect(
                     brush         = grad,
                     cornerRadius  = androidx.compose.ui.geometry.CornerRadius(size.height / 2),
-                    alpha         = if (enabled) 1f else 0.4f,
+                    alpha         = if (enabled) 1f else 0.5f,
                 )
 
                 // Inner highlight top

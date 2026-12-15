@@ -13,7 +13,6 @@ import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +28,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -83,12 +86,12 @@ internal fun permissionGroupFa(key: String): String = when (key) {
     "storage_media" -> "فضای ذخیره و رسانه"
     "phone" -> "تلفن"
     "notifications" -> "اعلان‌ها"
-    "sensors" -> " حسگرها"
+    "sensors" -> "حسگرها"
     "sms" -> "پیامک"
     else -> "سایر"
 }
 internal fun permissionShortFa(permission: String): String =
-    permission.substringAfterLast('.', permission)
+    ScannerDetailLogic.permissionLabelFa(permission)
 
 /** Detail screen shell: back button at start, centered title (RTL-safe). */
 @Composable
@@ -166,7 +169,7 @@ private fun ScannerSectionState.Empty.messageFa(): String = when {
 
 private fun ScannerSectionState.PermissionRequired.messageFa(): String = when (area) {
     ScannerUiMapper.USAGE_AREA ->
-        "برای نمایش آمار استفاده، دسترسی «دسترسی به آمار استفاده» (Usage Access) لازم است. پس از اعطای آن، اسکن را دوباره اجرا کنید."
+        "برای نمایش آمار استفاده، دسترسی «آمار استفاده» لازم است. پس از اعطای آن، اسکن را دوباره اجرا کنید."
     ScannerUiMapper.MEDIA_AREA ->
         "برای نمایش فایل‌های کشف‌شده، دسترسی رسانه/فایل لازم است. پس از اعطا، اسکن را دوباره اجرا کنید."
     ScannerUiMapper.APPS_AREA ->
@@ -207,6 +210,7 @@ private fun limitationEnToFa(raw: String): String {
     val areaFa = when {
         raw.startsWith("usage") -> "آمار استفاده"
         raw.startsWith("media_files") -> "فایل‌های رسانه‌ای"
+        raw.startsWith("app_storage") -> "حجم برنامه‌ها"
         raw.startsWith("apps") -> "برنامه‌ها"
         raw.startsWith("permissions") -> "مجوزها"
         raw.startsWith("storage") -> "فضای ذخیره‌سازی"
@@ -215,8 +219,50 @@ private fun limitationEnToFa(raw: String): String {
         raw.startsWith("security") -> "امنیت"
         else -> raw.substringBefore(':')
     }
-    val status = raw.substringAfter(':', "").trim()
-    return "$areaFa: ${fa(status)}"
+    val rest = raw.substringAfter(':', "").trim()
+    val statusFa = coverageStatusFa(rest.substringBefore(' ', "").trim())
+    val reason = rest.substringAfter('(', "").substringBefore(')').trim()
+    val reasonFa = coverageReasonFa(reason)
+    return if (reasonFa.isNotBlank()) "$areaFa: $statusFa — $reasonFa" else "$areaFa: $statusFa"
+}
+
+/** Persian label for a coverage status wire value (display layer only). */
+internal fun coverageStatusFa(status: String): String = when (status) {
+    "complete" -> "کامل"
+    "limited" -> "محدود"
+    "unavailable" -> "در دسترس نیست"
+    "unknown" -> "نامشخص"
+    "not_applicable" -> "قابل اعمال نیست"
+    else -> fa(status)
+}
+
+/** Persian label for a coverage/permission reason code (display layer only). */
+internal fun coverageReasonFa(reason: String): String = when (reason) {
+    "permission_required" -> "نیاز به مجوز"
+    "permitted_scope_only" -> "فقط محدوده مجاز بررسی شده است"
+    "package_visibility_filtered" -> "فهرست برنامه‌ها توسط سیستم محدود شده است"
+    "package_not_visible" -> "برنامه برای سیستم قابل مشاهده نیست"
+    "patch_level_unavailable" -> "سطح وصله امنیتی در دسترس نیست"
+    "activity_manager_unavailable" -> "اطلاعات حافظه در دسترس نیست"
+    "no_readable_volume" -> "حجم قابل خواندن یافت نشد"
+    "usage_stats_unavailable" -> "آمار استفاده در دسترس نیست"
+    "no_usage_data" -> "داده استفاده‌ای وجود ندارد"
+    "query_failed" -> "خواندن فایل‌ها ناموفق بود"
+    "indicators_unavailable" -> "شاخص‌های امنیتی در دسترس نیستند"
+    "collector_error" -> "خطا در جمع‌آوری داده"
+    "unsupported" -> "پشتیبانی نمی‌شود"
+    else -> ""
+}
+
+/** Persian label for a persisted permission-state wire value. */
+internal fun permissionStateFa(state: String): String = when (state) {
+    "available" -> "در دسترس"
+    "granted" -> "اعطا شده"
+    "limited" -> "محدود"
+    "permission_required" -> "نیاز به مجوز"
+    "unavailable" -> "در دسترس نیست"
+    "unknown" -> "نامشخص"
+    else -> coverageStatusFa(state)
 }
 
 @Composable
@@ -239,27 +285,63 @@ internal fun SearchField(query: String, onQueryChange: (String) -> Unit, placeho
     )
 }
 
+/** Dropdown filter/sort selector: shows "<label>: <selected>" and opens a menu. */
 @Composable
-internal fun <T> ChipRow(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+internal fun <T> FilterDropdown(
+    label: String,
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+) {
     val colors = LocalAppColors.current
-    Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        options.forEach { (value, label) ->
-            val isSelected = value == selected
-            Box(
-                modifier = Modifier.clip(HamsafarShape.full)
-                    .background(if (isSelected) colors.accent1 else colors.card)
-                    .clickable { onSelect(value) }
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    label,
-                    color = if (isSelected) colors.buttonText else colors.muted,
-                    fontSize = 13.sp,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+    var expanded by remember { mutableStateOf(false) }
+    val selectedLabel = options.firstOrNull { it.first == selected }?.second.orEmpty()
+    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                .background(colors.card).clickable { expanded = true }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "$label: $selectedLabel",
+                color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                Icons.Default.ArrowDropDown,
+                contentDescription = "انتخاب",
+                tint = colors.muted,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, optionLabel) ->
+                val isSelected = value == selected
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            optionLabel,
+                            color = if (isSelected) colors.ink else colors.muted,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    },
+                    onClick = {
+                        onSelect(value)
+                        expanded = false
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                tint = colors.accent1,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
         }

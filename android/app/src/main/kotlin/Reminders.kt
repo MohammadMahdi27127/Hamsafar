@@ -59,7 +59,7 @@ object Reminders {
         ensureChannel(context)
         val notification = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
-            .setContentTitle("همسفر • یادآوری")
+            .setContentTitle("هم‌سفر • یادآوری")
             .setContentText(title)
             .setAutoCancel(true)
             .build()

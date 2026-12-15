@@ -13,6 +13,7 @@ import app.hamsafar.android.core.designsystem.GlassCard
 import app.hamsafar.android.core.designsystem.GradientButton
 import app.hamsafar.android.core.designsystem.HamsafarAvatarSmall
 import app.hamsafar.android.core.designsystem.HamsafarLogo
+import app.hamsafar.android.core.designsystem.HamsafarWordmark
 import app.hamsafar.android.core.designsystem.HamsafarShape
 import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.core.network.ChatProviderMessage
@@ -113,6 +114,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -144,6 +147,7 @@ sealed interface ChatMessage {
         val isStreaming: Boolean = false,
         val isStopped: Boolean = false,
         val feedback: Boolean? = null,   // true=like, false=dislike, null=none
+        val questionAnswers: List<StoredQuestionAnswer> = emptyList(),
     ) : ChatMessage
 
     data class System(val text: String, val timestamp: Long) : ChatMessage
@@ -360,14 +364,16 @@ fun ChatScreen(
         text: String,
         includeAttachments: Boolean = false,
         onSent: ((String) -> Unit)? = null,
+        presetUserId: String? = null,
+        presetTimestamp: Long? = null,
     ): String? {
         if (state.isSending) return null
         if (!ChatStateLogic.canSend(state, text)) return null
         val repo = chatRepository
         val conversationStore = conversationRepository
         val outgoingAttachments = if (includeAttachments) state.attachments else emptyList()
-        val uid = UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
+        val uid = presetUserId ?: UUID.randomUUID().toString()
+        val now = presetTimestamp ?: System.currentTimeMillis()
         val isNewConversation = conversationId == null
         val cid = conversationId ?: UUID.randomUUID().toString()
         if (isNewConversation) {
@@ -439,6 +445,63 @@ fun ChatScreen(
         state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
         scrollSignal++
         sendJob = scope.launch { doStream(history, aid, conversationId) }
+    }
+
+    fun submitQuestionAnswer(
+        assistantMessageId: String,
+        question: StructuredQuestion,
+        submission: QuestionAnswerSubmission,
+    ) {
+        if (state.isSending) return
+        val assistant = state.messages.firstOrNull {
+            (it as? ChatMessage.Assistant)?.id == assistantMessageId
+        } as? ChatMessage.Assistant ?: return
+        if (assistant.questionAnswers.any { it.questionId == question.id }) return
+
+        val userId = UUID.randomUUID().toString()
+        val answeredAt = System.currentTimeMillis()
+        val stored = StoredQuestionAnswer(
+            messageId = assistantMessageId,
+            questionId = question.id,
+            conversationId = conversationId.orEmpty(),
+            selectedOptionIds = submission.selectedOptionIds,
+            freeText = submission.freeText.ifBlank { null },
+            answerText = submission.answerText,
+            answeredAtEpochMs = answeredAt,
+            userMessageId = userId,
+        )
+        state = state.copy(
+            messages = state.messages.map { message ->
+                val current = message as? ChatMessage.Assistant
+                if (current != null && current.id == assistantMessageId) {
+                    current.copy(questionAnswers = current.questionAnswers + stored)
+                } else {
+                    message
+                }
+            }
+        )
+        val cid = conversationId
+        if (cid != null) {
+            scope.launch {
+                runCatching {
+                    conversationRepository?.recordQuestionAnswer(
+                        conversationId = cid,
+                        messageId = assistantMessageId,
+                        questionId = question.id,
+                        selectedOptionIds = submission.selectedOptionIds,
+                        freeText = submission.freeText.ifBlank { null },
+                        answerText = submission.answerText,
+                        answeredAtEpochMs = answeredAt,
+                        userMessageId = userId,
+                    )
+                }
+            }
+        }
+        sendUserText(
+            submission.answerText,
+            presetUserId = userId,
+            presetTimestamp = answeredAt,
+        )
     }
 
     fun stopStreamingAndPersist() {
@@ -519,10 +582,10 @@ fun ChatScreen(
             voiceState = VoiceModeState.READY_FOR_NEXT_TURN
             return
         }
-        val expected = sendUserText(text, includeAttachments = false) { assistantId ->
+        val expected = sendUserText(text, includeAttachments = false, onSent = { assistantId ->
             voiceExpectedAssistantId = assistantId
             voiceState = VoiceTurnLogic.afterSend(VoiceModeState.TRANSCRIBING)
-        }
+        })
         if (expected == null) {
             voiceState = VoiceModeState.ERROR
             voiceError = state.errorMessage ?: "ارسال انجام نشد."
@@ -738,7 +801,9 @@ fun ChatScreen(
                         onUserTap       = { id -> state = state.copy(selectedMessageId = id, showUserMenu = true) },
                         onAsstTap       = { id -> state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
                         onFeedback      = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
-                        onQuestionSubmit = { _, answer -> sendUserText(answer) },
+                        onQuestionSubmit = { messageId, question, submission ->
+                            submitQuestionAnswer(messageId, question, submission)
+                        },
                         onLike     = { id ->
                             state = state.copy(messages = state.messages.map {
                                 if ((it as? ChatMessage.Assistant)?.id == id) it.copy(feedback = true) else it
@@ -1040,7 +1105,7 @@ private fun ChatEmptyState(modifier: Modifier = Modifier, onChipClick: (String) 
     ) {
         HamsafarLogo(size = 116.dp)
         Spacer(Modifier.height(16.dp))
-        Text("HAMSAFAR", color = colors.gold, fontWeight = FontWeight.Bold, letterSpacing = 3.sp, fontSize = 13.sp)
+        HamsafarWordmark("HAMSAFAR")
         Spacer(Modifier.height(8.dp))
         Text(greeting, color = colors.muted, fontSize = 14.sp)
         Spacer(Modifier.height(4.dp))
@@ -1095,7 +1160,7 @@ private fun MessageList(
     onUserTap: (String) -> Unit,
     onAsstTap: (String) -> Unit,
     onFeedback: (String) -> Unit,
-    onQuestionSubmit: (StructuredQuestion, String) -> Unit,
+    onQuestionSubmit: (String, StructuredQuestion, QuestionAnswerSubmission) -> Unit,
     onLike: (String) -> Unit,
     onDislike: (String) -> Unit,
     onRegenerate: () -> Unit,
@@ -1231,10 +1296,16 @@ private fun MessageList(
 private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
     val colors = LocalAppColors.current
     val grad   = Brush.linearGradient(listOf(Color(0xFF6D28D9), Color(0xFFA21CAF), Color(0xFFBE185D)))
+    val isQuestionAnswer = msg.text.startsWith("پاسخ به سؤال:")
+    val windowWidth = with(LocalDensity.current) {
+        LocalWindowInfo.current.containerSize.width.toDp()
+    }
 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
-            modifier = Modifier.widthIn(max = 320.dp).padding(start = 48.dp)
+            modifier = Modifier.widthIn(
+                max = if (isQuestionAnswer) windowWidth * 0.94f else 320.dp
+            ).padding(start = if (isQuestionAnswer) 24.dp else 48.dp)
                 .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
         ) {
             Column(
@@ -1298,7 +1369,7 @@ private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit) {
 private fun AssistantBubble(
     msg: ChatMessage.Assistant,
     questionsEnabled: Boolean,
-    onQuestionSubmit: (StructuredQuestion, String) -> Unit,
+    onQuestionSubmit: (String, StructuredQuestion, QuestionAnswerSubmission) -> Unit,
     onTap: () -> Unit,
     onLike: () -> Unit,
     onDislike: () -> Unit,
@@ -1306,6 +1377,14 @@ private fun AssistantBubble(
 ) {
     val colors = LocalAppColors.current
     val grad   = Brush.verticalGradient(listOf(colors.accent1, colors.accent2))
+    val parsed = remember(msg.id, msg.text, msg.isStreaming) {
+        if (msg.isStreaming) {
+            ParsedAssistantContent(displayText = msg.text, questions = emptyList())
+        } else {
+            StructuredQuestionParser.parse(msg.text, msg.id)
+        }
+    }
+    val hasQuestions = parsed.questions.isNotEmpty()
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1314,7 +1393,7 @@ private fun AssistantBubble(
     ) {
         HamsafarAvatarSmall(size = 26.dp, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
         Box(
-            modifier = Modifier.widthIn(max = 320.dp).padding(end = 48.dp)
+            modifier = (if (hasQuestions) Modifier.weight(1f) else Modifier.widthIn(max = 320.dp).padding(end = 48.dp))
                 .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
         ) {
             GlassCard(cornerRadius = 22.dp, glowColor = colors.accent1) {
@@ -1337,13 +1416,6 @@ private fun AssistantBubble(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
-                    val parsed = remember(msg.id, msg.text, msg.isStreaming) {
-                        if (msg.isStreaming) {
-                            ParsedAssistantContent(displayText = msg.text, questions = emptyList())
-                        } else {
-                            StructuredQuestionParser.parse(msg.text, msg.id)
-                        }
-                    }
                     if (parsed.displayText.isNotBlank()) {
                         ChatMarkdown(text = parsed.displayText, textColor = colors.ink)
                     } else if (msg.text.isBlank() && !msg.isStreaming) {
@@ -1356,8 +1428,10 @@ private fun AssistantBubble(
                         Spacer(Modifier.height(10.dp))
                         StructuredQuestionCard(
                             question = question,
+                            assistantMessageId = msg.id,
                             enabled = questionsEnabled && !msg.isStreaming,
-                            onSubmit = { answer -> onQuestionSubmit(question, answer) },
+                            existingAnswer = msg.questionAnswers.firstOrNull { it.questionId == question.id },
+                            onSubmit = { submission -> onQuestionSubmit(msg.id, question, submission) },
                         )
                     }
 

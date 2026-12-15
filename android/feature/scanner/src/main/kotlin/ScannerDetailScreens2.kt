@@ -71,12 +71,14 @@ internal fun PermissionsDetailScreen(
             val colors = LocalAppColors.current
             Column(modifier = Modifier.fillMaxSize()) {
                 SearchField(query, onQueryChange, "جست‌وجو بر اساس برنامه، بسته یا مجوز…")
-                ChipRow(
+                FilterDropdown(
+                    label = "گروه مجوز",
                     options = listOf<Pair<String?, String>>(null to "همه گروه‌ها") +
                         permissionGroupKeys.map { it to permissionGroupFa(it) },
                     selected = groupKey, onSelect = onGroupChange,
                 )
-                ChipRow(
+                FilterDropdown(
+                    label = "وضعیت",
                     options = listOf(
                         ScannerDetailLogic.PermissionStatusFilter.ALL to "همه وضعیت‌ها",
                         ScannerDetailLogic.PermissionStatusFilter.GRANTED to "داده‌شده",
@@ -134,7 +136,6 @@ private fun PermissionRecordRow(
                     "${permissionShortFa(record.permission)} • ${permissionGroupFa(record.groupKey)}",
                     color = colors.muted, fontSize = 12.sp,
                 )
-                Text(record.permission, color = colors.muted, fontSize = 10.sp)
             }
             if (record.dangerous) {
                 Icon(Icons.Default.Warning, contentDescription = "خطرناک", tint = Color(0xFFFB7185), modifier = Modifier.size(18.dp))
@@ -263,7 +264,7 @@ internal fun DeviceDetailScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "«در دسترس» با «خالی (free)» متفاوت است: حافظه در دسترس شامل حافظه کشِ قابل آزادسازی است. همسفر برنامه‌های دیگر را نمی‌بندد و قابلیت پاکسازی RAM ندارد.",
+                        "«در دسترس» با «خالی (free)» متفاوت است: حافظه در دسترس شامل حافظه کشِ قابل آزادسازی است. هم‌سفر برنامه‌های دیگر را نمی‌بندد و قابلیت پاکسازی RAM ندارد.",
                         color = colors.muted, fontSize = 12.sp,
                     )
                 }
@@ -292,6 +293,101 @@ internal fun findingCategoryFa(category: String): String = when (category) {
     else -> category
 }
 
+/** Persian finding title; also translates legacy English titles stored by older scans. */
+private fun findingTitleFa(title: String): String {
+    val translated = when (title) {
+        "Storage space is low" -> "فضای ذخیره‌سازی کم است"
+        "Many visible apps" -> "تعداد برنامه‌های قابل مشاهده زیاد است"
+        "An app holds many dangerous permissions" -> "یک برنامه مجوزهای خطرناک زیادی دارد"
+        "Large media file" -> "فایل رسانه‌ای بزرگ"
+        "Old media file" -> "فایل رسانه‌ای قدیمی"
+        else -> title
+    }
+    return fa(translated)
+}
+
+/** Persian finding description; translates the legacy English formats with their numbers. */
+private fun findingDescriptionFa(description: String): String {
+    val lowSpace = Regex("""Less than (\d+)% of the (.+) volume is free\.""")
+        .matchEntire(description)
+    if (lowSpace != null) {
+        val (percent, location) = lowSpace.destructured
+        val locationFa = when (location.trim()) {
+            "internal" -> "حافظه داخلی"
+            "external_files" -> "حافظه خارجی برنامه"
+            else -> location.trim()
+        }
+        return "کمتر از ${fa(percent)}٪ از حجم «$locationFa» آزاد است."
+    }
+    val manyApps = Regex("""More than (\d+) apps are visible to Hamsafar\.""")
+        .matchEntire(description)
+    if (manyApps != null) {
+        return "بیش از ${fa(manyApps.groupValues[1])} برنامه برای هم‌سفر قابل مشاهده است."
+    }
+    val broad = Regex("""At least one visible app has (\d+) granted dangerous permissions\.""")
+        .matchEntire(description)
+    if (broad != null) {
+        return "دست‌کم یک برنامه ${fa(broad.groupValues[1])} مجوز خطرناکِ اعطاشده دارد."
+    }
+    if (description == "A media file of at least 1 GB was found in the permitted scope.") {
+        return "یک فایل رسانه‌ای حداقل ۱ گیگابایتی در محدوده مجاز یافت شد."
+    }
+    val old = Regex("""A media file not modified for at least (\d+) year\(s\) was found in the permitted scope\.""")
+        .matchEntire(description)
+    if (old != null) {
+        return "یک فایل رسانه‌ای که دست‌کم ${fa(old.groupValues[1])} سال تغییر نکرده است در محدوده مجاز یافت شد."
+    }
+    return fa(description)
+}
+
+private fun evidenceKeyFa(key: String): String = when (key) {
+    "location" -> "مکان"
+    "free_percent" -> "درصد فضای آزاد"
+    "visible_app_count" -> "تعداد برنامه‌های قابل مشاهده"
+    "max_dangerous_granted" -> "بیشترین مجوز خطرناکِ اعطاشده در یک برنامه"
+    "size_tier_gb" -> "اندازه تقریبی (گیگابایت)"
+    "age_tier_years" -> "عمر تقریبی (سال)"
+    "shared_scope" -> "محدوده بررسی"
+    else -> fa(key.replace('_', ' '))
+}
+
+private fun evidenceValueFa(key: String, value: Any?): String {
+    val raw = value?.toString() ?: return "—"
+    val translated = when {
+        key == "location" && raw == "internal" -> "حافظه داخلی"
+        key == "location" && raw == "external_files" -> "حافظه خارجی برنامه"
+        key == "shared_scope" && raw == "mediastore" -> "رسانه مشترک"
+        else -> raw
+    }
+    return fa(translated)
+}
+
+private fun recommendationKeyFa(key: String): String = when (key) {
+    "action" -> "اقدام پیشنهادی"
+    else -> fa(key.replace('_', ' '))
+}
+
+private fun recommendationValueFa(key: String, value: Any?): String {
+    val raw = value?.toString() ?: return "—"
+    val translated = when {
+        key == "action" && raw == "review_large_files" -> "بررسی فایل‌های بزرگ"
+        key == "action" && raw == "review_apps" -> "بررسی برنامه‌ها"
+        key == "action" && raw == "review_permissions" -> "بررسی مجوزها"
+        key == "action" && raw == "review_file" -> "بررسی فایل مرتبط"
+        else -> raw
+    }
+    return fa(translated)
+}
+
+private fun findingStatusFa(status: String): String = when (status) {
+    "open" -> "باز"
+    "closed" -> "بسته"
+    "resolved" -> "برطرف‌شده"
+    "confirmed" -> "تأییدشده"
+    "dismissed" -> "ردشده"
+    else -> fa(status)
+}
+
 @Composable
 internal fun FindingsDetailScreen(
     state: ScannerSectionState<FindingsUi>,
@@ -308,7 +404,8 @@ internal fun FindingsDetailScreen(
             }
             val colors = LocalAppColors.current
             Column(modifier = Modifier.fillMaxSize()) {
-                ChipRow(
+                FilterDropdown(
+                    label = "شدت",
                     options = listOf<Pair<FindingSeverity?, String>>(null to "همه") +
                         FindingSeverity.entries.map { it to severityFa(it).first },
                     selected = severityFilter, onSelect = onSeverityChange,
@@ -357,9 +454,9 @@ private fun FindingRow(finding: ScannerFinding, onClick: () -> Unit) {
                 Text(findingCategoryFa(finding.category), color = colors.muted, fontSize = 12.sp)
             }
             Spacer(Modifier.height(6.dp))
-            Text(finding.title, color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(findingTitleFa(finding.title), color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             finding.description?.let {
-                Text(it, color = colors.muted, fontSize = 12.sp)
+                Text(findingDescriptionFa(it), color = colors.muted, fontSize = 12.sp)
             }
         }
     }
@@ -385,7 +482,7 @@ internal fun FindingDetailScreen(
                 modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             ) {
                 DetailCard("یافته") {
-                    KvRow("عنوان", finding.title)
+                    KvRow("عنوان", findingTitleFa(finding.title))
                     KvRow("دسته", findingCategoryFa(finding.category))
                     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("شدت", color = colors.muted, fontSize = 13.sp)
@@ -397,13 +494,13 @@ internal fun FindingDetailScreen(
                             Text(severityLabel, color = severityColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    KvRow("وضعیت", fa(finding.status))
-                    KvRow("اطمینان", finding.confidence?.let { fa(it.toString()) } ?: "ناموجود")
+                    KvRow("وضعیت", findingStatusFa(finding.status))
+                    KvRow("اطمینان", finding.confidence?.let { "${faNum((it * 100).toInt())}٪" } ?: "ناموجود")
                 }
                 Spacer(Modifier.height(12.dp))
                 DetailCard("شرح و شواهد") {
                     finding.description?.let {
-                        Text(it, color = colors.ink, fontSize = 13.sp)
+                        Text(findingDescriptionFa(it), color = colors.ink, fontSize = 13.sp)
                         Spacer(Modifier.height(8.dp))
                     }
                     val evidence = finding.evidence
@@ -411,7 +508,7 @@ internal fun FindingDetailScreen(
                         Text("شواهد عددی در دسترس نیست.", color = colors.muted, fontSize = 13.sp)
                     } else {
                         evidence.forEach { (key, value) ->
-                            KvRow(fa(key), fa(value?.toString() ?: "—"))
+                            KvRow(evidenceKeyFa(key), evidenceValueFa(key, value))
                         }
                     }
                     Spacer(Modifier.height(6.dp))
@@ -427,7 +524,7 @@ internal fun FindingDetailScreen(
                         Text("پیشنهاد مشخصی ثبت نشده است.", color = colors.muted, fontSize = 13.sp)
                     } else {
                         recommendation.forEach { (key, value) ->
-                            KvRow(fa(key), fa(value?.toString() ?: "—"))
+                            KvRow(recommendationKeyFa(key), recommendationValueFa(key, value))
                         }
                     }
                     Text(
@@ -466,7 +563,7 @@ internal fun AccessDetailScreen(
             Column(
                 modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             ) {
-                DetailCard("دسترسی به آمار استفاده (Usage Access)") {
+                DetailCard("دسترسی به آمار استفاده") {
                     Text(
                         "چرا لازم است؟ برای مدت استفاده و آخرین استفاده برنامه‌ها. بدون آن، این مقادیر «ناموجود» نمایش داده می‌شوند (نه صفر).",
                         color = colors.muted, fontSize = 13.sp,
@@ -475,10 +572,10 @@ internal fun AccessDetailScreen(
                     KvRow("وضعیت فعلی (زنده)", if (usageGrantedNow) "اعطا شده" else "اعطا نشده")
                     KvRow(
                         "آخرین وضعیت ثبت‌شده اسکن",
-                        access.usageState?.let { "${fa(it.state)} — بررسی: ${faDate(it.observedAtEpochMs)}" } ?: "ثبت نشده",
+                        access.usageState?.let { "${permissionStateFa(it.state)} — بررسی: ${faDate(it.observedAtEpochMs)}" } ?: "ثبت نشده",
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text("لغو: تنظیمات سیستم > دسترسی ویژه برنامه > دسترسی به آمار استفاده > همسفر > خاموش.", color = colors.muted, fontSize = 12.sp)
+                    Text("لغو: تنظیمات سیستم > دسترسی ویژه برنامه > دسترسی به آمار استفاده > هم‌سفر > خاموش.", color = colors.muted, fontSize = 12.sp)
                     if (onOpenUsageSettings != null) {
                         Spacer(Modifier.height(10.dp))
                         DetailActionButton("باز کردن تنظیمات آمار استفاده", onOpenUsageSettings)
@@ -494,10 +591,10 @@ internal fun AccessDetailScreen(
                     KvRow("وضعیت فعلی (زنده)", if (mediaGrantedNow) "اعطا شده (حداقل یکی از مجوزهای رسانه)" else "اعطا نشده")
                     KvRow(
                         "آخرین وضعیت ثبت‌شده اسکن",
-                        access.mediaState?.let { "${fa(it.state)} — بررسی: ${faDate(it.observedAtEpochMs)}" } ?: "ثبت نشده",
+                        access.mediaState?.let { "${permissionStateFa(it.state)} — بررسی: ${faDate(it.observedAtEpochMs)}" } ?: "ثبت نشده",
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text("لغو: تنظیمات سیستم > برنامه‌ها > همسفر > مجوزها.", color = colors.muted, fontSize = 12.sp)
+                    Text("لغو: تنظیمات سیستم > برنامه‌ها > هم‌سفر > مجوزها.", color = colors.muted, fontSize = 12.sp)
                     if (onOpenMediaSettings != null) {
                         Spacer(Modifier.height(10.dp))
                         DetailActionButton("باز کردن تنظیمات برنامه", onOpenMediaSettings)

@@ -19,8 +19,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -59,7 +65,8 @@ internal fun AppsDetailScreen(
             )
             Column(modifier = Modifier.fillMaxSize()) {
                 SearchField(query, onQueryChange, "جست‌وجو بر اساس نام یا شناسه بسته…")
-                ChipRow(
+                FilterDropdown(
+                    label = "مرتب‌سازی",
                     options = listOf(
                         ScannerDetailLogic.AppSort.NAME to "نام",
                         ScannerDetailLogic.AppSort.STORAGE_DESC to "حجم: بزرگ‌ترین",
@@ -70,7 +77,8 @@ internal fun AppsDetailScreen(
                     selected = sort,
                     onSelect = onSortChange,
                 )
-                ChipRow(
+                FilterDropdown(
+                    label = "فیلتر",
                     options = listOf(
                         ScannerDetailLogic.AppFilter.ALL to "همه",
                         ScannerDetailLogic.AppFilter.DANGEROUS_GRANTED to "دارای مجوز خطرناک",
@@ -122,7 +130,6 @@ private fun AppRow(app: AppSummary, apps: AppsUi, onClick: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(app.label ?: app.packageName, color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Text(app.packageName, color = colors.muted, fontSize = 11.sp)
                 val meta = listOfNotNull(
                     app.versionName?.let { "نسخه ${fa(it)}" },
                     app.storageBytes?.let { faBytes(it) },
@@ -172,7 +179,6 @@ internal fun AppDetailScreen(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text(app.label ?: packageName, color = colors.ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(packageName, color = colors.muted, fontSize = 12.sp)
                     }
                 }
                 Spacer(Modifier.height(16.dp))
@@ -207,7 +213,7 @@ internal fun AppDetailScreen(
                     } else {
                         Text(
                             if (apps.usageByPackage.isEmpty())
-                                "آمار استفاده در دسترس نیست؛ احتمالاً دسترسی Usage Access داده نشده است. نبود داده به معنای «عدم استفاده» نیست."
+                                "آمار استفاده در دسترس نیست؛ احتمالاً دسترسی «آمار استفاده» داده نشده است. نبود داده به معنای «عدم استفاده» نیست."
                             else "برای این برنامه در بازه انتخاب‌شده آماری ثبت نشده است.",
                             color = colors.muted, fontSize = 13.sp,
                         )
@@ -243,9 +249,6 @@ internal fun AppDetailScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(permissionShortFa(permission), color = colors.ink, fontSize = 13.sp)
-                                    Text(
-                                        permission, color = colors.muted, fontSize = 10.sp,
-                                    )
                                 }
                                 Text(
                                     when {
@@ -321,7 +324,8 @@ internal fun FilesDetailScreen(
                     )
                 }
                 SearchField(query, onQueryChange, "جست‌وجو در نام فایل…")
-                ChipRow(
+                FilterDropdown(
+                    label = "فیلتر",
                     options = listOf(
                         ScannerDetailLogic.FileFilter.ALL to "همه",
                         ScannerDetailLogic.FileFilter.LARGE to "بزرگ",
@@ -329,7 +333,8 @@ internal fun FilesDetailScreen(
                     ),
                     selected = filter, onSelect = onFilterChange,
                 )
-                ChipRow(
+                FilterDropdown(
+                    label = "مرتب‌سازی",
                     options = listOf(
                         ScannerDetailLogic.FileSort.SIZE_DESC to "بزرگ‌ترین",
                         ScannerDetailLogic.FileSort.SIZE_ASC to "کوچک‌ترین",
@@ -363,7 +368,7 @@ internal fun FilesDetailScreen(
                     }
                 }
                 Text(
-                    "تشخیص فایل‌های تکراری (Duplicate) در نسخه فعلی پشتیبانی نمی‌شود؛ هم‌نامی به‌تنهایی نشانه تکراری بودن نیست و فایلی به این عنوان علامت نمی‌خورد.",
+                    "تشخیص فایل‌های تکراری در نسخه فعلی پشتیبانی نمی‌شود؛ هم‌نامی به‌تنهایی نشانه تکراری بودن نیست و فایلی به این عنوان علامت نمی‌خورد.",
                     color = colors.muted, fontSize = 11.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
@@ -379,13 +384,32 @@ private fun FileRow(item: DiscoveredFileUi, onClick: () -> Unit) {
         if (item.isLarge) "بزرگ" else null,
         if (item.isOld) "قدیمی" else null,
     ).joinToString(" • ")
+    val fileKind = ScannerDetailLogic.fileKind(item.file.mimeType, item.file.localDisplayName)
+    val fileIcon = when (fileKind) {
+        "audio" -> Icons.Default.MusicNote
+        "video" -> Icons.Default.Movie
+        "image" -> Icons.Default.Image
+        "pdf" -> Icons.Default.PictureAsPdf
+        "text" -> Icons.Default.Description
+        "archive" -> Icons.Default.Archive
+        else -> Icons.Default.InsertDriveFile
+    }
+    val fileTint = when (fileKind) {
+        "audio" -> Color(0xFF8B7CF6)
+        "video" -> Color(0xFFFB7185)
+        "image" -> Color(0xFF2DD4BF)
+        "pdf" -> Color(0xFFF87171)
+        "text" -> Color(0xFFF2C94C)
+        "archive" -> Color(0xFFFB923C)
+        else -> Color(0xFF8B7CF6)
+    }
     GlassCard(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), cornerRadius = 18.dp) {
         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
-                modifier = Modifier.size(44.dp).clip(HamsafarShape.full).background(Color(0xFF8B7CF6).copy(0.25f)),
+                modifier = Modifier.size(44.dp).clip(HamsafarShape.full).background(fileTint.copy(0.25f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.Folder, contentDescription = null, tint = Color(0xFF8B7CF6), modifier = Modifier.size(22.dp))
+                Icon(fileIcon, contentDescription = null, tint = fileTint, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -398,9 +422,10 @@ private fun FileRow(item: DiscoveredFileUi, onClick: () -> Unit) {
                         if (categories.isNotBlank()) " • $categories" else "",
                     color = colors.muted, fontSize = 12.sp,
                 )
-                item.file.mimeType?.let {
-                    Text(fa(it), color = colors.muted, fontSize = 11.sp)
-                }
+                Text(
+                    ScannerDetailLogic.fileTypeFa(item.file.mimeType, item.file.localDisplayName),
+                    color = colors.muted, fontSize = 11.sp,
+                )
             }
         }
     }
@@ -427,8 +452,8 @@ internal fun FileDetailScreen(
                     KvRow("نام", item.file.localDisplayName ?: "ناموجود")
                     KvRow("حجم", faBytes(item.file.sizeBytes))
                     KvRow("آخرین تغییر", faDate(item.file.modifiedAtEpochMs))
-                    KvRow("نوع (MIME)", item.file.mimeType ?: "ناموجود")
-                    KvRow("محدوده دسترسی", "رسانه مشترک (MediaStore) — فقط متادیتا، بدون مسیر کامل")
+                    KvRow("نوع فایل", ScannerDetailLogic.fileTypeFa(item.file.mimeType, item.file.localDisplayName))
+                    KvRow("محدوده دسترسی", "رسانه مشترک — فقط متادیتا، بدون مسیر کامل")
                 }
                 Spacer(Modifier.height(12.dp))
                 DetailCard("چرا در نتایج آمده است؟") {
@@ -442,7 +467,7 @@ internal fun FileDetailScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    "حذف فایل در نسخه فعلی فعال نیست؛ همسفر به‌صورت خودکار هیچ فایلی را حذف نمی‌کند.",
+                    "حذف فایل در نسخه فعلی فعال نیست؛ هم‌سفر به‌صورت خودکار هیچ فایلی را حذف نمی‌کند.",
                     color = colors.muted, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(24.dp))

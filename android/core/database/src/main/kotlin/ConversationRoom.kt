@@ -119,6 +119,57 @@ data class ChatAttachmentEntity(
     val checksum: String?,
 )
 
+/**
+ * Durable answer to one structured question in an assistant message.
+ * [messageId] is the assistant message that carried the question;
+ * [selectedOptionIds] is a JSON string array. The row is keyed by
+ * (messageId, questionId) so re-submission can never duplicate it, and
+ * cascades with its conversation.
+ */
+@Entity(
+    tableName = "question_answers",
+    primaryKeys = ["messageId", "questionId"],
+    foreignKeys = [ForeignKey(
+        entity = ConversationEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["conversationId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [
+        Index(value = ["conversationId"]),
+        Index(value = ["messageId"]),
+    ],
+)
+data class QuestionAnswerEntity(
+    val messageId: String,
+    val questionId: String,
+    val conversationId: String,
+    /** JSON array of selected option ids (empty array when none). */
+    val selectedOptionIds: String,
+    val freeText: String?,
+    /** Full formatted answer text sent as the user message. */
+    val answerText: String,
+    val answeredAtEpochMs: Long,
+    /** Id of the user message carrying [answerText] (nullable for legacy rows). */
+    val userMessageId: String?,
+)
+
+@Dao
+interface QuestionAnswerDao {
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insert(answer: QuestionAnswerEntity): Long
+
+    @Query(
+        "SELECT * FROM question_answers WHERE conversationId = :conversationId " +
+            "ORDER BY answeredAtEpochMs ASC, messageId ASC, questionId ASC"
+    )
+    fun forConversation(conversationId: String): List<QuestionAnswerEntity>
+
+    @Query("SELECT * FROM question_answers WHERE messageId = :messageId ORDER BY answeredAtEpochMs ASC")
+    fun forMessage(messageId: String): List<QuestionAnswerEntity>
+}
+
 @Dao
 interface AttachmentDao {
 
@@ -303,5 +354,27 @@ val MIGRATION_3_4_ATTACHMENTS: Migration = object : Migration(3, 4) {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_attachments_conversationId` ON `chat_attachments` (`conversationId`)")
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_attachments_messageId` ON `chat_attachments` (`messageId`)")
+    }
+}
+
+/**
+ * v4 -> v5: adds durable structured-question answers. Existing
+ * conversations/messages are untouched; answers recorded before this
+ * schema simply have no row and their cards stay unanswered.
+ */
+val MIGRATION_4_5_QUESTION_ANSWERS: Migration = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `question_answers` (" +
+                "`messageId` TEXT NOT NULL, `questionId` TEXT NOT NULL, " +
+                "`conversationId` TEXT NOT NULL, `selectedOptionIds` TEXT NOT NULL, " +
+                "`freeText` TEXT, `answerText` TEXT NOT NULL, " +
+                "`answeredAtEpochMs` INTEGER NOT NULL, `userMessageId` TEXT, " +
+                "PRIMARY KEY(`messageId`, `questionId`), " +
+                "FOREIGN KEY(`conversationId`) REFERENCES `chat_conversations`(`id`) " +
+                "ON UPDATE NO ACTION ON DELETE CASCADE )"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_answers_conversationId` ON `question_answers` (`conversationId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_question_answers_messageId` ON `question_answers` (`messageId`)")
     }
 }

@@ -279,7 +279,10 @@ object ScannerUiMapper {
  * section states for the Compose UI. Reads are off the main thread
  * by the caller's dispatcher; failures surface as [ScannerSectionState.ErrorState].
  */
-class ScannerController(private val store: ScannerLocalStore) {
+class ScannerController(
+    private val store: ScannerLocalStore,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
 
     private data class Latest(
         val session: ScannerSession?,
@@ -302,12 +305,12 @@ class ScannerController(private val store: ScannerLocalStore) {
     private suspend fun latest(): Latest {
         loadMutex.withLock {
             val cached = cachedLatest
-            if (cached != null && System.currentTimeMillis() - cachedAtMs < LOAD_TTL_MS) {
+            if (cached != null && nowMs() - cachedAtMs < LOAD_TTL_MS) {
                 return cached
             }
             val loaded = loadLatest()
             cachedLatest = loaded
-            cachedAtMs = System.currentTimeMillis()
+            cachedAtMs = nowMs()
             return loaded
         }
     }

@@ -3,11 +3,14 @@ package app.hamsafar.android.feature.chat
 import app.hamsafar.android.core.database.ChatMessageEntity
 import app.hamsafar.android.core.database.ConversationDao
 import app.hamsafar.android.core.database.ConversationEntity
+import app.hamsafar.android.core.database.QuestionAnswerDao
+import app.hamsafar.android.core.database.QuestionAnswerEntity
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 
 /**
  * Local-first conversation repository over the Room [ConversationDao].
@@ -24,6 +27,7 @@ class ConversationRepository(
     private val dao: ConversationDao,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val questionAnswerDao: QuestionAnswerDao? = null,
 ) {
     private val writeMutex = Mutex()
 
@@ -46,7 +50,23 @@ class ConversationRepository(
     }
 
     suspend fun loadMessages(conversationId: String): List<ChatMessage> = io {
-        dao.messagesFor(conversationId).mapNotNull { it.toChatMessage() }
+        val answersByMessage = questionAnswerDao
+            ?.forConversation(conversationId)
+            .orEmpty()
+            .groupBy { it.messageId }
+        dao.messagesFor(conversationId).mapNotNull { entity ->
+            val message = entity.toChatMessage()
+            if (message is ChatMessage.Assistant) {
+                val answers = answersByMessage[message.id].orEmpty().map { it.toModel() }
+                if (answers.isEmpty()) message else message.copy(questionAnswers = answers)
+            } else {
+                message
+            }
+        }
+    }
+
+    suspend fun loadQuestionAnswers(conversationId: String): List<StoredQuestionAnswer> = io {
+        questionAnswerDao?.forConversation(conversationId).orEmpty().map { it.toModel() }
     }
 
     /**
@@ -136,6 +156,40 @@ class ConversationRepository(
         }
     }
 
+    /**
+     * Persists the answer submitted for one structured question in the
+     * assistant [messageId]. Idempotent per (messageId, questionId): a
+     * retry or double submit never duplicates the row.
+     */
+    suspend fun recordQuestionAnswer(
+        conversationId: String,
+        messageId: String,
+        questionId: String,
+        selectedOptionIds: List<String>,
+        freeText: String?,
+        answerText: String,
+        answeredAtEpochMs: Long,
+        userMessageId: String? = null,
+    ) = writeMutex.withLock {
+        val answerDao = questionAnswerDao ?: return@withLock
+        val cleanAnswer = answerText.trim()
+        if (cleanAnswer.isEmpty() || messageId.isBlank() || questionId.isBlank()) return@withLock
+        io {
+            answerDao.insert(
+                QuestionAnswerEntity(
+                    messageId = messageId,
+                    questionId = questionId,
+                    conversationId = conversationId,
+                    selectedOptionIds = JSONArray(selectedOptionIds).toString(),
+                    freeText = freeText?.trim()?.ifBlank { null },
+                    answerText = cleanAnswer,
+                    answeredAtEpochMs = answeredAtEpochMs,
+                    userMessageId = userMessageId,
+                )
+            )
+        }
+    }
+
     suspend fun updateUserMessage(
         conversationId: String,
         messageId: String,
@@ -219,3 +273,24 @@ private fun ChatMessageEntity.toChatMessage(): ChatMessage? = when (role) {
     "system" -> ChatMessage.System(text = content, timestamp = createdAtEpochMs)
     else -> null
 }
+
+private fun QuestionAnswerEntity.toModel(): StoredQuestionAnswer = StoredQuestionAnswer(
+    messageId = messageId,
+    questionId = questionId,
+    conversationId = conversationId,
+    selectedOptionIds = decodeOptionIds(selectedOptionIds),
+    freeText = freeText,
+    answerText = answerText,
+    answeredAtEpochMs = answeredAtEpochMs,
+    userMessageId = userMessageId,
+)
+
+private fun decodeOptionIds(raw: String): List<String> = runCatching {
+    val array = JSONArray(raw)
+    buildList {
+        for (index in 0 until array.length()) {
+            val value = array.optString(index, "")
+            if (value.isNotBlank()) add(value)
+        }
+    }
+}.getOrDefault(emptyList())

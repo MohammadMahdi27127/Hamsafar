@@ -341,6 +341,11 @@ object ScannerJson {
                 largeFiles = parseFiles("largeFiles"),
                 oldFiles = parseFiles("oldFiles"),
             )
+        }.onFailure { error ->
+            // A decode failure must not be indistinguishable from
+            // "no snapshot collected": surface it in logcat. Guarded
+            // because android.util.Log is a stub in JVM unit tests.
+            runCatching { android.util.Log.w("ScannerJson", "snapshot decode failed", error) }
         }.getOrNull()
     }
 

@@ -87,6 +87,7 @@ fun ScannerScreen(
     storage: ScannerSectionState<StorageUi> = ScannerSectionState.Loading,
     findings: ScannerSectionState<FindingsUi> = ScannerSectionState.Loading,
     access: ScannerSectionState<AccessUi> = ScannerSectionState.Loading,
+    scanProgress: ScannerScanProgress = ScannerScanProgress(ScannerScanUiState.IDLE, 0),
     onRunScan: (ScanReportType) -> Unit = {},
     onCancelScan: () -> Unit = {},
     onBack: () -> Unit = {},
@@ -95,18 +96,13 @@ fun ScannerScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAppColors.current
-    var progress  by remember { mutableStateOf(0) }
-    var isScanning by remember { mutableStateOf(false) }
-
-    androidx.compose.runtime.LaunchedEffect(isScanning) {
-        if (!isScanning) return@LaunchedEffect
-        progress = 0
-        while (progress < 100) {
-            kotlinx.coroutines.delay(80)
-            progress = (progress + 1).coerceAtMost(100)
-        }
-        isScanning = false
-    }
+    // Progress/state come from the actual WorkManager job (observed
+    // by the host): ENQUEUED/RUNNING are scanning, percent is the
+    // worker-reported value and is 100 only after SUCCEEDED. There
+    // is deliberately no local timer here.
+    val isScanning = scanProgress.state == ScannerScanUiState.ENQUEUED ||
+        scanProgress.state == ScannerScanUiState.RUNNING
+    val progress = scanProgress.percent
 
     // ── Internal detail navigation (section B.12). Filter/sort/scroll
     // state lives here so returning from a sub-detail (app/file/finding)
@@ -217,13 +213,16 @@ fun ScannerScreen(
             ((available * 100) / total).toInt()
         } else null
     }
-    val hasNoScan = overview is ScannerSectionState.Empty ||
-        findings is ScannerSectionState.Empty
     fun countValue(count: Int?): String = count?.let { faNum(it) } ?: "—"
-    fun countSubtitle(count: Int?, label: String): String = when {
-        count != null -> label
-        hasNoScan -> "بدون اسکن"
-        else -> "در حال بارگذاری"
+    // Subtitle reflects the section's REAL state: a failed/denied
+    // read must never masquerade as endlessly "loading".
+    fun stateSubtitle(state: ScannerSectionState<*>, label: String): String = when (state) {
+        is ScannerSectionState.Content -> label
+        is ScannerSectionState.Empty -> "بدون اسکن"
+        is ScannerSectionState.PermissionRequired -> "نیازمند دسترسی سیستم"
+        is ScannerSectionState.Unsupported -> "در این دستگاه در دسترس نیست"
+        is ScannerSectionState.ErrorState -> "خطا در خواندن داده‌های اسکن"
+        ScannerSectionState.Loading -> "در حال بارگذاری"
     }
 
     AnimatedBackground(modifier = modifier.fillMaxSize()) {
@@ -280,13 +279,13 @@ fun ScannerScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ToolCard(
-                    "بررسی امنیتی", countValue(findingsCount), countSubtitle(findingsCount, "یافته ثبت‌شده"),
+                    "بررسی امنیتی", countValue(findingsCount), stateSubtitle(findings, "یافته ثبت‌شده"),
                     Icons.Default.Security, Color(0xFF2DD4BF), Modifier.weight(1f),
                     onClick = { detail = ScannerDestination.FINDINGS }
                 )
                 ToolCard(
                     "فایل‌های بلااستفاده", countValue(storageContent?.discoveredFiles?.size),
-                    countSubtitle(storageContent?.discoveredFiles?.size, "قابل بررسی در اسکن"),
+                    stateSubtitle(storage, "قابل بررسی در اسکن"),
                     Icons.Default.Folder, Color(0xFF8B7CF6), Modifier.weight(1f),
                     onClick = { detail = ScannerDestination.FILES }
                 )
@@ -298,14 +297,15 @@ fun ScannerScreen(
             ) {
                 ToolCard(
                     "مدیریت برنامه‌ها", countValue(appsCount),
-                    countSubtitle(appsCount, "برنامه قابل مشاهده"),
+                    stateSubtitle(apps, "برنامه قابل مشاهده"),
                     Icons.Default.Apps, Color(0xFFFB923C), Modifier.weight(1f), showDot = true,
                     onClick = { detail = ScannerDestination.APPS }
                 )
                 ToolCard(
                     "فضای ذخیره‌سازی",
                     freePercent?.let { "${faNum(it)}٪" } ?: "—",
-                    if (freePercent != null) "${faBytes(internalVolume?.availableBytes)} آزاد" else countSubtitle(null, ""),
+                    if (freePercent != null) "${faBytes(internalVolume?.availableBytes)} آزاد"
+                    else stateSubtitle(storage, "فضای آزاد در دسترس نیست"),
                     Icons.Default.Storage, colors.gold, Modifier.weight(1f),
                     onClick = { detail = ScannerDestination.STORAGE }
                 )
@@ -337,10 +337,8 @@ fun ScannerScreen(
                 GradientButton(
                     onClick = {
                         if (isScanning) {
-                            isScanning = false
                             onCancelScan()
                         } else {
-                            isScanning = true
                             onRunScan(ScanReportType.HYGIENE)
                         }
                     },
@@ -354,6 +352,19 @@ fun ScannerScreen(
                 }
             }
             // ── Scan details entry points (all state-backed) ───────────
+            when (scanProgress.state) {
+                ScannerScanUiState.FAILED -> Text(
+                    "اسکن انجام نشد. دوباره تلاش کنید.",
+                    color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                )
+                ScannerScanUiState.CANCELLED -> Text(
+                    "اسکن لغو شد.",
+                    color = colors.muted, fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                )
+                else -> Unit
+            }
             Spacer(Modifier.height(10.dp))
             Text(
                 "جزئیات اسکن",
@@ -366,9 +377,13 @@ fun ScannerScreen(
             )
             DetailRow(
                 title = "دستگاه و حافظه",
-                subtitle = countSubtitle(
-                    (device as? ScannerSectionState.Content)?.value?.device?.model?.let { 1 },
-                    "مشخصات و RAM آخرین اسکن",
+                subtitle = stateSubtitle(
+                    device,
+                    if ((device as? ScannerSectionState.Content)?.value?.device?.model != null) {
+                        "مشخصات و RAM آخرین اسکن"
+                    } else {
+                        "حافظه آخرین اسکن"
+                    },
                 ),
                 icon = Icons.Default.Memory,
                 color = Color(0xFF38BDF8),
@@ -376,21 +391,21 @@ fun ScannerScreen(
             )
             DetailRow(
                 title = "مجوزهای برنامه‌ها",
-                subtitle = countSubtitle(permissionsCount, "برنامه بررسی‌شده از نظر مجوز"),
+                subtitle = stateSubtitle(permissions, "برنامه بررسی‌شده از نظر مجوز"),
                 icon = Icons.Default.Security,
                 color = Color(0xFF8B7CF6),
                 onClick = { detail = ScannerDestination.PERMISSIONS },
             )
             DetailRow(
                 title = "یافته‌های امنیتی",
-                subtitle = countSubtitle(findingsCount, "یافته ثبت‌شده در اسکن"),
+                subtitle = stateSubtitle(findings, "یافته ثبت‌شده در اسکن"),
                 icon = Icons.Default.Assignment,
                 color = Color(0xFFF2C94C),
                 onClick = { detail = ScannerDestination.FINDINGS },
             )
             DetailRow(
                 title = "مدیریت دسترسی‌ها",
-                subtitle = "Usage Access و دسترسی رسانه",
+                subtitle = "دسترسی آمار استفاده و دسترسی رسانه",
                 icon = Icons.Default.CheckCircle,
                 color = Color(0xFF2DD4BF),
                 onClick = { detail = ScannerDestination.ACCESS_MANAGEMENT },

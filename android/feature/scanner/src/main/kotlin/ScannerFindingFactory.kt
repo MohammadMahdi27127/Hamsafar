@@ -45,8 +45,8 @@ object ScannerFindingFactory {
                         id = idFactory(), reportId = reportId,
                         category = "storage_pressure",
                         severity = if (ratio < CRITICAL_FREE_RATIO) FindingSeverity.HIGH else FindingSeverity.MEDIUM,
-                        title = "Storage space is low",
-                        description = "Less than ${freePercent}% of the ${volume.locationKey} volume is free.",
+                        title = "فضای ذخیره‌سازی کم است",
+                        description = "کمتر از ${freePercent}٪ از حجم «${volumeLabelFa(volume.locationKey)}» آزاد است.",
                         evidence = mapOf(
                             "location" to volume.locationKey,
                             "free_percent" to freePercent,
@@ -64,8 +64,8 @@ object ScannerFindingFactory {
                     id = idFactory(), reportId = reportId,
                     category = "many_apps",
                     severity = FindingSeverity.INFO,
-                    title = "Many visible apps",
-                    description = "More than $MANY_APPS_THRESHOLD apps are visible to Hamsafar.",
+                    title = "تعداد برنامه‌های قابل مشاهده زیاد است",
+                    description = "بیش از $MANY_APPS_THRESHOLD برنامه برای هم‌سفر قابل مشاهده است.",
                     evidence = mapOf("visible_app_count" to apps.size),
                     confidence = 0.9,
                     recommendation = mapOf("action" to "review_apps"),
@@ -78,8 +78,8 @@ object ScannerFindingFactory {
                     id = idFactory(), reportId = reportId,
                     category = "broad_permissions",
                     severity = FindingSeverity.LOW,
-                    title = "An app holds many dangerous permissions",
-                    description = "At least one visible app has $maxDangerous granted dangerous permissions.",
+                    title = "یک برنامه مجوزهای خطرناک زیادی دارد",
+                    description = "دست‌کم یک برنامه ${maxDangerous} مجوز خطرناکِ اعطاشده دارد.",
                     evidence = mapOf("max_dangerous_granted" to maxDangerous),
                     confidence = 0.8,
                     recommendation = mapOf("action" to "review_permissions"),
@@ -92,8 +92,8 @@ object ScannerFindingFactory {
                 id = idFactory(), reportId = reportId,
                 category = "large_file",
                 severity = FindingSeverity.LOW,
-                title = "Large media file",
-                description = "A media file of at least 1 GB was found in the permitted scope.",
+                title = "فایل رسانه‌ای بزرگ",
+                description = "یک فایل رسانه‌ای حداقل ۱ گیگابایتی در محدوده مجاز یافت شد.",
                 evidence = mapOf(
                     "size_tier_gb" to (file.sizeBytes / 1_000_000_000L).toInt(),
                     "shared_scope" to "mediastore",
@@ -110,8 +110,8 @@ object ScannerFindingFactory {
                 id = idFactory(), reportId = reportId,
                 category = "old_file",
                 severity = FindingSeverity.INFO,
-                title = "Old media file",
-                description = "A media file not modified for at least $ageYears year(s) was found in the permitted scope.",
+                title = "فایل رسانه‌ای قدیمی",
+                description = "یک فایل رسانه‌ای که دست‌کم $ageYears سال تغییر نکرده است در محدوده مجاز یافت شد.",
                 evidence = mapOf(
                     "age_tier_years" to ageYears,
                     "shared_scope" to "mediastore",
@@ -123,6 +123,13 @@ object ScannerFindingFactory {
         }
 
         return out
+    }
+
+    /** Persian user-facing name for a coarse volume location key. */
+    private fun volumeLabelFa(locationKey: String): String = when (locationKey) {
+        "internal" -> "حافظه داخلی"
+        "external_files" -> "حافظه خارجی برنامه"
+        else -> locationKey
     }
 
     /** Aggregate-only summary for the session record (backend-capped). */

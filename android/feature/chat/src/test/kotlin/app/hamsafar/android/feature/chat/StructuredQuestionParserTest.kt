@@ -99,7 +99,42 @@ class StructuredQuestionParserTest {
             options = listOf(QuestionOption("a", "شنبه"), QuestionOption("b", "یکشنبه")),
         )
         val answer = StructuredQuestionParser.formatAnswer(q, listOf(q.options[0]), "  صبح  ")
-        assertEquals("پاسخ به سؤال: کدام روز؟\nگزینه‌های انتخاب‌شده:\n- شنبه\nمتن آزاد: صبح", answer)
+        assertEquals("پاسخ به سؤال: کدام روز؟ شنبه — صبح", answer)
+    }
+
+    @Test
+    fun `parses canonical question type shape`() {
+        val raw = "```hamsafar-question\n" +
+            "{\"type\":\"question\",\"text\":\"برنامهٔ اصلی فردا از چه ساعتی شروع می‌شود؟\",\"options\":[\"۸ صبح\",\"۹ صبح\",\"۱۰ صبح\"],\"allowFreeText\":true}\n```"
+        val parsed = StructuredQuestionParser.parse(raw, "m8")
+        assertEquals(1, parsed.questions.size)
+        val q = parsed.questions.single()
+        assertEquals("برنامهٔ اصلی فردا از چه ساعتی شروع می‌شود؟", q.question)
+        assertEquals(QuestionSelectionMode.SINGLE, q.selectionMode)
+        assertTrue(q.allowFreeText)
+        assertEquals(listOf("۸ صبح", "۹ صبح", "۱۰ صبح"), q.options.map { it.label })
+        assertEquals("", parsed.displayText)
+    }
+
+    @Test
+    fun `invalid canonical question shape falls back to plain text`() {
+        val raw = "```hamsafar-question\n{\"type\":\"question\",\"text\":\"؟\",\"options\":[\"فقط یکی\"]}\n```"
+        val parsed = StructuredQuestionParser.parse(raw, "m9")
+        assertTrue(parsed.questions.isEmpty())
+        assertEquals(raw, parsed.displayText)
+    }
+
+    @Test
+    fun `submission carries selected ids labels and trimmed free text`() {
+        val q = StructuredQuestion(
+            "q", "کدام روز؟", QuestionSelectionMode.SINGLE, allowFreeText = true,
+            options = listOf(QuestionOption("a", "شنبه"), QuestionOption("b", "یکشنبه")),
+        )
+        val submission = StructuredQuestionParser.submission(q, listOf(q.options[1]), "  صبح  ")
+        assertEquals(listOf("b"), submission.selectedOptionIds)
+        assertEquals(listOf("یکشنبه"), submission.selectedOptionLabels)
+        assertEquals("صبح", submission.freeText)
+        assertEquals("پاسخ به سؤال: کدام روز؟ یکشنبه — صبح", submission.answerText)
     }
 
     @Test

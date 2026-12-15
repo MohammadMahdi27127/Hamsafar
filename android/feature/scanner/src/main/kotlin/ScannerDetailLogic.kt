@@ -129,6 +129,97 @@ object ScannerDetailLogic {
         else -> "other"
     }
 
+    /** Persian label for a known Android permission; unknown ones keep their
+     *  short technical suffix (last dot segment) so nothing is invented. */
+    fun permissionLabelFa(permission: String): String = when (permission) {
+        "android.permission.CAMERA" -> "دوربین"
+        "android.permission.RECORD_AUDIO" -> "ضبط صدا"
+        "android.permission.ACCESS_FINE_LOCATION" -> "موقعیت مکانی دقیق"
+        "android.permission.ACCESS_COARSE_LOCATION" -> "موقعیت مکانی تقریبی"
+        "android.permission.ACCESS_BACKGROUND_LOCATION" -> "موقعیت مکانی در پس‌زمینه"
+        "android.permission.READ_CONTACTS" -> "خواندن مخاطبین"
+        "android.permission.WRITE_CONTACTS" -> "نوشتن مخاطبین"
+        "android.permission.GET_ACCOUNTS" -> "حساب‌های کاربری"
+        "android.permission.READ_EXTERNAL_STORAGE" -> "خواندن حافظه خارجی"
+        "android.permission.WRITE_EXTERNAL_STORAGE" -> "نوشتن حافظه خارجی"
+        "android.permission.READ_MEDIA_IMAGES" -> "تصاویر"
+        "android.permission.READ_MEDIA_VIDEO" -> "ویدیوها"
+        "android.permission.READ_MEDIA_AUDIO" -> "فایل‌های صوتی"
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED" -> "تصاویر انتخاب‌شده"
+        "android.permission.READ_PHONE_STATE" -> "وضعیت و شناسه تلفن"
+        "android.permission.CALL_PHONE" -> "برقراری تماس"
+        "android.permission.READ_CALL_LOG" -> "خواندن گزارش تماس‌ها"
+        "android.permission.WRITE_CALL_LOG" -> "نوشتن گزارش تماس‌ها"
+        "android.permission.READ_PHONE_NUMBERS" -> "خواندن شماره تلفن"
+        "android.permission.POST_NOTIFICATIONS" -> "نمایش اعلان‌ها"
+        "android.permission.BODY_SENSORS" -> "حسگرهای بدن"
+        "android.permission.BODY_SENSORS_BACKGROUND" -> "حسگرهای بدن در پس‌زمینه"
+        "android.permission.SEND_SMS" -> "ارسال پیامک"
+        "android.permission.RECEIVE_SMS" -> "دریافت پیامک"
+        "android.permission.READ_SMS" -> "خواندن پیامک"
+        "android.permission.READ_CALENDAR" -> "خواندن تقویم"
+        "android.permission.WRITE_CALENDAR" -> "نوشتن تقویم"
+        "android.permission.BLUETOOTH" -> "بلوتوث"
+        "android.permission.BLUETOOTH_CONNECT" -> "اتصال بلوتوث"
+        "android.permission.BLUETOOTH_SCAN" -> "جست‌وجوی بلوتوث"
+        "android.permission.BLUETOOTH_ADVERTISE" -> "پخش بلوتوث"
+        "android.permission.NFC" -> "ارتباط میدان نزدیک"
+        "android.permission.ACCESS_WIFI_STATE" -> "وضعیت وای‌فای"
+        "android.permission.CHANGE_WIFI_STATE" -> "تغییر تنظیمات وای‌فای"
+        "android.permission.ACCESS_NETWORK_STATE" -> "وضعیت شبکه"
+        "android.permission.INTERNET" -> "دسترسی به اینترنت"
+        "android.permission.VIBRATE" -> "لرزش"
+        "android.permission.WAKE_LOCK" -> "جلوگیری از خواب صفحه"
+        "android.permission.FOREGROUND_SERVICE" -> "اجرای سرویس پس‌زمینه"
+        "android.permission.SYSTEM_ALERT_WINDOW" -> "نمایش روی برنامه‌های دیگر"
+        "android.permission.REQUEST_INSTALL_PACKAGES" -> "درخواست نصب برنامه‌ها"
+        "android.permission.SCHEDULE_EXACT_ALARM" -> "هشدار دقیق زمانی"
+        "android.permission.USE_BIOMETRIC" -> "احراز هویت بیومتریک"
+        "android.permission.USE_FINGERPRINT" -> "اثر انگشت"
+        else -> permission.substringAfterLast('.', permission)
+    }
+
+    /**
+     * Coarse kind of a discovered file for its icon/label: `audio`,
+     * `video`, `image`, `pdf`, `text`, `archive` or `other`. The MIME
+     * type wins; the display-name extension is only a fallback.
+     */
+    fun fileKind(mimeType: String?, displayName: String? = null): String {
+        val mime = mimeType?.lowercase()?.trim().orEmpty()
+        when {
+            mime.startsWith("audio/") -> return "audio"
+            mime.startsWith("video/") -> return "video"
+            mime.startsWith("image/") -> return "image"
+            mime == "application/pdf" -> return "pdf"
+            mime.startsWith("text/") ||
+                mime.contains("msword") || mime.contains("officedocument") -> return "text"
+            mime.contains("zip") || mime.contains("compressed") ||
+                mime.contains("archive") || mime.contains("tar") -> return "archive"
+        }
+        val ext = displayName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        return when (ext) {
+            "mp3", "wav", "aac", "ogg", "oga", "m4a", "flac", "opus", "amr" -> "audio"
+            "mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v" -> "video"
+            "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "svg" -> "image"
+            "pdf" -> "pdf"
+            "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rtf", "odt" -> "text"
+            "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> "archive"
+            else -> "other"
+        }
+    }
+
+    /** Persian type label for a discovered file (see [fileKind]). */
+    fun fileTypeFa(mimeType: String?, displayName: String? = null): String =
+        when (fileKind(mimeType, displayName)) {
+            "audio" -> "صوتی"
+            "video" -> "ویدیویی"
+            "image" -> "تصویر"
+            "pdf" -> "پی‌دی‌اف (PDF)"
+            "text" -> "سند/متن"
+            "archive" -> "فایل فشرده"
+            else -> if (mimeType.isNullOrBlank()) "نوع نامشخص" else "فایل"
+        }
+
     fun permissionRecords(perApp: List<AppPermissionsSnapshot>): List<PermissionRecord> =
         perApp.flatMap { snap ->
             val grantedSet = snap.grantedPermissions.toSet()

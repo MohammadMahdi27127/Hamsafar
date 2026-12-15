@@ -3,6 +3,8 @@ package app.hamsafar.android.feature.chat
 import app.hamsafar.android.core.database.ChatMessageEntity
 import app.hamsafar.android.core.database.ConversationDao
 import app.hamsafar.android.core.database.ConversationEntity
+import app.hamsafar.android.core.database.QuestionAnswerDao
+import app.hamsafar.android.core.database.QuestionAnswerEntity
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -180,6 +182,56 @@ class ConversationRepositoryTest {
         assertFalse(repository.loadMessages("c1").single { idOf(it) == "a1" } !is ChatMessage.Assistant)
     }
 
+    @Test
+    fun `question answer persists and is restored on reload`() = runBlocking {
+        val dao = FakeConversationDao()
+        val answers = FakeQuestionAnswerDao()
+        val repository = ConversationRepository(dao, clock = { 1_000L }, questionAnswerDao = answers)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "برنامه", 10L)
+        repository.recordAssistantMessage("c1", "a1", "برنامه پیشنهادی", 20L, "[{\"id\":\"q1\"}]")
+        repository.recordQuestionAnswer(
+            conversationId = "c1",
+            messageId = "a1",
+            questionId = "q1",
+            selectedOptionIds = listOf("b"),
+            freeText = "صبح زود",
+            answerText = "پاسخ به سؤال: کدام روز؟ یکشنبه — صبح زود",
+            answeredAtEpochMs = 42L,
+            userMessageId = "u2",
+        )
+
+        val reloaded = ConversationRepository(dao, clock = { 1_000L }, questionAnswerDao = answers)
+        val assistant = reloaded.loadMessages("c1").single { idOf(it) == "a1" } as ChatMessage.Assistant
+        assertEquals(1, assistant.questionAnswers.size)
+        val stored = assistant.questionAnswers.single()
+        assertEquals("a1", stored.messageId)
+        assertEquals("q1", stored.questionId)
+        assertEquals("c1", stored.conversationId)
+        assertEquals(listOf("b"), stored.selectedOptionIds)
+        assertEquals("صبح زود", stored.freeText)
+        assertEquals("پاسخ به سؤال: کدام روز؟ یکشنبه — صبح زود", stored.answerText)
+        assertEquals(42L, stored.answeredAtEpochMs)
+        assertEquals("u2", stored.userMessageId)
+        assertEquals(1, reloaded.loadQuestionAnswers("c1").size)
+    }
+
+    @Test
+    fun `duplicate question answer write is idempotent`() = runBlocking {
+        val dao = FakeConversationDao()
+        val answers = FakeQuestionAnswerDao()
+        val repository = ConversationRepository(dao, clock = { 1_000L }, questionAnswerDao = answers)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "برنامه", 10L)
+        repository.recordAssistantMessage("c1", "a1", "پاسخ", 20L, null)
+
+        repository.recordQuestionAnswer("c1", "a1", "q1", listOf("a"), null, "پاسخ به سؤال: ؟ شنبه", 30L, "u2")
+        repository.recordQuestionAnswer("c1", "a1", "q1", listOf("b"), null, "پاسخ به سؤال: ؟ یکشنبه", 31L, "u3")
+
+        val stored = repository.loadQuestionAnswers("c1")
+        assertEquals(1, stored.size)
+        assertEquals(30L, stored.single().answeredAtEpochMs)
+        assertEquals(listOf("a"), stored.single().selectedOptionIds)
+    }
+
     private fun textOf(message: ChatMessage): String = when (message) {
         is ChatMessage.User -> message.text
         is ChatMessage.Assistant -> message.text
@@ -292,4 +344,27 @@ private class FakeConversationDao : ConversationDao {
     override fun updateCount(id: String, count: Int) {
         rows[id]?.let { rows[id] = it.copy(messageCount = count) }
     }
+}
+
+/** In-memory [QuestionAnswerDao] mirroring the Room contract. */
+private class FakeQuestionAnswerDao : QuestionAnswerDao {
+
+    val answers = LinkedHashMap<Pair<String, String>, QuestionAnswerEntity>()
+
+    override fun insert(answer: QuestionAnswerEntity): Long {
+        val key = answer.messageId to answer.questionId
+        if (answers.containsKey(key)) return -1L
+        answers[key] = answer
+        return answers.size.toLong()
+    }
+
+    override fun forConversation(conversationId: String): List<QuestionAnswerEntity> =
+        answers.values
+            .filter { it.conversationId == conversationId }
+            .sortedBy { it.answeredAtEpochMs }
+
+    override fun forMessage(messageId: String): List<QuestionAnswerEntity> =
+        answers.values
+            .filter { it.messageId == messageId }
+            .sortedBy { it.answeredAtEpochMs }
 }

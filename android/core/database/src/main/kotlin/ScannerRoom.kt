@@ -10,6 +10,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -162,7 +163,12 @@ interface ScannerDao {
     @Query("SELECT * FROM scanner_sessions WHERE ownerKey = :ownerKey ORDER BY createdAtEpochMs DESC, id DESC")
     fun sessionsForOwner(ownerKey: String): List<ScannerSessionEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // @Upsert (UPDATE on conflict), NOT @Insert(REPLACE): SQLite
+    // REPLACE deletes the conflicting parent row before inserting,
+    // and that delete fires the ON DELETE CASCADE of every child
+    // table (jobs/findings/permission-states/outbox) — a session
+    // upsert must never wipe data saved for that session.
+    @Upsert
     fun upsertSession(session: ScannerSessionEntity)
 
     @Query("SELECT * FROM scanner_findings WHERE ownerKey = :ownerKey AND sessionId = :sessionId ORDER BY rowid")
@@ -184,10 +190,10 @@ interface ScannerDao {
     @Query("SELECT * FROM scanner_jobs WHERE ownerKey = :ownerKey AND sessionId = :sessionId ORDER BY rowid")
     fun jobsFor(ownerKey: String, sessionId: String): List<ScannerJobEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     fun upsertJob(job: ScannerJobEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     fun upsertJobs(jobs: List<ScannerJobEntity>)
 
     @Query("SELECT * FROM scanner_permission_states WHERE ownerKey = :ownerKey AND sessionId = :sessionId ORDER BY area")

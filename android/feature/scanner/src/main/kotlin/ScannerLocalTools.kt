@@ -192,14 +192,26 @@ class ScannerLocalTools(
         object : LocalToolExecutor {
             override val manifest = manifest("scanner.get_app_storage", "App storage")
             override suspend fun execute(request: LocalToolRequest): LocalToolResult {
-                // No reliable per-app size API is exposed to normal apps
-                // across OEMs; report unsupported instead of guessing 0.
+                val packageName = payload(request).optString("package_name")
+                if (packageName.isBlank()) {
+                    return LocalToolResult.Failure(AppError("INVALID_INPUT", "package_name is required"))
+                }
+                // Same collector the scan uses (public StorageStatsManager
+                // API): a real size when Android provides it, UNSUPPORTED
+                // with an explicit null when it withholds it — never 0.
+                val bytes = collectors.apps.storageBytesFor(packageName)
+                val coverage = if (bytes != null) {
+                    ScanCoverage("app_storage", CoverageStatus.COMPLETE)
+                } else {
+                    ScanCoverage("app_storage", CoverageStatus.UNAVAILABLE, "unsupported")
+                }
                 val out = envelope(
-                    ToolStatus.UNSUPPORTED,
-                    ScanCoverage("app_storage", CoverageStatus.UNAVAILABLE, "unsupported"),
-                    limitations = listOf("per_app_size_unavailable"),
+                    statusFor(coverage),
+                    coverage,
+                    limitations = if (bytes != null) emptyList() else listOf("per_app_size_unavailable"),
                 )
-                out.put("size_bytes", JSONObject.NULL)
+                out.put("package_name", packageName)
+                out.put("size_bytes", bytes ?: JSONObject.NULL)
                 return LocalToolResult.Success(out.toString())
             }
         },

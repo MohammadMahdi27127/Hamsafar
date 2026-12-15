@@ -95,6 +95,8 @@ import app.hamsafar.android.feature.scanner.FindingsUi
 import app.hamsafar.android.feature.scanner.OverviewUi
 import app.hamsafar.android.feature.scanner.PermissionsUi
 import app.hamsafar.android.feature.scanner.ScanReportType
+import app.hamsafar.android.feature.scanner.ScannerScanProgress
+import app.hamsafar.android.feature.scanner.ScannerScanUiState
 import app.hamsafar.android.feature.scanner.ScannerScheduler
 import app.hamsafar.android.feature.scanner.ScannerScreen
 import app.hamsafar.android.feature.scanner.ScannerSectionState
@@ -173,7 +175,7 @@ private fun firstRunPermissions(): List<FirstRunPermission> = buildList {
         icon = Icons.Default.AccessTime,
         color = Color(0xFFFB923C),
     ))
-    add(FirstRunPermission(Manifest.permission.RECORD_AUDIO, "میکروفون", "برای ارسال پیام صوتی در گفتگو با همسفر.", Icons.Default.Mic, Color(0xFF38BDF8)))
+    add(FirstRunPermission(Manifest.permission.RECORD_AUDIO, "میکروفون", "برای ارسال پیام صوتی در گفتگو با هم‌سفر.", Icons.Default.Mic, Color(0xFF38BDF8)))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         add(FirstRunPermission(Manifest.permission.POST_NOTIFICATIONS, "اعلان‌ها", "برای یادآوری کارها و رویدادهای برنامه‌ریزی‌شده.", Icons.Default.Notifications, Color(0xFFF2C94C)))
     }
@@ -249,12 +251,12 @@ private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
             HamsafarLogo(size = 72.dp)
             Spacer(Modifier.height(16.dp))
             Text(
-                "به همسفر خوش آمدید",
+                "به هم‌سفر خوش آمدید",
                 color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 24.sp,
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                "برای اینکه همه بخش‌ها درست کار کنند، همسفر در اولین اجرا مجوزهای زیر را از شما می‌خواهد. هر مجوز فقط برای همان کاربرد استفاده می‌شود و می‌توانید بعداً آن را پس بگیرید.",
+                "برای اینکه همه بخش‌ها درست کار کنند، هم‌سفر در اولین اجرا مجوزهای زیر را از شما می‌خواهد. هر مجوز فقط برای همان کاربرد استفاده می‌شود و می‌توانید بعداً آن را پس بگیرید.",
                 color = colors.muted, fontSize = 14.sp,
             )
             Spacer(Modifier.height(20.dp))
@@ -312,7 +314,7 @@ private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
             Spacer(Modifier.height(12.dp))
             GradientButton(onClick = onDone, height = 54.dp) {
                 Text(
-                    if (allGranted) "شروع استفاده از همسفر" else "ادامه",
+                    if (allGranted) "شروع استفاده از هم‌سفر" else "ادامه",
                     color = colors.buttonText, fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -608,6 +610,25 @@ private fun ScannerRouteHost(
         while (true) { delay(5_000); refreshKey++ }
     }
 
+    // Real worker state for the current scan session: the UI progress
+    // and button come from WorkManager's observable work info, and a
+    // finished scan (success/failure/cancel) refreshes the sections
+    // immediately instead of waiting for the next poll tick.
+    val scanProgress by produceState(
+        ScannerScanProgress(ScannerScanUiState.IDLE, 0), lastSessionId,
+    ) {
+        val sid = lastSessionId ?: return@produceState
+        ScannerScheduler.observeScan(context, sid).collect { value = it }
+    }
+    LaunchedEffect(scanProgress.state) {
+        when (scanProgress.state) {
+            ScannerScanUiState.SUCCEEDED,
+            ScannerScanUiState.FAILED,
+            ScannerScanUiState.CANCELLED -> refreshKey++
+            else -> Unit
+        }
+    }
+
     val overview    by produceState<ScannerSectionState<OverviewUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.overview() }
     val device      by produceState<ScannerSectionState<DeviceUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.device() }
     val apps        by produceState<ScannerSectionState<AppsUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.apps() }
@@ -624,6 +645,7 @@ private fun ScannerRouteHost(
         storage     = storage,
         findings    = findings,
         access      = access,
+        scanProgress = scanProgress,
         onBack      = onBack,
         onRunScan = { reportType ->
             val sessionId = UUID.randomUUID().toString()
@@ -657,7 +679,7 @@ private fun ScannerRouteHost(
 }
 
 private val PlannerSystemPrompt = """
-    تو «همسفر» هستی؛ دستیار برنامه‌ریزی روزانه و هفتگی.
+    تو «هم‌سفر» هستی؛ دستیار برنامه‌ریزی روزانه و هفتگی.
     هدف: کمک به کاربر برای مرتب‌کردن کارها بر اساس اولویت، مهلت، عادت‌ها، زمان آزاد و محدودیت‌های واقعی.
 
     قواعد:

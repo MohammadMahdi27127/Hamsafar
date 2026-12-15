@@ -5,6 +5,7 @@ import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.ApiRequest
 import app.hamsafar.android.core.network.ApiResponse
 import app.hamsafar.android.core.network.HamsafarApiTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,6 +94,76 @@ class ScannerRepositoryTest {
         clockIso = { "2026-12-12T00:00:00Z" },
         clockEpochMs = { 1_700_000_000_000L },
     )
+
+    /** Collectors with invocation counters + failure injection. */
+    private class CountingCollectors {
+        var deviceCalls = 0
+        var memoryCalls = 0
+        var securityCalls = 0
+        var storageCalls = 0
+        var appsCalls = 0
+        var usageCalls = 0
+        var deviceThrowsCancellation = false
+        var securityThrows = false
+        var totalApps = 2
+
+        fun build(): ScannerCollectors = ScannerCollectors(
+            device = DeviceInfoCollector {
+                deviceCalls++
+                if (deviceThrowsCancellation) throw CancellationException("cancelled-in-collector")
+                DeviceSnapshot("Model", "Maker", "14", 34, "2024-06-01") to
+                    ScanCoverage("device", CoverageStatus.COMPLETE)
+            },
+            memory = MemoryCollector {
+                memoryCalls++
+                MemorySnapshot(8_000_000_000L, 4_000_000_000L, 1024L, false) to
+                    ScanCoverage("memory", CoverageStatus.COMPLETE)
+            },
+            storage = StorageCollector {
+                storageCalls++
+                StorageSnapshot(listOf(VolumeSnapshot("internal", 100L, 7L))) to
+                    ScanCoverage("storage", CoverageStatus.COMPLETE)
+            },
+            apps = InstalledAppsCollector { offset, limit ->
+                appsCalls++
+                val end = minOf(offset + limit, totalApps)
+                (offset until end).map { i ->
+                    AppSummary("com.example.app$i", "App$i", "1.0")
+                } to ScanCoverage("apps", CoverageStatus.COMPLETE)
+            },
+            permissions = object : AppPermissionsCollector {
+                override suspend fun collect(packageName: String) =
+                    AppPermissionsSnapshot(packageName, emptyList(), 0) to
+                        ScanCoverage("permissions", CoverageStatus.COMPLETE)
+                override suspend fun collectForVisibleApps(apps: List<AppSummary>) =
+                    apps.map { AppPermissionsSnapshot(it.packageName, emptyList(), 0) }
+            },
+            usage = UsageStatsCollector {
+                usageCalls++
+                UsageSnapshot(24, emptyList()) to ScanCoverage("usage", CoverageStatus.COMPLETE)
+            },
+            mediaFiles = object : MediaFilesCollector {
+                override suspend fun findLarge(minSizeBytes: Long, limit: Int) =
+                    emptyList<FileCandidate>() to ScanCoverage("media_files", CoverageStatus.COMPLETE)
+                override suspend fun findOld(olderThanEpochMs: Long, limit: Int) =
+                    emptyList<FileCandidate>() to ScanCoverage("media_files", CoverageStatus.COMPLETE)
+            },
+            security = SecurityCollector {
+                securityCalls++
+                if (securityThrows) throw IllegalStateException("boom")
+                SecurityPosture(34, "2024-06-01", true) to
+                    ScanCoverage("security", CoverageStatus.COMPLETE)
+            },
+        )
+
+        fun repository(store: ScannerLocalStore) = ScannerRepository(
+            store = store,
+            collectors = build(),
+            deviceIdProvider = { null },
+            clockIso = { "2026-12-12T00:00:00Z" },
+            clockEpochMs = { 1_700_000_000_000L },
+        )
+    }
 
     @Test
     fun scanWithoutDeviceIdentityStaysLocalUntilRegistration() = runBlocking {
@@ -216,5 +287,101 @@ class ScannerRepositoryTest {
         val recovered = repo.runScan(ScanReportType.STORAGE, sessionId = "s-killed")
         assertEquals(ScanStatus.COMPLETED, recovered.status)
         assertTrue(repo.interruptedSessions().isEmpty())
+    }
+
+    @Test
+    fun cancellationInsideCollectorPropagatesAndStopsSubsequentSteps() = runBlocking {
+        val store = InMemoryScannerLocalStore("account-a")
+        val counting = CountingCollectors().apply { deviceThrowsCancellation = true }
+        val repo = counting.repository(store)
+
+        var cancelled = false
+        try {
+            repo.runScan(ScanReportType.HYGIENE, sessionId = "s-cancel-propagation")
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+
+        assertTrue("CancellationException must propagate out of runScan", cancelled)
+        assertEquals(1, counting.deviceCalls)
+        // No subsequent collector step may run after cancellation.
+        assertEquals(0, counting.memoryCalls)
+        assertEquals(0, counting.securityCalls)
+        assertEquals(0, counting.storageCalls)
+        assertEquals(0, counting.appsCalls)
+        assertEquals(0, counting.usageCalls)
+        // Nothing was finalized as a collector failure/success.
+        assertNull(store.localSnapshot("s-cancel-propagation"))
+        assertEquals(
+            ScanStatus.RUNNING,
+            store.session("s-cancel-propagation")?.status,
+        )
+    }
+
+    @Test
+    fun collectorExceptionBecomesUnknownCoverageAndScanContinues() = runBlocking {
+        val store = InMemoryScannerLocalStore("account-a")
+        val counting = CountingCollectors().apply { securityThrows = true }
+        val repo = counting.repository(store)
+
+        val session = repo.runScan(ScanReportType.HYGIENE, sessionId = "s-collector-error")
+
+        assertEquals(ScanStatus.PARTIAL, session.status)
+        assertEquals(1, counting.securityCalls)
+        // Later collectors still ran despite the security failure.
+        assertEquals(1, counting.appsCalls)
+        assertEquals(
+            ScanJobStatus.FAILED,
+            store.jobsFor("s-collector-error")
+                .first { it.kind == ScanJobKind.SECURITY_CHECKS }.status,
+        )
+        val snapshot = store.localSnapshot("s-collector-error")
+        assertTrue(snapshot != null && snapshot.device != null)
+        assertTrue(
+            snapshot!!.coverages.any {
+                it.area == ScanJobKind.SECURITY_CHECKS.wire &&
+                    it.status == CoverageStatus.UNKNOWN && it.reason == "collector_error"
+            },
+        )
+    }
+
+    @Test
+    fun progressIsStepBasedBoundedAnd100OnlyAtEnd() = runBlocking {
+        val store = InMemoryScannerLocalStore("account-a")
+        val repo = repository(store, deviceId = null)
+        val progress = mutableListOf<Int>()
+
+        repo.runScan(
+            ScanReportType.HYGIENE, sessionId = "s-progress",
+            onProgress = { progress += it },
+        )
+
+        assertTrue(progress.isNotEmpty())
+        assertTrue("progress must never exceed 100: $progress", progress.all { it in 0..100 })
+        assertEquals("progress must be monotonic: $progress", progress.sorted(), progress)
+        assertEquals("final progress must be 100", 100, progress.last())
+        assertTrue(
+            "100 must be reached only at the end: $progress",
+            progress.dropLast(1).all { it < 100 },
+        )
+        // HYGIENE executes 8 collector steps (device+memory are two
+        // steps under one job kind): first emission is 1/8 = 12, not
+        // the old job-count-based 1/6 = 16 (which later exceeded 100).
+        assertEquals(12, progress.first())
+    }
+
+    @Test
+    fun appInventoryCollectsAcrossAllPages() = runBlocking {
+        val store = InMemoryScannerLocalStore("account-a")
+        val counting = CountingCollectors().apply { totalApps = 5 }
+        val repo = counting.repository(store)
+
+        repo.runScan(
+            ScanReportType.INVENTORY, sessionId = "s-paged",
+            options = ScannerRepository.RunOptions(appPageLimit = 2),
+        )
+
+        assertEquals("pages of 2,2,1", 3, counting.appsCalls)
+        assertEquals(5, store.localSnapshot("s-paged")?.visibleApps?.size)
     }
 }

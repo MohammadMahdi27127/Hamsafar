@@ -128,3 +128,14 @@ data class HistorySection(
     val label: String,
     val conversations: List<StoredConversation>,
 )
+
+data class StoredQuestionAnswer(
+    val messageId: String,
+    val questionId: String,
+    val conversationId: String,
+    val selectedOptionIds: List<String>,
+    val freeText: String?,
+    val answerText: String,
+    val answeredAtEpochMs: Long,
+    val userMessageId: String? = null,
+)

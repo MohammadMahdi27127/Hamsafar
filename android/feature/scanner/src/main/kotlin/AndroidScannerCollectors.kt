@@ -78,12 +78,17 @@ class AndroidStorageCollector(private val context: Context) : StorageCollector {
         @Suppress("DEPRECATION")
         addVolume("external_files", context.getExternalFilesDir(null))
         // Environment.getDataDirectory() may equal filesDir's volume; not duplicated.
-        val coverage = if (volumes.isEmpty()) {
+        // getExternalFilesDir usually sits on the SAME /data partition
+        // as filesDir: identical (total, available) means the same
+        // filesystem sampled twice — keep only the first listing so
+        // the UI never presents one partition as two volumes.
+        val deduped = volumes.distinctBy { it.totalBytes to it.availableBytes }
+        val coverage = if (deduped.isEmpty()) {
             ScanCoverage("storage", CoverageStatus.UNAVAILABLE, "no_readable_volume")
         } else {
             ScanCoverage("storage", CoverageStatus.COMPLETE)
         }
-        return StorageSnapshot(volumes) to coverage
+        return StorageSnapshot(deduped) to coverage
     }
 }
 
@@ -110,7 +115,29 @@ class AndroidInstalledAppsCollector(private val context: Context) : InstalledApp
             )
         }
         // Visibility-filtered by the platform: absence != not installed.
-        return summaries to ScanCoverage("apps", CoverageStatus.LIMITED, "package_visibility_filtered")
+        // With QUERY_ALL_PACKAGES granted the query is not filtered,
+        // so the result is complete; without it, report LIMITED.
+        @Suppress("DEPRECATION")
+        val allVisible = pm.checkPermission(
+            android.Manifest.permission.QUERY_ALL_PACKAGES, context.packageName,
+        ) == PackageManager.PERMISSION_GRANTED
+        val coverage = if (allVisible) {
+            ScanCoverage("apps", CoverageStatus.COMPLETE)
+        } else {
+            ScanCoverage("apps", CoverageStatus.LIMITED, "package_visibility_filtered")
+        }
+        return summaries to coverage
+    }
+
+    override suspend fun storageBytesFor(packageName: String): Long? {
+        val pm = context.packageManager
+        val info = try {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(packageName, 0)
+        } catch (e: PackageManager.NameNotFoundException) {
+            return null
+        }
+        return appStorageBytes(pm, info)
     }
 
     fun detailsFor(packageName: String): AppSummary? {

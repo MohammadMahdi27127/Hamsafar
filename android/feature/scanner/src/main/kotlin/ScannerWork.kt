@@ -1,11 +1,14 @@
 package app.hamsafar.android.feature.scanner
 
 import android.content.Context
+import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
@@ -13,6 +16,8 @@ import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.network.HamsafarApiTransport
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 /**
  * WorkManager integration for Scanner (Phase 7 completion, B.7/B.8).
@@ -32,6 +37,17 @@ import kotlinx.coroutines.CancellationException
  * [ScannerWorkerFactory] via `Configuration.Provider`; workers never
  * construct their own dependencies.
  */
+/** UI-visible execution state of a scan job (from WorkManager, B). */
+enum class ScannerScanUiState {
+    IDLE, ENQUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED,
+}
+
+/** [state] + worker-reported [percent] (100 only on SUCCEEDED). */
+data class ScannerScanProgress(
+    val state: ScannerScanUiState,
+    val percent: Int,
+)
+
 class ScannerDependencies(
     val collectorsFactory: (Context) -> ScannerCollectors,
     val storeFactory: (ownerKey: String) -> ScannerLocalStore,
@@ -102,8 +118,18 @@ class ScannerScanWorker(
         } catch (e: Exception) {
             // Unexpected failure outside per-step collector handling:
             // retry bounded by backoff policy, never crash the worker
-            // silently into an inconsistent state.
+            // silently into an inconsistent state. The stack trace is
+            // logged so a persistently failing scan is diagnosable
+            // from logcat instead of looking like an empty result.
+            Log.e("ScannerScanWorker", "scan failed (attempt ${runAttemptCount + 1})", e)
             return if (runAttemptCount < MAX_SCAN_ATTEMPTS) Result.retry() else Result.failure()
+        }
+        if (session.status == ScanStatus.FAILED) {
+            Log.w(
+                "ScannerScanWorker",
+                "scan session ${session.id} finished FAILED (attempt ${runAttemptCount + 1})" +
+                    " coverages=${session.summary?.get("coverage")}",
+            )
         }
         return when {
             session.status == ScanStatus.FAILED && runAttemptCount < MAX_SCAN_ATTEMPTS ->
@@ -150,6 +176,34 @@ object ScannerScheduler {
     const val KEY_SESSION_ID = "sessionId"
     const val KEY_REPORT_TYPE = "reportType"
     const val KEY_PROGRESS_PERCENT = "progressPercent"
+
+    /**
+     * Real execution state of one scan's unique work, for the UI:
+     * derived from WorkManager's observable [WorkInfo] (state +
+     * worker-reported progress), never from a local timer. Percent
+     * is 100 only when the work SUCCEEDED; FAILED/CANCELLED keep the
+     * last worker-reported percent.
+     */
+    fun observeScan(context: Context, sessionId: String): Flow<ScannerScanProgress> =
+        WorkManager.getInstance(context.applicationContext)
+            .getWorkInfosForUniqueWorkFlow("scanner-scan-$sessionId")
+            .map { infos ->
+                val info = infos.firstOrNull()
+                    ?: return@map ScannerScanProgress(ScannerScanUiState.IDLE, 0)
+                val state = when (info.state) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> ScannerScanUiState.ENQUEUED
+                    WorkInfo.State.RUNNING -> ScannerScanUiState.RUNNING
+                    WorkInfo.State.SUCCEEDED -> ScannerScanUiState.SUCCEEDED
+                    WorkInfo.State.FAILED -> ScannerScanUiState.FAILED
+                    WorkInfo.State.CANCELLED -> ScannerScanUiState.CANCELLED
+                }
+                val percent = if (state == ScannerScanUiState.SUCCEEDED) {
+                    100
+                } else {
+                    info.progress.getInt(KEY_PROGRESS_PERCENT, 0).coerceIn(0, 100)
+                }
+                ScannerScanProgress(state, percent)
+            }
 
     fun enqueueScan(
         context: Context,

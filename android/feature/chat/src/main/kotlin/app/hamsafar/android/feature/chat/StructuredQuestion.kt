@@ -10,11 +10,12 @@ import org.json.JSONObject
  * reply with a fenced JSON block tagged `hamsafar-question`:
  *
  * ```hamsafar-question
- * {"type":"hamsafar_question","id":"q1","question":"...?",
+ * {"type":"question","id":"q1","text":"...?",
  *  "selectionMode":"single","allowFreeText":true,
  *  "options":[{"id":"a","label":"..."}]}
  * ```
- * A top-level `{"questions":[...]}` array is also accepted. Parsing is
+ * The legacy `{"type":"hamsafar_question","question":...}` shape is also
+ * accepted, as is a top-level `{"questions":[...]}` array. Parsing is
  * atomic: either every question block in the message is valid and is
  * replaced by interactive cards, or nothing is extracted and the raw
  * text is rendered as-is (Markdown code block). Malformed/incomplete
@@ -46,9 +47,19 @@ data class ParsedAssistantContent(
     val questions: List<StructuredQuestion>,
 )
 
+data class QuestionAnswerSubmission(
+    val selectedOptionIds: List<String>,
+    val selectedOptionLabels: List<String>,
+    val freeText: String,
+    val answerText: String,
+)
+
 internal object StructuredQuestionParser {
 
     const val BLOCK_TYPE = "hamsafar_question"
+    const val QUESTION_TYPE = "question"
+
+    private val acceptedTypes = setOf(BLOCK_TYPE, QUESTION_TYPE)
 
     private val fencedRegex =
         Regex("""```([A-Za-z0-9_\-]*)[ \t]*\r?\n(.*?)```""", RegexOption.DOT_MATCHES_ALL)
@@ -59,7 +70,7 @@ internal object StructuredQuestionParser {
     const val SYSTEM_PROMPT_FRAGMENT =
         "وقتی برای ادامهٔ کار باید از کاربر توضیح یا انتخاب بگیری، پس از متن پاسخ خود، سؤال تعاملی را دقیقاً در قالب زیر و فقط در یک بلوک کد جداگانه بفرست:\n" +
             "```hamsafar-question\n" +
-            "{\"type\":\"hamsafar_question\",\"id\":\"q1\",\"question\":\"متن سؤال؟\",\"selectionMode\":\"single\",\"allowFreeText\":true,\"options\":[{\"id\":\"opt1\",\"label\":\"گزینهٔ اول\"},{\"id\":\"opt2\",\"label\":\"گزینهٔ دوم\"}]}\n" +
+            "{\"type\":\"question\",\"id\":\"q1\",\"text\":\"متن سؤال؟\",\"selectionMode\":\"single\",\"allowFreeText\":true,\"options\":[{\"id\":\"opt1\",\"label\":\"گزینهٔ اول\"},{\"id\":\"opt2\",\"label\":\"گزینهٔ دوم\"}]}\n" +
             "```\n" +
             "selectionMode فقط یکی از single یا multiple است. برای چند سؤال می‌توانی به‌جای شیء منفرد، آرایهٔ questions بفرستی. گزینه‌ها باید حداقل دو مورد و متفاوت باشند. بلوک JSON را هیچ‌وقت با متن دیگری مخلوط نکن."
 
@@ -134,6 +145,17 @@ internal object StructuredQuestionParser {
         return array.toString()
     }
 
+    fun submission(
+        question: StructuredQuestion,
+        selected: List<QuestionOption>,
+        freeText: String,
+    ): QuestionAnswerSubmission = QuestionAnswerSubmission(
+        selectedOptionIds = selected.map { it.id },
+        selectedOptionLabels = selected.map { it.label },
+        freeText = freeText.trim(),
+        answerText = formatAnswer(question, selected, freeText),
+    )
+
     /** Deterministic user-answer text sent back to the provider. */
     fun formatAnswer(        question: StructuredQuestion,
         selected: List<QuestionOption>,
@@ -141,18 +163,17 @@ internal object StructuredQuestionParser {
     ): String = buildString {
         append("پاسخ به سؤال: ").append(question.question)
         if (selected.isNotEmpty()) {
-            append("\nگزینه‌های انتخاب‌شده:")
-            selected.forEach { append("\n- ").append(it.label) }
+            append(' ').append(selected.joinToString("، ") { it.label })
         }
         if (freeText.isNotBlank()) {
-            append("\nمتن آزاد: ").append(freeText.trim())
+            append(" — ").append(freeText.trim())
         }
     }
 
     private fun parsePayload(body: String, messageId: String, offset: Int): List<StructuredQuestion>? {
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
         val type = root.optString("type", "")
-        if (type.isNotBlank() && type != BLOCK_TYPE) return null
+        if (type.isNotBlank() && type.lowercase() !in acceptedTypes) return null
 
         val array: JSONArray = when {
             root.has("questions") -> root.optJSONArray("questions") ?: return null
@@ -170,7 +191,7 @@ internal object StructuredQuestionParser {
 
     private fun parseQuestionObject(obj: JSONObject, fallbackId: String): StructuredQuestion? {
         val type = obj.optString("type", "")
-        if (type.isNotBlank() && type != BLOCK_TYPE) return null
+        if (type.isNotBlank() && type.lowercase() !in acceptedTypes) return null
 
         val questionText = listOf("question", "prompt", "text")
             .firstNotNullOfOrNull { key -> obj.optString(key, "").takeIf { it.isNotBlank() } }

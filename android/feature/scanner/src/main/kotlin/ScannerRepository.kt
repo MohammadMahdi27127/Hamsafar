@@ -5,6 +5,7 @@ import app.hamsafar.android.core.network.ApiRequest
 import app.hamsafar.android.core.network.HamsafarApiTransport
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -255,6 +256,26 @@ class ScannerRepository(
         var security: SecurityPosture? = null
         var cancelled = false
 
+        val wantAll = reportType == ScanReportType.HYGIENE
+        val inventoryGuard = wantAll || reportType == ScanReportType.INVENTORY ||
+            reportType == ScanReportType.PERMISSIONS
+        val storageGuard = wantAll || reportType == ScanReportType.STORAGE
+        // Actual step() executions (device + memory share the
+        // DEVICE_OVERVIEW job kind but are two separate steps):
+        // progress is measured against EXECUTED steps, not persisted
+        // job kinds, so it can never exceed 100% or reach 100%
+        // before the last collector step has run.
+        val plannedSteps = listOfNotNull(
+            ScanJobKind.DEVICE_OVERVIEW,
+            ScanJobKind.DEVICE_OVERVIEW,
+            ScanJobKind.SECURITY_CHECKS,
+            if (storageGuard) ScanJobKind.STORAGE_ANALYSIS else null,
+            if (inventoryGuard) ScanJobKind.APP_INVENTORY else null,
+            if (inventoryGuard) ScanJobKind.PERMISSION_AUDIT else null,
+            if (options.includeUsage && wantAll) ScanJobKind.USAGE_ANALYSIS else null,
+            if (options.includeMediaFiles && storageGuard) ScanJobKind.STORAGE_ANALYSIS else null,
+        ).count { it in kinds }.coerceAtLeast(1)
+
         suspend fun step(kind: ScanJobKind, block: suspend () -> Unit) {
             if (kind !in kinds) return
             if (isCancelled()) {
@@ -267,6 +288,11 @@ class ScannerRepository(
             val before = coverages.size
             try {
                 block()
+            } catch (e: CancellationException) {
+                // Coroutine cancellation is NOT a collector failure:
+                // propagate it immediately so no subsequent step runs
+                // and the worker stops cooperatively.
+                throw e
             } catch (e: Exception) {
                 failedKinds += kind.wire
                 coverages += ScanCoverage(kind.wire, CoverageStatus.UNKNOWN, "collector_error")
@@ -274,10 +300,12 @@ class ScannerRepository(
             kindCoverages.getOrPut(kind.wire) { mutableListOf() }
                 .addAll(coverages.subList(before, coverages.size))
             completedSteps += 1
-            onProgress((completedSteps * 100) / kinds.size.coerceAtLeast(1))
+            // In-flight steps never report 100: the final slice is
+            // reserved for persistence completing (signalled after
+            // the finalize block below, and only when not cancelled).
+            onProgress(minOf(99, (completedSteps * 100) / plannedSteps))
         }
 
-        val wantAll = reportType == ScanReportType.HYGIENE
         step(ScanJobKind.DEVICE_OVERVIEW) {
             val (snapshot, coverage) = collectors.device.collect()
             device = snapshot; coverages += coverage
@@ -290,16 +318,28 @@ class ScannerRepository(
             val (snapshot, coverage) = collectors.security.collect()
             security = snapshot; coverages += coverage
         }
-        if (wantAll || reportType == ScanReportType.STORAGE) {
+        if (storageGuard) {
             step(ScanJobKind.STORAGE_ANALYSIS) {
                 val (snapshot, coverage) = collectors.storage.collect()
                 storage = snapshot; coverages += coverage
             }
         }
-        if (wantAll || reportType == ScanReportType.INVENTORY || reportType == ScanReportType.PERMISSIONS) {
+        if (inventoryGuard) {
             step(ScanJobKind.APP_INVENTORY) {
-                val (page, coverage) = collectors.apps.collectPage(0, options.appPageLimit)
-                apps = page; coverages += coverage
+                // Collect the FULL visible inventory across pages: a
+                // single bounded page under-reports the installed-app
+                // count on devices holding more packages than one
+                // page. Pages continue until a short/empty page.
+                val collected = mutableListOf<AppSummary>()
+                var offset = 0
+                while (true) {
+                    val (page, coverage) = collectors.apps.collectPage(offset, options.appPageLimit)
+                    collected += page
+                    coverages += coverage
+                    if (page.size < options.appPageLimit || page.isEmpty()) break
+                    offset += page.size
+                }
+                apps = collected
             }
             step(ScanJobKind.PERMISSION_AUDIT) {
                 if (reportType == ScanReportType.PERMISSIONS || wantAll) {
@@ -316,7 +356,7 @@ class ScannerRepository(
                 usage = snapshot; coverages += coverage
             }
         }
-        if (options.includeMediaFiles && (wantAll || reportType == ScanReportType.STORAGE)) {
+        if (options.includeMediaFiles && storageGuard) {
             step(ScanJobKind.STORAGE_ANALYSIS) {
                 val (large, largeCoverage) = collectors.mediaFiles.findLarge(
                     options.largeFileMinBytes, options.fileLimit)
@@ -386,7 +426,7 @@ class ScannerRepository(
         )
         store.savePermissionStates(sid, permissionStatesFrom(coverages, clockEpochMs()))
         onCoverages(coverages)
-        onProgress(100)
+        if (!cancelled) onProgress(100)
 
         val degraded = coverages.any {
             it.status == CoverageStatus.UNAVAILABLE || it.status == CoverageStatus.UNKNOWN

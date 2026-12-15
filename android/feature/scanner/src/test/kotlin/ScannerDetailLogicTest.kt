@@ -149,6 +149,49 @@ class ScannerDetailLogicTest {
     }
 
     @Test
+    fun permissionLabelsArePersianForKnownPermissions() {
+        assertEquals("دوربین", ScannerDetailLogic.permissionLabelFa("android.permission.CAMERA"))
+        assertEquals("ضبط صدا", ScannerDetailLogic.permissionLabelFa("android.permission.RECORD_AUDIO"))
+        assertEquals(
+            "موقعیت مکانی دقیق",
+            ScannerDetailLogic.permissionLabelFa("android.permission.ACCESS_FINE_LOCATION"),
+        )
+        assertEquals(
+            "خواندن مخاطبین",
+            ScannerDetailLogic.permissionLabelFa("android.permission.READ_CONTACTS"),
+        )
+        // Unknown permissions keep only their short technical suffix.
+        assertEquals("لرزش", ScannerDetailLogic.permissionLabelFa("android.permission.VIBRATE"))
+        assertEquals(
+            "CUSTOM_THING",
+            ScannerDetailLogic.permissionLabelFa("com.example.CUSTOM_THING"),
+        )
+    }
+
+    @Test
+    fun fileKindByMimeThenExtension() {
+        assertEquals("audio", ScannerDetailLogic.fileKind("audio/mpeg", "song.mp3"))
+        assertEquals("video", ScannerDetailLogic.fileKind("video/mp4", "clip.mp4"))
+        assertEquals("image", ScannerDetailLogic.fileKind("image/jpeg", "photo.jpg"))
+        assertEquals("pdf", ScannerDetailLogic.fileKind("application/pdf", "doc.pdf"))
+        assertEquals("text", ScannerDetailLogic.fileKind("text/plain", "notes.txt"))
+        assertEquals("archive", ScannerDetailLogic.fileKind("application/zip", "backup.zip"))
+        // MIME missing/unknown: display-name extension is the fallback.
+        assertEquals("audio", ScannerDetailLogic.fileKind(null, "voice.m4a"))
+        assertEquals("video", ScannerDetailLogic.fileKind("application/octet-stream", "movie.mkv"))
+        assertEquals("other", ScannerDetailLogic.fileKind(null, "mystery.bin"))
+        assertEquals("other", ScannerDetailLogic.fileKind(null, null))
+    }
+
+    @Test
+    fun fileTypeFaLabels() {
+        assertEquals("صوتی", ScannerDetailLogic.fileTypeFa("audio/mpeg"))
+        assertEquals("ویدیویی", ScannerDetailLogic.fileTypeFa("video/mp4"))
+        assertEquals("تصویر", ScannerDetailLogic.fileTypeFa("image/png"))
+        assertEquals("نوع نامشخص", ScannerDetailLogic.fileTypeFa(null, null))
+    }
+
+    @Test
     fun formattingHonesty() {
         assertNull(ScannerDetailLogic.formatBytes(null))
         assertEquals("500 B", ScannerDetailLogic.formatBytes(500L))

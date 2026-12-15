@@ -1,6 +1,5 @@
 package app.hamsafar.android.core.designsystem
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.size
@@ -20,6 +19,9 @@ import androidx.compose.ui.unit.dp
  * Colourful icon tile (Section 2.2 / IconTile).
  * Gradient background (145°, accent to darker shade) + inner highlight + shadow.
  * Sizes: 36, 38, 44, 50 dp.
+ *
+ * @param gradientEnd explicit gradient end colour; when null the tile
+ * derives a darker shade from [color].
  */
 @Composable
 fun IconTile(
@@ -27,9 +29,10 @@ fun IconTile(
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
     cornerRadius: Dp = 14.dp,
+    gradientEnd: Color? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val dark = color.darken(0.35f)
+    val dark = gradientEnd ?: color.darken(0.35f)
 
     Box(
         modifier = modifier
@@ -47,13 +50,22 @@ fun IconTile(
                 )
             }
             .clip(RoundedCornerShape(cornerRadius))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(color, dark),
-                    start  = Offset(0f, 0f),
-                    end    = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+            .drawBehind {
+                // 145° gradient: light at the top-left, dark at the bottom-right.
+                val dirX = 0.574f
+                val dirY = 0.819f
+                val length = this.size.width * dirX + this.size.height * dirY
+                val cx = this.size.width / 2f
+                val cy = this.size.height / 2f
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(color, dark),
+                        start = Offset(cx - dirX * length / 2f, cy - dirY * length / 2f),
+                        end = Offset(cx + dirX * length / 2f, cy + dirY * length / 2f),
+                    ),
+                    size = this.size,
                 )
-            )
+            }
             .drawBehind {
                 // Inner highlight at top
                 drawRect(
