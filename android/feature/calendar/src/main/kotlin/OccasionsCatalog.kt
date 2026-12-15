@@ -15,10 +15,10 @@ package app.hamsafar.android.feature.calendar
  * - [OccasionConfidence.OFFICIAL_FIXED]: solar (Persian) dates that
  *   are exact by construction.
  * - [OccasionConfidence.OFFICIAL_LUNAR_ESTIMATED]: Iranian official
- *   holidays on lunar dates, converted with the Umalqura calendar.
- *   The official Iranian announcement may differ by one day; the UI
- *   must surface this tier instead of presenting an estimate as a
- *   confirmed holiday.
+ *   holidays on lunar dates, converted with the Iranian official
+ *   Hijri calendar ([IranianHijriCalendar]). This matches the
+ *   official Iranian calendar; the announced holiday may still
+ *   differ by one day in rare sighting-based adjustments.
  * - [OccasionConfidence.INFORMATIONAL]: observances/commemorations
  *   that are not official holidays, likewise estimated when lunar.
  */
@@ -35,7 +35,7 @@ enum class OccasionCategory(val displayNameFa: String) {
 
 enum class OccasionConfidence(val displayNameFa: String) {
     OFFICIAL_FIXED("تعطیل رسمی قطعی"),
-    OFFICIAL_LUNAR_ESTIMATED("برآورد قمری — احتمال جابه‌جایی یک روز با اعلام رسمی"),
+    OFFICIAL_LUNAR_ESTIMATED("بر مبنای تقویم قمری رسمی ایران"),
     INFORMATIONAL("اطلاع‌رسانی"),
 }
 
@@ -59,7 +59,7 @@ data class OccasionOccurrence(
 
 object OccasionsCatalog {
 
-    const val DATASET_VERSION = "ir-occasions-2026.1"
+    const val DATASET_VERSION = "ir-occasions-2026.2"
 
     private fun solar(
         id: String, title: String, month: Int, day: Int,
@@ -88,10 +88,10 @@ object OccasionsCatalog {
             OccasionConfidence.INFORMATIONAL
         },
         officialHoliday = officialHoliday,
-        source = "قمری ام‌القری (برآوردی)",
+        source = "تقویم قمری رسمی ایران",
     )
 
-    val templates: List<OccasionTemplate> = listOf(
+    private val coreTemplates: List<OccasionTemplate> = listOf(
         // ---- Solar fixed: Nowruz and spring (exact) ----
         solar("nowruz-1", "نوروز", 1, 1, OccasionCategory.OFFICIAL_HOLIDAY, true, OccasionConfidence.OFFICIAL_FIXED),
         solar("nowruz-2", "تعطیلات نوروز", 1, 2, OccasionCategory.OFFICIAL_HOLIDAY, true, OccasionConfidence.OFFICIAL_FIXED),
@@ -125,6 +125,9 @@ object OccasionsCatalog {
         lunar("sadeq-martyrdom", "شهادت امام جعفر صادق (ع)", 10, 25, OccasionCategory.MARTYRDOM, officialHoliday = true),
         lunar("eid-adha", "عید سعید قربان", 12, 10, OccasionCategory.RELIGIOUS, officialHoliday = true),
         lunar("eid-ghadir", "عید سعید غدیر خم", 12, 18, OccasionCategory.RELIGIOUS, officialHoliday = true),
+        // End-of-month observances: day == 0 resolves to the month's last day.
+        lunar("reza-martyrdom", "شهادت حضرت امام رضا (ع)", 2, 0, OccasionCategory.MARTYRDOM, officialHoliday = true),
+        lunar("javad-martyrdom", "شهادت حضرت امام محمد تقی (ع)", 11, 0, OccasionCategory.MARTYRDOM),
 
         // ---- Lunar observances (informational, estimated) ----
         lunar("ramadan-start", "آغاز ماه مبارک رمضان", 9, 1, OccasionCategory.RELIGIOUS),
@@ -139,6 +142,21 @@ object OccasionsCatalog {
         lunar("prophet-birth-sunni", "ولادت پیامبر اکرم (ص) — روایت اهل سنت", 3, 12, OccasionCategory.BIRTH),
     )
 
+    /**
+     * Core hand-curated templates merged with the CC0-generated Iranian
+     * set ([GeneratedOccasions]). A generated official holiday already
+     * covered by a core template on the same system/month/day is
+     * dropped so official days are not listed twice.
+     */
+    val templates: List<OccasionTemplate> = run {
+        val coreHolidayKeys = coreTemplates.filter { it.officialHoliday }
+            .map { Triple(it.system, it.month, it.day) }.toSet()
+        val merged = coreTemplates + GeneratedOccasions.templates.filterNot { gen ->
+            gen.officialHoliday && Triple(gen.system, gen.month, gen.day) in coreHolidayKeys
+        }
+        merged.distinctBy { Triple(it.system, it.month, it.day) to it.title }
+    }
+
     /** All occurrences in [fromEpochDay]..[toEpochDay], sorted by day then title. */
     fun occurrencesBetween(fromEpochDay: Long, toEpochDay: Long): List<OccasionOccurrence> {
         if (toEpochDay < fromEpochDay) return emptyList()
@@ -147,8 +165,14 @@ object OccasionsCatalog {
             val fromYear = CalendarConversions.fromEpochDay(fromEpochDay, template.system).year - 1
             val toYear = CalendarConversions.fromEpochDay(toEpochDay, template.system).year + 1
             for (year in fromYear..toYear) {
-                if (!CalendarConversions.isValid(template.system, year, template.month, template.day)) continue
-                val day = CalendarConversions.toEpochDay(template.system, year, template.month, template.day)
+                // day == 0 means the last day of the month (e.g. 30 Safar).
+                val resolvedDay = if (template.day == 0) {
+                    CalendarConversions.lengthOfMonth(template.system, year, template.month)
+                } else {
+                    template.day
+                }
+                if (!CalendarConversions.isValid(template.system, year, template.month, resolvedDay)) continue
+                val day = CalendarConversions.toEpochDay(template.system, year, template.month, resolvedDay)
                 if (day in fromEpochDay..toEpochDay) out.add(OccasionOccurrence(template, day))
             }
         }

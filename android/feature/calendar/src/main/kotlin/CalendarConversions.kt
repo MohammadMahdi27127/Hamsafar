@@ -7,11 +7,13 @@ package app.hamsafar.android.feature.calendar
  * events keep epoch-ms and all-day events keep an epoch day. This
  * object only converts between systems for presentation, month
  * navigation and catalog generation. Conversions delegate to Time4J
- * (PersianCalendar; HijriCalendar Umalqura variant) and java.time
- * (Gregorian) — no hand-written conversion approximations. The
- * bridge between them is the shared epoch day (days since
- * 1970-01-01), which both libraries agree on (verified against known
- * anchors: 1403-01-01 = 2024-03-20; 1445-09-01 = 2024-03-11).
+ * (PersianCalendar) and java.time (Gregorian) — no hand-written
+ * conversion approximations. Hijri uses the Iranian official
+ * calendar table ([IranianHijriCalendar]) inside its supported
+ * range, because Iranian Hijri months differ from Saudi Umalqura
+ * by up to a day (e.g. 1448-07-10 = 2026-12-20). The bridge between
+ * systems is the shared epoch day (days since 1970-01-01), verified
+ * against known anchors (1403-01-01 = 2024-03-20).
  *
  * Switching the display system only changes rendering; stored events
  * are untouched.
@@ -82,8 +84,16 @@ object CalendarConversions {
             CalendarDate(system, p.year, p.month.value, p.dayOfMonth, epochDay)
         }
         CalendarSystemId.HIJRI -> {
-            val h = hijriSystem.transform(epochDay - TIME4J_EPOCH_OFFSET)
-            CalendarDate(system, h.year, h.month.value, h.dayOfMonth, epochDay)
+            // Iranian official Hijri months differ from Saudi Umalqura by
+            // up to a day; use the Iranian table inside its supported
+            // range (1264..1449 AH) and Umalqura only as a far-range fallback.
+            val ir = IranianHijriCalendar.fromEpochDay(epochDay)
+            if (ir != null) {
+                CalendarDate(system, ir.first, ir.second, ir.third, epochDay)
+            } else {
+                val h = hijriSystem.transform(epochDay - TIME4J_EPOCH_OFFSET)
+                CalendarDate(system, h.year, h.month.value, h.dayOfMonth, epochDay)
+            }
         }
     }
 
@@ -97,29 +107,48 @@ object CalendarConversions {
             PersianCalendar.of(year, month, day).daysSinceEpochUTC + TIME4J_EPOCH_OFFSET
         }
         CalendarSystemId.HIJRI -> {
-            require(HijriCalendar.isValid(HijriCalendar.VARIANT_UMALQURA, year, month, day)) {
-                "Invalid Hijri date: $year-$month-$day"
+            if (IranianHijriCalendar.isSupportedYear(year)) {
+                require(IranianHijriCalendar.isValid(year, month, day)) {
+                    "Invalid Hijri date: $year-$month-$day"
+                }
+                IranianHijriCalendar.toEpochDay(year, month, day)
+            } else {
+                require(HijriCalendar.isValid(HijriCalendar.VARIANT_UMALQURA, year, month, day)) {
+                    "Invalid Hijri date: $year-$month-$day"
+                }
+                HijriCalendar.ofUmalqura(year, month, day).daysSinceEpochUTC + TIME4J_EPOCH_OFFSET
             }
-            HijriCalendar.ofUmalqura(year, month, day).daysSinceEpochUTC + TIME4J_EPOCH_OFFSET
         }
     }
 
     fun isValid(system: CalendarSystemId, year: Int, month: Int, day: Int): Boolean = when (system) {
         CalendarSystemId.GREGORIAN -> runCatching { LocalDate.of(year, month, day) }.isSuccess
         CalendarSystemId.PERSIAN -> PersianCalendar.isValid(year, month, day)
-        CalendarSystemId.HIJRI -> HijriCalendar.isValid(HijriCalendar.VARIANT_UMALQURA, year, month, day)
+        CalendarSystemId.HIJRI -> if (IranianHijriCalendar.isSupportedYear(year)) {
+            IranianHijriCalendar.isValid(year, month, day)
+        } else {
+            HijriCalendar.isValid(HijriCalendar.VARIANT_UMALQURA, year, month, day)
+        }
     }
 
     fun lengthOfMonth(system: CalendarSystemId, year: Int, month: Int): Int = when (system) {
         CalendarSystemId.GREGORIAN -> LocalDate.of(year, month, 1).lengthOfMonth()
         CalendarSystemId.PERSIAN -> PersianCalendar.of(year, month, 1).lengthOfMonth()
-        CalendarSystemId.HIJRI -> HijriCalendar.ofUmalqura(year, month, 1).lengthOfMonth()
+        CalendarSystemId.HIJRI -> if (IranianHijriCalendar.isSupportedYear(year)) {
+            IranianHijriCalendar.lengthOfMonth(year, month)
+        } else {
+            HijriCalendar.ofUmalqura(year, month, 1).lengthOfMonth()
+        }
     }
 
     fun lengthOfYear(system: CalendarSystemId, year: Int): Int = when (system) {
         CalendarSystemId.GREGORIAN -> LocalDate.of(year, 1, 1).lengthOfYear()
         CalendarSystemId.PERSIAN -> PersianCalendar.of(year, 1, 1).lengthOfYear()
-        CalendarSystemId.HIJRI -> HijriCalendar.ofUmalqura(year, 1, 1).lengthOfYear()
+        CalendarSystemId.HIJRI -> if (IranianHijriCalendar.isSupportedYear(year)) {
+            IranianHijriCalendar.lengthOfYear(year)
+        } else {
+            HijriCalendar.ofUmalqura(year, 1, 1).lengthOfYear()
+        }
     }
 
     fun isLeapYear(system: CalendarSystemId, year: Int): Boolean = when (system) {

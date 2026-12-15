@@ -35,13 +35,19 @@ class CalendarConversionsTest {
 
     @Test
     fun hijriAnchors() {
-        // 1445-09-01 (Ramadan) = 2024-03-11; 1446-01-01 = 2024-07-07.
-        assertEquals(gregEpoch(2024, 3, 11), CalendarConversions.toEpochDay(CalendarSystemId.HIJRI, 1445, 9, 1))
+        // Iranian official Hijri months (not Saudi Umalqura):
+        // 1445-09-01 (Ramadan) = 2024-03-12 (29-day Ramadan);
+        // 1446-01-01 = 2024-07-07; 1448-07-10 = 2026-12-20.
+        assertEquals(gregEpoch(2024, 3, 12), CalendarConversions.toEpochDay(CalendarSystemId.HIJRI, 1445, 9, 1))
         assertEquals(gregEpoch(2024, 7, 7), CalendarConversions.toEpochDay(CalendarSystemId.HIJRI, 1446, 1, 1))
-        assertEquals(30, CalendarConversions.lengthOfMonth(CalendarSystemId.HIJRI, 1445, 9))
+        assertEquals(gregEpoch(2026, 12, 20), CalendarConversions.toEpochDay(CalendarSystemId.HIJRI, 1448, 7, 10))
+        assertEquals(29, CalendarConversions.lengthOfMonth(CalendarSystemId.HIJRI, 1445, 9))
+        assertFalse(CalendarConversions.isValid(CalendarSystemId.HIJRI, 1445, 9, 30))
         assertFalse(CalendarConversions.isValid(CalendarSystemId.HIJRI, 1445, 9, 31))
-        val d = CalendarConversions.fromEpochDay(gregEpoch(2024, 3, 11), CalendarSystemId.HIJRI)
+        val d = CalendarConversions.fromEpochDay(gregEpoch(2024, 3, 12), CalendarSystemId.HIJRI)
         assertEquals(Triple(1445, 9, 1), Triple(d.year, d.month, d.day))
+        val r = CalendarConversions.fromEpochDay(gregEpoch(2026, 12, 20), CalendarSystemId.HIJRI)
+        assertEquals(Triple(1448, 7, 10), Triple(r.year, r.month, r.day))
     }
 
     @Test
