@@ -1,11 +1,13 @@
 package app.hamsafar.android.core.designsystem
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,20 +25,24 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,28 +50,47 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ─── Drawer colour constants (always dark regardless of theme) ────────────────
 
 private val DrawerBg      = Color(0xFF0D1A1F)
-private val DrawerBg2     = Color(0xFF0A1214)
 private val DrawerGold    = Color(0xFFF2C94C)
 private val DrawerBorder  = Color(0x1AFFFFFF)
 private val DrawerMuted   = Color(0xFF7A9B96)
 
-// Icon colours per item
-private val ColorTeal    = Color(0xFF2DD4BF)
-private val ColorPurple  = Color(0xFF8B7CF6)
-private val ColorBlue    = Color(0xFF60A5FA)
-private val ColorGold    = Color(0xFFF2C94C)
-private val ColorPink    = Color(0xFFF472B6)
-private val ColorSkyBlue = Color(0xFF38BDF8)
-private val ColorOrange  = Color(0xFFFB923C)
-private val ColorLavend  = Color(0xFFC4B5FD)
+// Per-item gradient pairs (start → end), top-to-bottom as in the spec.
+private val GradHomeStart    = Color(0xFF8B7CF6); private val GradHomeEnd    = Color(0xFF4F46E5)
+private val GradTasksStart   = Color(0xFF2DD4BF); private val GradTasksEnd   = Color(0xFF059669)
+private val GradMsgStart     = Color(0xFF60A5FA); private val GradMsgEnd     = Color(0xFF2563EB)
+private val GradCalStart     = Color(0xFFF2C94C); private val GradCalEnd     = Color(0xFFD97706)
+private val GradPluginStart  = Color(0xFFF472B6); private val GradPluginEnd  = Color(0xFFC026D3)
+private val GradScanStart    = Color(0xFF22D3EE); private val GradScanEnd    = Color(0xFF0284C7)
+private val GradHistStart    = Color(0xFFFB923C); private val GradHistEnd    = Color(0xFFEA580C)
+private val GradSetStart     = Color(0xFFC4B5FD); private val GradSetEnd     = Color(0xFF7C3AED)
+
+/**
+ * Sequential "wave" shake while the drawer is open: icons shake one
+ * after another (top→bottom), pause, then the cycle repeats. The wave
+ * only runs while [isOpen]; closing the drawer cancels it instantly.
+ * Tapping an icon also triggers its shake immediately.
+ */
+object DrawerWaveConfig {
+    const val staggerDelayMs: Long = 300L
+    const val shakeDurationMs: Int = 520
+    const val cyclePauseMs: Long = 1750L
+    const val maxRotationDegrees: Float = 10f
+}
+
+// Smart-home glyph = Home icon with wifi arcs drawn over it (see badge content).
 
 // ─── Main drawer sheet ────────────────────────────────────────────────────────
 
@@ -72,15 +98,29 @@ private val ColorLavend  = Color(0xFFC4B5FD)
 fun HamsafarDrawerSheet(
     currentRoute: String,
     onNavigate: (String) -> Unit,
+    isOpen: Boolean = true,
 ) {
+    // Wave driver: ticks once per full cycle while the drawer is open.
+    var waveTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(isOpen) {
+        if (isOpen) {
+            while (true) {
+                waveTick++
+                delay(
+                    DrawerWaveConfig.shakeDurationMs +
+                        7 * DrawerWaveConfig.staggerDelayMs +
+                        DrawerWaveConfig.cyclePauseMs,
+                )
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .widthIn(min = 280.dp, max = 300.dp)
             .fillMaxHeight()
             .drawBehind {
-                // Dark glass background
                 drawRect(DrawerBg)
-                // Gold glow top-right
                 drawCircle(
                     brush  = Brush.radialGradient(
                         colors = listOf(DrawerGold.copy(alpha = 0.08f), Color.Transparent),
@@ -90,7 +130,6 @@ fun HamsafarDrawerSheet(
                     center = Offset(size.width, 0f),
                     radius = size.width * 0.7f,
                 )
-                // Purple glow bottom-left
                 drawCircle(
                     brush  = Brush.radialGradient(
                         colors = listOf(Color(0xFF8B7CF6).copy(alpha = 0.08f), Color.Transparent),
@@ -101,47 +140,35 @@ fun HamsafarDrawerSheet(
                     radius = size.width * 0.7f,
                 )
             }
-            .background(DrawerBg.copy(alpha = 0f)),   // transparent – drawBehind handles bg
+            .background(DrawerBg.copy(alpha = 0f)),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxHeight()
                 .padding(horizontal = 16.dp)
         ) {
-            // Header
             DrawerHeader()
 
             Spacer(Modifier.height(8.dp))
 
-            // Items 1-5
-            DrawerItem(route = "planner",  icon = Icons.Default.Route,         label = "صفحه اصلی",       color = ColorPurple,  current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "tasks",    icon = Icons.Default.CheckCircle,   label = "کارهای من",           color = ColorTeal,    current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "messages", icon = Icons.Default.Message,       label = "پیام‌های مهم",        color = ColorBlue,    current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "calendar", icon = Icons.Default.CalendarMonth, label = "تقویم",               color = ColorGold,    current = currentRoute, onNav = onNavigate)
+            DrawerItem(0, "planner",  Icons.Default.Home,          "صفحه اصلی",       GradHomeStart,   GradHomeEnd,   currentRoute, onNavigate, waveTick, isOpen, smartHome = true)
+            DrawerItem(1, "tasks",    Icons.Default.CheckCircle, "کارهای من",     GradTasksStart,  GradTasksEnd,  currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(2, "messages", Icons.Default.Message,     "پیام‌های مهم",  GradMsgStart,    GradMsgEnd,    currentRoute, onNavigate, waveTick, isOpen, starBadge = true)
+            DrawerItem(3, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
 
-            // Divider
             HorizontalDivider(
                 modifier  = Modifier.padding(vertical = 8.dp),
                 color     = DrawerBorder,
                 thickness = 1.dp,
             )
 
-            // Items 6-8
-            DrawerItem(route = "plugins", icon = Icons.Default.Extension,    label = "افزونه‌ها",            color = ColorPink,    current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "scanner", icon = Icons.Default.QrCodeScanner, label = "اسکن",               color = ColorSkyBlue, current = currentRoute, onNav = onNavigate)
-            DrawerItem(route = "history", icon = Icons.Default.History,       label = "تاریخچه گفتگوها",     color = ColorOrange,  current = currentRoute, onNav = onNavigate)
+            DrawerItem(4, "plugins", Icons.Default.Extension,     "افزونه‌ها",        GradPluginStart, GradPluginEnd, currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(5, "scanner", Icons.Default.QrCodeScanner, "اسکن",             GradScanStart,   GradScanEnd,   currentRoute, onNavigate, waveTick, isOpen, scanLaser = true)
+            DrawerItem(6, "history", Icons.Default.History,       "تاریخچه گفتگوها",  GradHistStart,   GradHistEnd,   currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(7, "settings", Icons.Default.Settings,     "تنظیمات",          GradSetStart,    GradSetEnd,    currentRoute, onNavigate, waveTick, isOpen, gearTurn = true)
 
             Spacer(Modifier.weight(1f))
 
-            // Bottom separator + Settings
-            HorizontalDivider(
-                modifier  = Modifier.padding(vertical = 8.dp),
-                color     = DrawerBorder,
-                thickness = 1.dp,
-            )
-            DrawerItem(route = "settings", icon = Icons.Default.Settings, label = "تنظیمات", color = ColorLavend, current = currentRoute, onNav = onNavigate)
-
-            // Version
             Text(
                 text      = "نسخه ۰.۱.۰",
                 color     = DrawerMuted,
@@ -184,17 +211,64 @@ private fun DrawerHeader() {
 
 @Composable
 private fun DrawerItem(
+    index: Int,
     route: String,
     icon: ImageVector,
     label: String,
-    color: Color,
+    gradientStart: Color,
+    gradientEnd: Color,
     current: String,
     onNav: (String) -> Unit,
+    waveTick: Int = 0,
+    drawerOpen: Boolean = true,
+    starBadge: Boolean = false,
+    scanLaser: Boolean = false,
+    gearTurn: Boolean = false,
+    smartHome: Boolean = false,
 ) {
     val isActive = current == route
+    val scope = rememberCoroutineScope()
+
+    val rotation = remember { Animatable(0f) }
+    val scale = remember { Animatable(1f) }
+    val halo = remember { Animatable(0f) }
+
+    suspend fun playShake() {
+        val maxR = DrawerWaveConfig.maxRotationDegrees
+        val leg = DrawerWaveConfig.shakeDurationMs / 6
+        kotlinx.coroutines.coroutineScope {
+            launch {
+                scale.animateTo(1.1f, tween(leg * 2, easing = FastOutSlowInEasing))
+                scale.animateTo(1f, tween(leg * 4, easing = FastOutSlowInEasing))
+            }
+            launch {
+                halo.animateTo(1f, tween(leg * 2, easing = FastOutSlowInEasing))
+                halo.animateTo(0f, tween(leg * 4, easing = FastOutSlowInEasing))
+            }
+            rotation.animateTo(-maxR, tween(leg, easing = FastOutSlowInEasing))
+            rotation.animateTo(maxR, tween(leg * 2, easing = FastOutSlowInEasing))
+            rotation.animateTo(-maxR * 0.6f, tween(leg, easing = FastOutSlowInEasing))
+            rotation.animateTo(maxR * 0.6f, tween(leg, easing = FastOutSlowInEasing))
+            rotation.animateTo(0f, tween(leg, easing = FastOutSlowInEasing))
+        }
+    }
+
+    LaunchedEffect(waveTick, drawerOpen) {
+        if (drawerOpen && waveTick > 0) {
+            delay(index * DrawerWaveConfig.staggerDelayMs)
+            if (drawerOpen) playShake()
+        }
+    }
+    LaunchedEffect(drawerOpen) {
+        if (!drawerOpen) {
+            rotation.snapTo(0f)
+            scale.snapTo(1f)
+            halo.snapTo(0f)
+        }
+    }
 
     // Pulsing line for active item
-    val transition = rememberInfiniteTransition(label = "line")
+    val transition = rememberInfiniteTransition(label = "line-$route")
     val pulse by transition.animateFloat(
         initialValue = 0.6f, targetValue = 1.0f,
         animationSpec = infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse),
@@ -207,9 +281,12 @@ private fun DrawerItem(
             .padding(vertical = 2.dp)
             .clip(HamsafarShape.lg)
             .background(
-                if (isActive) color.copy(alpha = 0.12f) else Color.Transparent
+                if (isActive) gradientStart.copy(alpha = 0.12f) else Color.Transparent
             )
-            .clickable { onNav(route) }
+            .clickable {
+                scope.launch { playShake() }
+                onNav(route)
+            }
     ) {
         Row(
             modifier          = Modifier
@@ -217,29 +294,113 @@ private fun DrawerItem(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Icon tile
-            IconTile(color = color, size = 38.dp, cornerRadius = 10.dp) {
-                Icon(
-                    imageVector     = icon,
-                    contentDescription = label,
-                    tint            = Color.White,
-                    modifier        = Modifier.size(20.dp),
-                )
+            // Gradient badge with wave shake + halo
+            Box(contentAlignment = Alignment.Center) {
+                if (halo.value > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .graphicsLayer {
+                                val s = 1f + halo.value * 0.45f
+                                scaleX = s; scaleY = s
+                            }
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        gradientStart.copy(alpha = halo.value * 0.55f),
+                                        Color.Transparent,
+                                    )
+                                )
+                            ),
+                    )
+                }
+                Box(
+                    modifier = Modifier.graphicsLayer {
+                        rotationZ = rotation.value + if (gearTurn) halo.value * 90f else 0f
+                        scaleX = scale.value
+                        scaleY = scale.value
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    IconTile(
+                        color = gradientStart,
+                        size = 40.dp,
+                        cornerRadius = 14.dp,
+                        gradientEnd = gradientEnd,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector     = icon,
+                                contentDescription = label,
+                                tint            = if (scanLaser) Color.White else Color.White,
+                                modifier        = Modifier
+                                    .size(21.dp)
+                                    .then(
+                                        if (gearTurn) Modifier.graphicsLayer { rotationZ = 0f } else Modifier,
+                                    ),
+                            )
+                            if (smartHome) {
+                                Canvas(Modifier.size(21.dp)) {
+                                    val cx = size.width / 2f
+                                    val cy = size.height * 0.52f
+                                    val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                                    listOf(3.2.dp.toPx(), 5.6.dp.toPx(), 8.dp.toPx()).forEach { r ->
+                                        drawArc(
+                                            color = Color.White,
+                                            startAngle = -165f,
+                                            sweepAngle = 150f,
+                                            useCenter = false,
+                                            topLeft = Offset(cx - r, cy - r),
+                                            size = androidx.compose.ui.geometry.Size(r * 2, r * 2),
+                                            style = stroke,
+                                        )
+                                    }
+                                    drawCircle(Color.White, radius = 1.4.dp.toPx(), center = Offset(cx, cy))
+                                }
+                            }
+                            if (starBadge) {
+                                Icon(
+                                    Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFFE45E),
+                                    modifier = Modifier
+                                        .size(11.dp)
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 3.dp, y = (-3).dp)
+                                        .graphicsLayer {
+                                            val s = 1f + halo.value * 0.6f
+                                            scaleX = s; scaleY = s
+                                        },
+                                )
+                            }
+                            if (scanLaser && halo.value > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .offset(y = (halo.value * 18f - 9f).dp)
+                                        .width(16.dp)
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(1.dp))
+                                        .background(Color.White.copy(alpha = halo.value)),
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.width(14.dp))
 
-            // Label
             Text(
                 text      = label,
-                color     = if (isActive) color else Color.White.copy(alpha = 0.85f),
+                color     = if (isActive) gradientStart else Color.White.copy(alpha = 0.85f),
                 fontSize  = 15.sp,
                 fontWeight= if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                 modifier  = Modifier.weight(1f),
             )
         }
 
-        // Active indicator: vertical line on right edge
         if (isActive) {
             Box(
                 modifier = Modifier
@@ -250,8 +411,8 @@ private fun DrawerItem(
                     .background(
                         Brush.verticalGradient(
                             listOf(
-                                color.copy(alpha = pulse),
-                                color.copy(alpha = pulse * 0.5f),
+                                gradientStart.copy(alpha = pulse),
+                                gradientStart.copy(alpha = pulse * 0.5f),
                             )
                         )
                     )
@@ -260,7 +421,7 @@ private fun DrawerItem(
     }
 }
 
-// ─── Legacy compat wrappers (kept so existing MainActivity references compile) ─
+// ─── Legacy compat wrappers (kept so existing references compile) ─────────────
 
 @Composable
 fun HamsafarDrawerItem(
@@ -272,12 +433,10 @@ fun HamsafarDrawerItem(
     badge: String? = null,
 ) {
     DrawerItem(
-        route   = text,
-        icon    = icon,
-        label   = text,
-        color   = ColorTeal,
-        current = if (selected) text else "",
-        onNav   = { onClick() },
+        0, text, icon, text,
+        Color(0xFF2DD4BF), Color(0xFF0B7A6F),
+        if (selected) text else "",
+        { onClick() },
     )
 }
 

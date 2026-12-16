@@ -29,6 +29,7 @@ fun GlassCard(
     cornerRadius: Dp = 24.dp,
     glowColor: Color = Color.Transparent,
     borderAlpha: Float = 0.18f,
+    surfaceColorOverride: Color? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = LocalAppColors.current
@@ -77,7 +78,7 @@ fun GlassCard(
                 }
             },
         shape        = RoundedCornerShape(cornerRadius),
-        color        = surfaceColor,
+        color        = surfaceColorOverride ?: surfaceColor,
         border       = BorderStroke(1.dp, borderColor),
         shadowElevation = 0.dp,
     ) {

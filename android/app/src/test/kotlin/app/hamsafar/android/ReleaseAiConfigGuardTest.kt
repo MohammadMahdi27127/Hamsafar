@@ -19,7 +19,7 @@ class ReleaseAiConfigGuardTest {
         val release = extractBlock(buildScript(), "release {")
         assertTrue(release.contains("\"DIRECT_AI_ENABLED\", \"false\""))
         assertTrue(
-            Regex("""DIRECT_AI_API_KEY\s*,\s*quotedBuildConfigString\(""\)""")
+            Regex("""DIRECT_AI_API_KEY"\s*,\s*quotedBuildConfigString\(""\)""")
                 .containsMatchIn(release),
         )
         assertFalse(release.contains("directAiApiKey"))

@@ -33,9 +33,8 @@ data class AppColors(
 // ─── Theme enum ──────────────────────────────────────────────────────────────
 
 enum class HamsafarAppTheme(val displayName: String, val description: String) {
-    NIGHT_TEAL("شب فیروزه‌ای", "تیره، پیش‌فرض"),
-    SUNSET_PURPLE("غروب بنفش", "روشن گرم"),
-    TEAL_BLUE("آبی فیروزه‌ای", "روشن"),
+    NIGHT_TEAL("تیره", "تیره، پیش‌فرض"),
+    TEAL_BLUE("روشن", "روشن"),
 }
 
 // ─── Preset palettes ─────────────────────────────────────────────────────────
@@ -63,27 +62,6 @@ object HamsafarColorPresets {
         themeName  = HamsafarAppTheme.NIGHT_TEAL,
     )
 
-    val SunsetPurple = AppColors(
-        bg         = Color(0xFFF6F1FB),
-        ink        = Color(0xFF2A1650),
-        muted      = Color(0xFF6A5A86),
-        card       = Color(0xFFFFFFFF),
-        line       = Color(0x1A6D28D9),
-        accent1    = Color(0xFF6D28D9),
-        accent2    = Color(0xFFBE185D),
-        highlight1 = Color(0xFFC084FC),
-        highlight2 = Color(0xFFFB7185),
-        chip       = Color(0xFFF0E6FC),
-        chipText   = Color(0xFF6D28D9),
-        buttonText = Color(0xFFFFFFFF),
-        glow1      = Color(0x1F6D28D9),
-        glow2      = Color(0x1FBE185D),
-        glow3      = Color(0x14C084FC),
-        gold       = Color(0xFFE5B93C),
-        isDark     = false,
-        themeName  = HamsafarAppTheme.SUNSET_PURPLE,
-    )
-
     val TealBlue = AppColors(
         bg         = Color(0xFFEEF4FB),
         ink        = Color(0xFF0F2740),
@@ -106,9 +84,8 @@ object HamsafarColorPresets {
     )
 
     fun forTheme(theme: HamsafarAppTheme): AppColors = when (theme) {
-        HamsafarAppTheme.NIGHT_TEAL    -> NightTeal
-        HamsafarAppTheme.SUNSET_PURPLE -> SunsetPurple
-        HamsafarAppTheme.TEAL_BLUE     -> TealBlue
+        HamsafarAppTheme.NIGHT_TEAL -> NightTeal
+        HamsafarAppTheme.TEAL_BLUE  -> TealBlue
     }
 }
 

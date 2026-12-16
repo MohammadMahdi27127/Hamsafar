@@ -1,8 +1,14 @@
 package app.hamsafar.android.feature.settings
 
+import android.Manifest
 import android.content.Intent
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -26,7 +32,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Person
@@ -85,10 +93,16 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onNavigateToTheme: () -> Unit = {},
     themeManager: HamsafarThemeManager? = null,
+    edgeSwipePage: String = "tasks",
+    onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
     var smartEnabled by remember { mutableStateOf(true) }
+    var notificationsGranted by remember { mutableStateOf(notificationsGranted(context)) }
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted -> notificationsGranted = granted }
 
     AnimatedBackground {
         Column(
@@ -191,7 +205,31 @@ fun SettingsScreen(
                     )
                 }
 
-                Entrance(index = 6) {
+                Entrance(index = 7) {
+                    SettingRow(
+                        icon = Icons.Default.Notifications,
+                        gradientStart = TealStart,
+                        gradientEnd = TealEnd,
+                        title = "اعلان‌ها و یادآوری‌ها",
+                        subtitle = "یادآوری کارها و رویدادهای برنامه‌ریزی‌شده",
+                        badgeText = if (notificationsGranted) "فعال" else "غیرفعال",
+                        badgeColor = if (notificationsGranted) TealStart else colors.muted,
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationsGranted) {
+                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    )
+                                }
+                            }
+                        },
+                    )
+                }
+
+                Entrance(index = 8) {
                     SettingRow(
                         icon = Icons.Outlined.VerifiedUser,
                         gradientStart = BlueStart,
@@ -210,7 +248,7 @@ fun SettingsScreen(
                     )
                 }
 
-                Entrance(index = 7) {
+                Entrance(index = 9) {
                     SettingRow(
                         icon = Icons.Outlined.Speed,
                         gradientStart = GoldStart,
@@ -223,10 +261,17 @@ fun SettingsScreen(
                         onClick = { },
                     )
                 }
+
+                Entrance(index = 10) {
+                    EdgeSwipePickerCard(
+                        selectedRoute = edgeSwipePage,
+                        onSelect = onEdgeSwipePageChange,
+                    )
+                }
             }
 
             // ── Footer ─────────────────────────────────────────────────
-            Entrance(index = 8) {
+            Entrance(index = 11) {
                 Spacer(Modifier.height(28.dp))
                 Text(
                     // FSI..PDI isolate keeps the Persian digits from being
@@ -401,8 +446,78 @@ private fun Color.lighten(amount: Float): Color = Color(
     alpha = alpha,
 )
 
+private fun notificationsGranted(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+/** Page opened by swiping in from the left edge (default: My Tasks). */
+@Composable
+private fun EdgeSwipePickerCard(
+    selectedRoute: String,
+    onSelect: (String) -> Unit,
+) {
+    val colors = LocalAppColors.current
+    val options = listOf(
+        "tasks" to "کارهای من",
+        "chat" to "صفحه اصلی (گفتگو)",
+        "calendar" to "تقویم",
+        "messages" to "پیام‌های مهم",
+        "history" to "تاریخچه گفتگوها",
+        "settings" to "تنظیمات",
+    )
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 26.dp,
+        glowColor = TealStart,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                "صفحه پیش‌فرض با سوایپ از چپ",
+                color = colors.ink,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "با کشیدن انگشت از لبهٔ چپ صفحه، این بخش باز می‌شود.",
+                color = colors.muted,
+                fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            options.forEach { (route, label) ->
+                val selected = selectedRoute == route
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(HamsafarShape.md)
+                        .background(if (selected) colors.chip else Color.Transparent)
+                        .clickable { onSelect(route) }
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        label,
+                        color = colors.ink,
+                        fontSize = 15.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selected) {
+                        Icon(
+                            Icons.Default.CheckCircle,
+                            contentDescription = "انتخاب‌شده",
+                            tint = TealStart,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun themeName(theme: HamsafarAppTheme?): String = when (theme) {
-    HamsafarAppTheme.SUNSET_PURPLE -> "غروب بنفش"
-    HamsafarAppTheme.TEAL_BLUE -> "آبی فیروزه‌ای"
-    else -> "شب فیروزه‌ای"
+    HamsafarAppTheme.TEAL_BLUE -> "روشن"
+    else -> "تیره"
 }

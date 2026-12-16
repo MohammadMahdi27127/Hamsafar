@@ -114,6 +114,13 @@ class PlannerRepository(
         return updateTask(existing.copy(status = TaskStatus.COMPLETED, completedAtEpochMs = clock.nowEpochMs()))
     }
 
+    /** Un-completes a task (back to pending) — the undo side of the checkbox toggle. */
+    suspend fun reopenTask(taskId: String): AppResult<PlannerTask> {
+        val existing = store.task(taskId)
+            ?: return AppResult.Failure(AppError(code = "task_not_found", message = "Task not found locally."))
+        return updateTask(existing.copy(status = TaskStatus.PENDING, completedAtEpochMs = null))
+    }
+
     suspend fun deleteTask(taskId: String): AppResult<Unit> {
         val existing = store.task(taskId)
             ?: return AppResult.Failure(AppError(code = "task_not_found", message = "Task not found locally."))

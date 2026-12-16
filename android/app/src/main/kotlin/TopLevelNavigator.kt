@@ -24,6 +24,9 @@ object AppRoutes {
 interface TopLevelNavigator {
     fun navigateTo(route: String)
     fun popBackStack()
+
+    /** Back always lands on the home (chat) route, clearing the stack. */
+    fun goHome()
     fun openDrawer()
     fun closeDrawer()
 
@@ -90,9 +93,18 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
         closeDrawer()
     }
 
+    /** Task currently being edited in the Add/Edit task form, if any. */
+    var editingTaskId: String? by mutableStateOf(null)
+
     override fun popBackStack() {
         if (backStack.isEmpty()) return
         currentRoute = backStack.removeAt(backStack.lastIndex)
+    }
+
+    override fun goHome() {
+        backStack.clear()
+        currentRoute = AppRoutes.CHAT
+        closeDrawer()
     }
 
     override fun openDrawer()  { isDrawerOpen = true  }

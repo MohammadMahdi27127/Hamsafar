@@ -216,13 +216,11 @@ private fun Dot(color: Color, behind: Color) {
 }
 
 private fun titleOf(theme: HamsafarAppTheme): String = when (theme) {
-    HamsafarAppTheme.NIGHT_TEAL -> "شب فیروزه‌ای"
-    HamsafarAppTheme.SUNSET_PURPLE -> "غروب بنفش"
-    HamsafarAppTheme.TEAL_BLUE -> "آبی فیروزه‌ای"
+    HamsafarAppTheme.NIGHT_TEAL -> "تیره"
+    HamsafarAppTheme.TEAL_BLUE -> "روشن"
 }
 
 private fun subtitleOf(theme: HamsafarAppTheme): String = when (theme) {
-    HamsafarAppTheme.NIGHT_TEAL -> "تیره • مناسب شب"
-    HamsafarAppTheme.SUNSET_PURPLE -> "روشن • گرم"
-    HamsafarAppTheme.TEAL_BLUE -> "روشن • پیش‌فرض"
+    HamsafarAppTheme.NIGHT_TEAL -> "تیره • پیش‌فرض"
+    HamsafarAppTheme.TEAL_BLUE -> "روشن"
 }

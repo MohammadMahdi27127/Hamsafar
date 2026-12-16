@@ -1,6 +1,7 @@
 package app.hamsafar.android
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.content.pm.PackageManager
 import android.os.Build
@@ -8,9 +9,18 @@ import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -55,6 +65,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -81,6 +93,8 @@ import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 import app.hamsafar.android.feature.chat.ConversationHistoryScreen
 import app.hamsafar.android.feature.chat.ConversationType
 import app.hamsafar.android.feature.mytasks.MyTasksScreen
+import app.hamsafar.android.feature.calendar.CalendarConversions
+import app.hamsafar.android.feature.calendar.CalendarSystemId
 import app.hamsafar.android.feature.calendar.SmartCalendarScreen
 import app.hamsafar.android.feature.mytasks.TaskItem
 import app.hamsafar.android.feature.mytasks.TaskPriority as MyTasksPriority
@@ -135,8 +149,14 @@ class MainActivity : ComponentActivity() {
                 var firstRunDone by remember {
                     mutableStateOf(prefs.getBoolean("first_run_permissions_done", false))
                 }
+                var edgeSwipePage by remember {
+                    mutableStateOf(prefs.getString("edge_swipe_page", AppRoutes.TASKS) ?: AppRoutes.TASKS)
+                }
                 if (firstRunDone) {
-                    HamsafarAppHost(container, themeManager)
+                    HamsafarAppHost(container, themeManager, edgeSwipePage) { page ->
+                        edgeSwipePage = page
+                        prefs.edit().putString("edge_swipe_page", page).apply()
+                    }
                 } else {
                     FirstRunPermissionsScreen(
                         onDone = {
@@ -185,9 +205,17 @@ private fun firstRunPermissions(): List<FirstRunPermission> = buildList {
 private fun isUsageAccessGranted(context: android.content.Context): Boolean {
     val ops = context.getSystemService(AppOpsManager::class.java) ?: return false
     return runCatching {
-        ops.unsafeCheckOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
-        ) == AppOpsManager.MODE_ALLOWED
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ops.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            ops.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+            )
+        }
+        mode == AppOpsManager.MODE_ALLOWED
     }.getOrDefault(false)
 }
 
@@ -335,6 +363,8 @@ private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
 private fun HamsafarAppHost(
     container: DefaultHamsafarAppContainer,
     themeManager: HamsafarThemeManager,
+    edgeSwipePage: String = AppRoutes.TASKS,
+    onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
     val navigator   = remember { StatefulTopLevelNavigator() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -349,6 +379,12 @@ private fun HamsafarAppHost(
         }
     }
 
+    // System back always returns to the home route (screens with their
+    // own internal back states — menus/dialogs — handle those first).
+    BackHandler(enabled = navigator.currentRoute != AppRoutes.CHAT && !navigator.isDrawerOpen) {
+        navigator.goHome()
+    }
+
     ModalNavigationDrawer(
         drawerState   = drawerState,
         gesturesEnabled = true,
@@ -359,28 +395,84 @@ private fun HamsafarAppHost(
                     if (route == AppRoutes.PLANNER) navigator.openPlannerWorkspace()
                     else navigator.navigateTo(route)
                 },
+                isOpen = navigator.isDrawerOpen,
             )
         },
     ) {
-        when (navigator.currentRoute) {
-            AppRoutes.CHAT,
-            AppRoutes.PLANNER  -> WorkspaceRouteHost(container, navigator)
-            AppRoutes.TASKS    -> TasksRouteHost(container, navigator)
-            AppRoutes.ADD_TASK -> AddTaskRouteHost(container, navigator)
-            AppRoutes.SETTINGS -> SettingsRouteHost(navigator, themeManager)
-            AppRoutes.SETTINGS_THEME -> ThemePickerScreen(
-                themeManager = themeManager,
-                onBack = { navigator.popBackStack() },
-            )
-            AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.popBackStack() })
-            AppRoutes.MESSAGES -> ImportantMessagesScreen(
-                onBack = { navigator.popBackStack() },
-                onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
-            )
-            AppRoutes.CALENDAR -> CalendarRouteHost(container, navigator)
-            AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.popBackStack() })
-            AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
-            else               -> WorkspaceRouteHost(container, navigator)
+        // Left-edge swipe opens the configured default page (My Tasks by
+        // default). Observed in the Initial pass so scrolling and child
+        // gestures are untouched unless the swipe actually fires.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(edgeSwipePage) {
+                    val edgePx = 44.dp.toPx()
+                    val triggerPx = 64.dp.toPx()
+                    awaitPointerEventScope {
+                        while (true) {
+                            val downEvent = awaitPointerEvent(PointerEventPass.Initial)
+                            val down = downEvent.changes.firstOrNull()
+                            if (down == null || !down.pressed) continue
+                            val startX = down.position.x
+                            val startY = down.position.y
+                            var fired = false
+                            var released = false
+                            while (!released) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull() ?: break
+                                if (!change.pressed) {
+                                    released = true
+                                    break
+                                }
+                                if (startX <= edgePx && !fired) {
+                                    val dx = change.position.x - startX
+                                    val dy = change.position.y - startY
+                                    if (dx > triggerPx && kotlin.math.abs(dy) < 48.dp.toPx()) {
+                                        fired = true
+                                        change.consume()
+                                        if (edgeSwipePage != navigator.currentRoute) {
+                                            navigator.navigateTo(edgeSwipePage)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
+            AnimatedContent(
+                targetState = navigator.currentRoute,
+                transitionSpec = {
+                    (fadeIn(tween(420, easing = FastOutSlowInEasing)) +
+                        slideInHorizontally(tween(420, easing = FastOutSlowInEasing)) { it / 8 })
+                        .togetherWith(
+                            fadeOut(tween(300, easing = FastOutSlowInEasing)) +
+                                slideOutHorizontally(tween(300, easing = FastOutSlowInEasing)) { -it / 8 }
+                        )
+                },
+                label = "topLevelRoute",
+            ) { route ->
+                when (route) {
+                    AppRoutes.CHAT,
+                    AppRoutes.PLANNER  -> WorkspaceRouteHost(container, navigator)
+                    AppRoutes.TASKS    -> TasksRouteHost(container, navigator)
+                    AppRoutes.ADD_TASK -> AddTaskRouteHost(container, navigator)
+                    AppRoutes.SETTINGS -> SettingsRouteHost(navigator, themeManager, edgeSwipePage, onEdgeSwipePageChange)
+                    AppRoutes.SETTINGS_THEME -> ThemePickerScreen(
+                        themeManager = themeManager,
+                        onBack = { navigator.goHome() },
+                    )
+                    AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.goHome() })
+                    AppRoutes.MESSAGES -> ImportantMessagesScreen(
+                        onBack = { navigator.goHome() },
+                        onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
+                    )
+                    AppRoutes.CALENDAR -> CalendarRouteHost(container, navigator)
+                    AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.goHome() })
+                    AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
+                    else               -> WorkspaceRouteHost(container, navigator)
+                }
+            }
         }
     }
 }
@@ -453,7 +545,7 @@ private fun WorkspaceRouteHost(
             }
         }
         ChatScreen(
-            onBack               = { navigator.popBackStack() },
+            onBack               = { navigator.goHome() },
             onNavigateToSettings = { navigator.navigateTo(AppRoutes.SETTINGS) },
             chatRepository       = container.chatRepository,
             systemPrompt         = if (mode == ChatWorkspaceMode.PLANNER) PlannerSystemPrompt else null,
@@ -471,6 +563,7 @@ private fun WorkspaceRouteHost(
             onNewChat            = { navigator.newChat() },
             onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
             onOpenTasks          = { navigator.navigateTo(AppRoutes.TASKS) },
+            onOpenImportantMessages = { navigator.navigateTo(AppRoutes.MESSAGES) },
             workspaceMode        = mode,
             onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
             // پایپ‌لاین استخراج پیام‌های مهم هنوز ساخته نشده است؛ مقدار واقعی فعلی صفر است.
@@ -487,7 +580,7 @@ private fun HistoryRouteHost(
 ) {
     ConversationHistoryScreen(
         repository = container.conversationRepository,
-        onBack = { navigator.popBackStack() },
+        onBack = { navigator.goHome() },
         onOpenConversation = { conversation ->
             when (conversation.type) {
                 ConversationType.PLANNER -> navigator.openPlannerConversation(conversation.id)
@@ -507,7 +600,7 @@ private fun CalendarRouteHost(
     val scope = rememberCoroutineScope()
     SmartCalendarScreen(
         repository = container.localCalendarRepository,
-        onBack = { navigator.popBackStack() },
+        onBack = { navigator.goHome() },
         onOpenDrawer = { navigator.openDrawer() },
         onCompleteTask = { taskId ->
             Reminders.cancel(context, taskId)
@@ -524,6 +617,7 @@ private fun CalendarRouteHost(
     )
 }
 
+@SuppressLint("ProduceStateDoesNotAssignValue")
 @Composable
 private fun TasksRouteHost(
     container: DefaultHamsafarAppContainer,
@@ -536,26 +630,39 @@ private fun TasksRouteHost(
     var refreshKey by remember { mutableIntStateOf(0) }
     val tasksState by produceState<PlannerScreenState<TaskListUiState>>(
         initialValue = PlannerScreenState.Loading, refreshKey
-    ) { value = controller.taskListState() }
+    ) {
+        this.value = controller.taskListState()
+    }
 
     val uiTasks = ((tasksState as? PlannerScreenState.Content)?.value?.tasks
         ?: emptyList()).map { it.toTaskItem() }
 
     MyTasksScreen(
         tasks          = uiTasks,
-        onBack         = { navigator.popBackStack() },
+        onBack         = { navigator.goHome() },
         onAddTask      = { navigator.navigateTo(AppRoutes.ADD_TASK) },
         onCalendar     = { navigator.navigateTo(AppRoutes.CALENDAR) },
         onOpenMenu     = { navigator.openDrawer() },
         onTaskClick    = { navigator.openPlannerWorkspace() },
-        onTaskEdit     = { navigator.openPlannerWorkspace() },
+        onTaskEdit     = { task ->
+            // Edit stays inside the tasks flow (never bounces to home/chat).
+            navigator.editingTaskId = task.id
+            navigator.navigateTo(AppRoutes.ADD_TASK)
+        },
         onTaskDelete   = { task ->
             Reminders.cancel(context, task.id)
             scope.launch { repository.deleteTask(task.id); refreshKey++ }
         },
         onTaskComplete = { task ->
-            Reminders.cancel(context, task.id)
-            scope.launch { repository.completeTask(task.id); refreshKey++ }
+            scope.launch {
+                if (task.status == MyTasksStatus.COMPLETED) {
+                    repository.reopenTask(task.id)
+                } else {
+                    Reminders.cancel(context, task.id)
+                    repository.completeTask(task.id)
+                }
+                refreshKey++
+            }
         },
     )
 }
@@ -565,31 +672,56 @@ private fun AddTaskRouteHost(
     container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
 ) {
+    val containerRef = container
     val repository = container.plannerRepository
     val scope      = rememberCoroutineScope()
     val context    = LocalContext.current
+    val editingId  = navigator.editingTaskId
+
+    var existingTask by remember(editingId) { mutableStateOf<PlannerTask?>(null) }
+    LaunchedEffect(editingId) {
+        if (editingId != null) {
+            val tasks = ((containerRef.plannerController.taskListState()
+                as? PlannerScreenState.Content)?.value?.tasks ?: emptyList())
+            existingTask = tasks.firstOrNull { it.id == editingId }
+        }
+    }
+
+    if (editingId != null && existingTask == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+
+    val existing = existingTask
+    androidx.compose.runtime.key(editingId, existing?.id) {
+    val zone = ZoneId.systemDefault()
+    val existingDateTime = existing?.dueAtEpochMs?.let { Instant.ofEpochMilli(it).atZone(zone) }
     AddTaskScreen(
-        onBack = { navigator.popBackStack() },
+        onBack = {
+            navigator.editingTaskId = null
+            navigator.goHome()
+        },
+        initialTitle = existing?.title ?: "",
+        initialDescription = existing?.description ?: "",
+        initialDueDateIso = existingDateTime?.toLocalDate()?.toString(),
+        initialDueTime = existingDateTime?.let { "%02d:%02d".format(it.hour, it.minute) },
+        initialPriority = when {
+            existing == null -> AddTaskPriority.MEDIUM
+            existing.priority >= 4 -> AddTaskPriority.HIGH
+            existing.priority <= 1 -> AddTaskPriority.LOW
+            else -> AddTaskPriority.MEDIUM
+        },
+        isEditing = editingId != null,
         onSave = { taskData ->
             scope.launch {
                 val dueEpochMs = taskData.dueTime?.toEpochMs(taskData.dueDate)
-                val taskId = UUID.randomUUID().toString()
-                repository.createTask(
-                    PlannerTask(
-                        id       = taskId,
-                        title    = taskData.title,
-                        description = taskData.description.ifBlank { null },
-                        priority = when (taskData.priority) {
-                            AddTaskPriority.HIGH   -> 5
-                            AddTaskPriority.MEDIUM -> 3
-                            AddTaskPriority.LOW    -> 1
-                        },
-                        dueAtEpochMs = dueEpochMs,
-                        timezone = ZoneId.systemDefault().id,
-                    )
-                )
-
-                // Schedule the reminder notification per the chosen offset.
+                val priorityInt = when (taskData.priority) {
+                    AddTaskPriority.HIGH   -> 5
+                    AddTaskPriority.MEDIUM -> 3
+                    AddTaskPriority.LOW    -> 1
+                }
                 val offsetMin = when (taskData.reminderTime) {
                     "on_time" -> 0L
                     "30min"   -> 30L
@@ -597,17 +729,50 @@ private fun AddTaskRouteHost(
                     "1day"    -> 1440L
                     else      -> null
                 }
-                if (taskData.hasReminder && dueEpochMs != null && offsetMin != null) {
-                    val triggerAt = dueEpochMs - offsetMin * 60_000L
-                    if (triggerAt > System.currentTimeMillis()) {
-                        Reminders.schedule(context, taskId, taskData.title, triggerAt)
+                fun scheduleReminder(taskId: String) {
+                    if (taskData.hasReminder && dueEpochMs != null && offsetMin != null) {
+                        val triggerAt = dueEpochMs - offsetMin * 60_000L
+                        if (triggerAt > System.currentTimeMillis()) {
+                            Reminders.schedule(context, taskId, taskData.title, triggerAt)
+                        }
                     }
                 }
 
+                if (editingId != null && existing != null) {
+                    repository.updateTask(
+                        existing.copy(
+                            title = taskData.title,
+                            description = taskData.description.ifBlank { null },
+                            priority = priorityInt,
+                            dueAtEpochMs = dueEpochMs,
+                            timezone = ZoneId.systemDefault().id,
+                        )
+                    )
+                    Reminders.cancel(context, editingId)
+                    scheduleReminder(editingId)
+                    navigator.editingTaskId = null
+                    navigator.navigateTo(AppRoutes.TASKS)
+                    return@launch
+                }
+
+                val taskId = UUID.randomUUID().toString()
+                repository.createTask(
+                    PlannerTask(
+                        id       = taskId,
+                        title    = taskData.title,
+                        description = taskData.description.ifBlank { null },
+                        priority = priorityInt,
+                        dueAtEpochMs = dueEpochMs,
+                        timezone = ZoneId.systemDefault().id,
+                    )
+                )
+                scheduleReminder(taskId)
+                navigator.editingTaskId = null
                 navigator.popBackStack()
             }
         },
     )
+    }
 }
 
 /** Combine an ISO date (fallback today) and "HH:mm" into local epoch millis. */
@@ -626,14 +791,19 @@ private fun String.toEpochMs(dateIso: String?): Long? {
 private fun SettingsRouteHost(
     navigator: StatefulTopLevelNavigator,
     themeManager: HamsafarThemeManager,
+    edgeSwipePage: String = AppRoutes.TASKS,
+    onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
     SettingsScreen(
-        onBack = { navigator.popBackStack() },
+        onBack = { navigator.goHome() },
         onNavigateToTheme = { navigator.navigateTo(AppRoutes.SETTINGS_THEME) },
         themeManager = themeManager,
+        edgeSwipePage = edgeSwipePage,
+        onEdgeSwipePageChange = onEdgeSwipePageChange,
     )
 }
 
+@SuppressLint("ProduceStateDoesNotAssignValue")
 @Composable
 private fun ScannerRouteHost(
     container: DefaultHamsafarAppContainer,
@@ -655,8 +825,12 @@ private fun ScannerRouteHost(
     val scanProgress by produceState(
         ScannerScanProgress(ScannerScanUiState.IDLE, 0), lastSessionId,
     ) {
-        val sid = lastSessionId ?: return@produceState
-        ScannerScheduler.observeScan(context, sid).collect { value = it }
+        val sid = lastSessionId
+        if (sid != null) {
+            ScannerScheduler.observeScan(context, sid).collect { latest ->
+                value = latest
+            }
+        }
     }
     LaunchedEffect(scanProgress.state) {
         when (scanProgress.state) {
@@ -667,13 +841,27 @@ private fun ScannerRouteHost(
         }
     }
 
-    val overview    by produceState<ScannerSectionState<OverviewUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.overview() }
-    val device      by produceState<ScannerSectionState<DeviceUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.device() }
-    val apps        by produceState<ScannerSectionState<AppsUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.apps() }
-    val permissions by produceState<ScannerSectionState<PermissionsUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.permissions() }
-    val storage     by produceState<ScannerSectionState<StorageUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.storage() }
-    val findings    by produceState<ScannerSectionState<FindingsUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.findings() }
-    val access      by produceState<ScannerSectionState<AccessUi>>(ScannerSectionState.Loading, refreshKey) { value = controller.access() }
+    val overview by produceState<ScannerSectionState<OverviewUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.overview()
+    }
+    val device by produceState<ScannerSectionState<DeviceUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.device()
+    }
+    val apps by produceState<ScannerSectionState<AppsUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.apps()
+    }
+    val permissions by produceState<ScannerSectionState<PermissionsUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.permissions()
+    }
+    val storage by produceState<ScannerSectionState<StorageUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.storage()
+    }
+    val findings by produceState<ScannerSectionState<FindingsUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.findings()
+    }
+    val access by produceState<ScannerSectionState<AccessUi>>(ScannerSectionState.Loading, refreshKey) {
+        value = controller.access()
+    }
 
     ScannerScreen(
         overview    = overview,
@@ -721,7 +909,8 @@ private val PlannerSystemPrompt = """
     هدف: کمک به کاربر برای مرتب‌کردن کارها بر اساس اولویت، مهلت، عادت‌ها، زمان آزاد و محدودیت‌های واقعی.
 
     قواعد:
-    - اگر اطلاعات لازم برای چیدن برنامه روشن نیست، ابتدا یک یا دو سؤال روشن‌کننده بپرس.
+    - سؤال دربارهٔ عادت‌ها، سبک زندگی و محدودیت‌های کاربر را فقط همین‌جا در حالت برنامه‌ریزی و فقط وقتی هنوز چیزی از آن‌ها نمی‌دانی و برای چیدن برنامه لازم است بپرس (حداکثر یک یا دو سؤال در هر پاسخ). اگر کاربر قبلاً پاسخ داده یا اطلاعاتش روشن است، هرگز دوباره سؤال شخصی نپرس.
+    - اگر اطلاعات لازم برای چیدن برنامه روشن نیست، ابتدا یک یا دو سؤال روشن‌کنندهٔ مرتبط با همان برنامه بپرس.
     - برنامه را بر اساس بلوک‌های زمانی واقع‌بینانه پیشنهاد بده؛ کار غیرواقعی یا تخیلی نساز.
     - هیچ کاری را بدون تأیید صریح کاربر ایجاد یا ثبت نکن.
     - پیشنهاد نهایی را به‌صورت فهرست کوتاه و قابل اجرا ارائه بده.
@@ -732,15 +921,25 @@ private val PlannerSystemPrompt = """
 
 private fun PlannerTask.toTaskItem(): TaskItem {
     val zone          = runCatching { ZoneId.of(timezone) }.getOrDefault(ZoneId.systemDefault())
-    val dateFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd")
     val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     val dueDateTime   = dueAtEpochMs?.let { Instant.ofEpochMilli(it).atZone(zone) }
+    val jalaliLabel   = dueDateTime?.let { dt ->
+        CalendarConversions.formatFa(
+            CalendarConversions.fromEpochDay(
+                dt.toLocalDate().toEpochDay(),
+                CalendarSystemId.PERSIAN,
+            )
+        )
+    } ?: "بدون موعد"
     return TaskItem(
         id         = id,
         title      = title,
         description= description,
-        dueDate    = dueDateTime?.format(dateFormatter) ?: "Ř¨ŘŻŮŮ† Ů…ŮŘąŘŻ",
-        dueTime    = dueDateTime?.format(timeFormatter),
+        dueDate    = jalaliLabel,
+        dueDateIso = dueDateTime?.toLocalDate()?.toString(),
+        dueTime    = dueDateTime?.let { dt ->
+            timeFormatter.format(dt).map { c -> if (c in '0'..'9') "۰۱۲۳۴۵۶۷۸۹"[c - '0'] else c }.joinToString("")
+        },
         priority   = when {
             priority >= 4 -> MyTasksPriority.HIGH
             priority == 3 -> MyTasksPriority.MEDIUM

@@ -81,15 +81,25 @@ enum class TaskPriority(val displayName: String, val order: Int) {
 fun AddTaskScreen(
     onBack: () -> Unit,
     onSave: (TaskData) -> Unit,
+    initialTitle: String = "",
+    initialDescription: String = "",
+    initialDueDateIso: String? = null,
+    initialDueTime: String? = null,
+    initialPriority: TaskPriority = TaskPriority.MEDIUM,
+    initialReminder: String? = null,
+    isEditing: Boolean = false,
 ) {
     val colors = LocalAppColors.current
-    var title       by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var dueDate     by remember { mutableStateOf(java.time.LocalDate.now().toString()) }
-    var hourIndex   by remember { mutableIntStateOf(8) }
-    var minuteIndex by remember { mutableIntStateOf(0) }
-    var noTime      by remember { mutableStateOf(false) }
-    var reminder    by remember { mutableStateOf(REMINDER_30MIN) }
+    var title       by remember { mutableStateOf(initialTitle) }
+    var description by remember { mutableStateOf(initialDescription) }
+    var dueDate     by remember { mutableStateOf(initialDueDateIso ?: java.time.LocalDate.now().toString()) }
+    val initialHour = initialDueTime?.split(":")?.firstOrNull()?.toIntOrNull() ?: 8
+    val initialMinute = initialDueTime?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0
+    var hourIndex   by remember { mutableIntStateOf(initialHour) }
+    var minuteIndex by remember { mutableIntStateOf(initialMinute) }
+    var noTime      by remember { mutableStateOf(initialDueTime == null && isEditing) }
+    var priority    by remember { mutableStateOf(initialPriority) }
+    var reminder    by remember { mutableStateOf(initialReminder ?: REMINDER_30MIN) }
     var showDatePicker by remember { mutableStateOf(false) }
     val isValid = title.trim().isNotEmpty()
 
@@ -109,7 +119,7 @@ fun AddTaskScreen(
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    androidx.compose.material3.Text("افزودن کار جدید", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                    androidx.compose.material3.Text(if (isEditing) "ویرایش کار" else "افزودن کار جدید", color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 22.sp)
                     androidx.compose.material3.Text("جزئیات و زمان‌بندی کار را مشخص کن", color = colors.muted, fontSize = 12.sp)
                 }
                 IconTile(colors.accent2, size = 40.dp, cornerRadius = 12.dp) {
@@ -211,7 +221,7 @@ fun AddTaskScreen(
                             description = description.trim(),
                             dueDate     = dueDate.ifBlank { null },
                             dueTime     = if (!noTime) "%02d:%02d".format(hourIndex, minuteIndex) else null,
-                            priority    = TaskPriority.MEDIUM,
+                            priority    = priority,
                             hasReminder = reminder != REMINDER_NONE,
                             reminderTime = reminder,
                         ))
@@ -219,7 +229,7 @@ fun AddTaskScreen(
                     enabled  = isValid,
                     height   = 56.dp,
                 ) {
-                    androidx.compose.material3.Text("ذخیره کار", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
+                    androidx.compose.material3.Text(if (isEditing) "ذخیره تغییرات" else "ذخیره کار", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(8.dp))
                 Box(

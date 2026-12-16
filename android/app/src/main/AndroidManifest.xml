@@ -18,13 +18,19 @@
 
     <!-- Scanner usage/storage stats: declared here; the actual app-op
          grant is given by the user on the system Usage Access screen
-         (first-run page links there). -->
-    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+         (first-run page links there). PACKAGE_USAGE_STATS is a
+         signature-protected permission, but the user grants it via the
+         Usage Access settings screen at runtime. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Complete installed-app inventory for the Scanner (Android 11+
          package visibility). Without it the inventory is filtered by
          the platform and counts/details under-report. -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <!--
       Package visibility (Android 11+): SpeechRecognizer and TextToSpeech

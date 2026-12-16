@@ -123,33 +123,6 @@ fun ImportantMessagesScreen(
                 }
             }
 
-            // Safety banner — untrusted data
-            GlassCard(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                cornerRadius = 18.dp,
-                glowColor = colors.gold,
-            ) {
-                Row(
-                    Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        Icons.Default.NotificationsActive,
-                        contentDescription = null,
-                        tint = colors.gold,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        "این پیام‌ها داده‌ی غیرقابل‌اعتمادند؛ فقط نمایش داده می‌شوند و هرگز به‌عنوان دستور اجرا نمی‌شوند.",
-                        color = colors.chipText,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
             // Filter chips
             Row(
                 modifier = Modifier.fillMaxWidth()

@@ -46,10 +46,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import app.hamsafar.android.core.designsystem.AnimatedBackground
 import app.hamsafar.android.core.designsystem.AppChip
 import app.hamsafar.android.core.designsystem.GlassCard
@@ -83,6 +90,7 @@ fun ConversationHistoryScreen(
     var debouncedQuery by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
     var menuTarget by remember { mutableStateOf<StoredConversation?>(null) }
+    var menuAnchor by remember { mutableStateOf<Rect?>(null) }
     var renameTarget by remember { mutableStateOf<StoredConversation?>(null) }
     var deleteTarget by remember { mutableStateOf<StoredConversation?>(null) }
 
@@ -196,7 +204,7 @@ fun ConversationHistoryScreen(
                                         conversation = conversation,
                                         timeLabel = ConversationDates.timeLabel(conversation.updatedAtEpochMs, now),
                                         onClick = { onOpenConversation(conversation) },
-                                        onMenu = { menuTarget = conversation },
+                                        onMenu = { rect -> menuAnchor = rect; menuTarget = conversation },
                                     )
                                 }
                             }
@@ -207,8 +215,11 @@ fun ConversationHistoryScreen(
         }
 
         menuTarget?.let { target ->
-            HistoryOverlay(onDismiss = { menuTarget = null }) {
-                GlassCard(modifier = Modifier.width(236.dp)) {
+            HistoryAnchoredPopup(anchor = menuAnchor, onDismiss = { menuTarget = null }) {
+                GlassCard(
+                    modifier = Modifier.width(236.dp),
+                    surfaceColorOverride = LocalAppColors.current.card,
+                ) {
                     Column(Modifier.padding(8.dp)) {
                         HistoryMenuRow(Icons.Default.Edit, "تغییر نام", colors.accent1) {
                             renameTarget = target
@@ -262,7 +273,7 @@ private fun ConversationCard(
     conversation: StoredConversation,
     timeLabel: String,
     onClick: () -> Unit,
-    onMenu: () -> Unit,
+    onMenu: (Rect) -> Unit,
 ) {
     val colors = LocalAppColors.current
     val isPlanner = conversation.type == ConversationType.PLANNER
@@ -332,8 +343,11 @@ private fun ConversationCard(
                 }
             }
             Spacer(Modifier.width(4.dp))
+            var menuBounds by remember(conversation.id) { mutableStateOf<Rect?>(null) }
             Box(
-                modifier = Modifier.size(32.dp).clip(HamsafarShape.full).clickable(onClick = onMenu),
+                modifier = Modifier.size(32.dp).clip(HamsafarShape.full)
+                    .onGloballyPositioned { menuBounds = it.boundsInWindow() }
+                    .clickable { menuBounds?.let(onMenu) },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(Icons.Default.MoreVert, "گزینه‌ها", tint = colors.muted, modifier = Modifier.size(18.dp))
@@ -384,6 +398,41 @@ private fun HistoryCircleButton(onClick: () -> Unit, content: @Composable () -> 
             .background(colors.card.copy(alpha = 0.5f))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
+    ) { content() }
+}
+
+/** Small menu popup anchored to the tapped row's ⋯ button. */
+@Composable
+private fun HistoryAnchoredPopup(
+    anchor: Rect?,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val rect = anchor ?: return
+    val provider = remember(rect) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize,
+            ): androidx.compose.ui.unit.IntOffset {
+                val margin = 24
+                val maxX = (windowSize.width - popupContentSize.width - margin).coerceAtLeast(margin)
+                val x = (rect.right.toInt() - popupContentSize.width).coerceIn(margin, maxX)
+                var y = rect.bottom.toInt() + 12
+                if (y + popupContentSize.height > windowSize.height - margin) {
+                    y = rect.top.toInt() - popupContentSize.height - 12
+                }
+                val maxY = (windowSize.height - popupContentSize.height - margin).coerceAtLeast(margin)
+                return androidx.compose.ui.unit.IntOffset(x, y.coerceIn(margin, maxY))
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = provider,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true, dismissOnBackPress = true, dismissOnClickOutside = true),
     ) { content() }
 }
 

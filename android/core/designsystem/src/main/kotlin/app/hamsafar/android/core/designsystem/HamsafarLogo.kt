@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,19 +50,15 @@ private val StarMid    = Color(0xFFFFE45E)
 private val TrailYellow = Color(0xFFFFD23E)
 
 /**
- * Animated Hamsafar logo — cinematic 5s reveal, then a settled idle:
- * 1. Hexagon draws itself edge by edge (0.0–0.30) while the inner ring sweeps in.
- * 2. Vertex nodes pop in one by one with an overshoot (0.10–0.38).
- * 3. The four-pointed star ignites in the centre (0.40–0.54).
- * 4. Golden flare burst, then the emblem shoots right like a comet with a
- *    bright golden-yellow trail, exiting the frame (0.52–0.75).
- * 5. It re-enters from the left and settles in place (0.82–1.0).
- * After the intro the star keeps breathing and a light dot orbits the ring.
- *
- * The canvas is intentionally wider than [size] so the comet leg can exit
- * and re-enter; the emblem's home position stays centred, so layout at the
- * call site is unchanged.
+ * The cinematic intro plays exactly once per app process (when the
+ * app is first opened). After it settles, the emblem stays perfectly
+ * still — no breathing, orbiting dot or floating — and later
+ * recompositions/remounts (navigation, theme changes) never replay it.
  */
+private object LogoIntroGate {
+    @Volatile var played: Boolean = false
+}
+
 @Composable
 fun HamsafarLogo(
     size: Dp = 116.dp,
@@ -69,7 +66,7 @@ fun HamsafarLogo(
 ) {
     val transition = rememberInfiniteTransition(label = "logo")
 
-    // Star breathing (idle, after ignition)
+    // Star breathing (idle, after ignition) — frozen once settled.
     val starBreath by transition.animateFloat(
         initialValue = 1.0f, targetValue = 1.07f,
         animationSpec = infiniteRepeatable(
@@ -96,12 +93,19 @@ fun HamsafarLogo(
         label = "float"
     )
 
-    // 5-second cinematic timeline
-    val intro = remember { Animatable(0f) }
+    // 5-second cinematic timeline — once per process, then static.
+    val intro = remember { Animatable(if (LogoIntroGate.played) 1f else 0f) }
+    var settled by remember { mutableStateOf(LogoIntroGate.played) }
     LaunchedEffect(Unit) {
-        intro.animateTo(1f, tween(durationMillis = 5000, easing = LinearEasing))
+        if (!LogoIntroGate.played) {
+            intro.animateTo(1f, tween(durationMillis = 5000, easing = LinearEasing))
+            LogoIntroGate.played = true
+        }
+        settled = true
     }
     val p = intro.value
+    val effectiveBreath = if (settled) 1f else starBreath
+    val effectiveFloat = if (settled) 0f else floatOffset
 
     Box(
         modifier = modifier.size(width = size * 3.2f, height = size),
@@ -111,8 +115,8 @@ fun HamsafarLogo(
             modifier = Modifier.size(width = size * 3.2f, height = size),
         ) {
             val homeCx = this.size.width / 2f
-            val settled = phase(p, 0.96f, 1f)
-            val homeCy = this.size.height / 2f + floatOffset.dp.toPx() * settled
+            val settledPhase = phase(p, 0.96f, 1f)
+            val homeCy = this.size.height / 2f + effectiveFloat.dp.toPx() * settledPhase
             val r = minOf(this.size.width, this.size.height) * 0.44f
             val exitX = this.size.width / 2f + r * 1.3f
 
@@ -138,7 +142,7 @@ fun HamsafarLogo(
             val drawProgress = phase(p, 0.0f, 0.30f)
             val ringProgress = phase(p, 0.08f, 0.38f)
             val starIgnite = easeOutBack(phase(p, 0.40f, 0.54f))
-            val starScale = starIgnite * starBreath
+            val starScale = starIgnite * effectiveBreath
             val nodeScale: (Int) -> Float = { i ->
                 easeOutBack(phase(p, 0.10f + 0.04f * i, 0.18f + 0.04f * i))
             }
@@ -203,6 +207,7 @@ fun HamsafarLogo(
                 starScale = starScale,
                 dotAngle = dotAngle,
                 alpha = 1f,
+                showDot = !settled,
             )
         }
     }
@@ -312,6 +317,7 @@ private fun DrawScope.drawAnimatedEmblem(
     starScale: Float,
     dotAngle: Float,
     alpha: Float,
+    showDot: Boolean = true,
 ) {
     if (alpha <= 0f) return
     val goldBrush = Brush.sweepGradient(
@@ -372,7 +378,7 @@ private fun DrawScope.drawAnimatedEmblem(
     }
 
     // 4) Orbiting light dot on the inner ring (idle shimmer)
-    if (ringProgress >= 1f) {
+    if (showDot && ringProgress >= 1f) {
         val da = dotAngle * PI.toFloat() / 180f
         val dx = cx + r * 0.78f * cos(da)
         val dy = cy + r * 0.78f * sin(da)

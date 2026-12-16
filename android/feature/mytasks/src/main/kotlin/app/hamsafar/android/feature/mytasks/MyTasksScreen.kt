@@ -68,7 +68,10 @@ data class TaskItem(
     val id: String,
     val title: String,
     val description: String?,
+    /** Human-readable Persian (Jalali) due-date label, e.g. «۲۴ آذر ۱۴۰۵». */
     val dueDate: String,
+    /** ISO yyyy-MM-dd due date used to pre-fill the edit form. */
+    val dueDateIso: String? = null,
     val dueTime: String?,
     val priority: TaskPriority,
     val status: TaskStatus,
