@@ -274,23 +274,23 @@ fun ScannerScreen(
                 }
             }
 
-            // ── Scan orb stage (dark framed card, 32dp corners) ───────
+            // ── Hardware scan stage (dark framed card, 32dp corners) ──
             Box(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                     .height(300.dp)
                     .shadow(
                         elevation = 28.dp,
                         shape = RoundedCornerShape(32.dp),
-                        ambientColor = Color(0xFF325AFF).copy(alpha = 0.35f),
-                        spotColor = Color(0xFF325AFF).copy(alpha = 0.35f),
+                        ambientColor = Color(0xFF2DD4BF).copy(alpha = 0.20f),
+                        spotColor = Color(0xFF2DD4BF).copy(alpha = 0.20f),
                     )
                     .clip(RoundedCornerShape(32.dp))
-                    .background(Color(0xFF050818)),
+                    .background(Color(0xFF04100F)),
             ) {
-                ScanOrbStage(
-                    progressPercent = orbPercent,
+                HardwareScanVisualizer(
+                    progress = orbPercent / 100f,
                     phaseText = orbPhaseText,
-                    isRunning = isScanning,
+                    isScanning = isScanning,
                     completed = orbCompleted,
                     reduceMotion = reduceMotion,
                     modifier = Modifier.fillMaxSize(),

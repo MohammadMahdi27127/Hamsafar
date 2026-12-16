@@ -1,8 +1,9 @@
 package app.hamsafar.android.feature.settings
 
 import android.Manifest
-import android.content.Intent
+import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -25,16 +26,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Person
@@ -53,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -70,9 +80,14 @@ import app.hamsafar.android.core.designsystem.HamsafarThemeManager
 import app.hamsafar.android.core.designsystem.IconTile
 import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.core.designsystem.darken
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+import kotlin.math.roundToInt
 
-// Fixed saturated gradient stops from the settings board (Section: تنظیمات نسخه حرفه‌ای).
+// Saturated gradient stops reused across the settings board.
 private val TealStart = Color(0xFF2DD4BF)
 private val TealEnd = Color(0xFF0B7A6F)
 private val BlueStart = Color(0xFF60A5FA)
@@ -81,12 +96,18 @@ private val GoldStart = Color(0xFFF2C94C)
 private val GoldEnd = Color(0xFFD97706)
 private val PurpleStart = Color(0xFF8B7CF6)
 private val PurpleEnd = Color(0xFF5B4BD0)
+private val OrangeStart = Color(0xFFFB923C)
+private val OrangeEnd = Color(0xFFEA580C)
 private val SparkleEnd = Color(0xFF8B7CF6)
 
 /**
- * Settings screen (Section 3.7 / settings professional board).
- * RTL header with the menu on the right, three identity cards, four
- * setting rows, then a version footer.
+ * Settings screen (professional settings board).
+ *
+ * Top to bottom: header, identity hero card, two info tiles (device and
+ * plan), the setting rows, then the version footer. Every row keeps its real
+ * behaviour (theme picker, notification permission, system app permissions,
+ * edge-swipe default page); device, RAM and version labels are read from the
+ * running system, so nothing here is decorative fake data.
  */
 @Composable
 fun SettingsScreen(
@@ -104,75 +125,101 @@ fun SettingsScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> notificationsGranted = granted }
 
+    val deviceLabel = rememberDeviceLabel()
+    val ramLabel = rememberRamLabel(context)
+    val versionLabel = rememberVersionLabel(context)
+
+    // Real cache footprint of this app (the folder the system would clear),
+    // measured off the main thread and shown once available.
+    var cacheLabel by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        cacheLabel = withContext(Dispatchers.IO) { formatBytes(cacheBytes(context)) }
+    }
+
+    fun openAppSystemSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        )
+        context.startActivity(intent)
+    }
+
     AnimatedBackground {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         ) {
-            // ── Top bar: menu at the right (start in RTL), titles next to it ──
+            // ── Header: circular menu button at the start, centred title ──
             Entrance(index = 0) {
-                Row(
+                Box(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
+                    Text(
+                        "تنظیمات",
+                        color = colors.ink,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
                     Box(
                         modifier = Modifier
+                            .align(Alignment.CenterStart)
                             .size(46.dp)
-                            .clip(HamsafarShape.full)
+                            .clip(CircleShape)
                             .background(colors.card)
-                            .border(1.dp, colors.line, HamsafarShape.full)
+                            .border(1.dp, TealStart.copy(alpha = 0.25f), CircleShape)
                             .clickable(onClick = onBack),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             Icons.Outlined.Menu,
-                            contentDescription = "منو",
+                            contentDescription = "بازگشت",
                             tint = colors.accent1,
                             modifier = Modifier.size(22.dp),
                         )
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text("تنظیمات", color = colors.ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                        Text("مدیریت حساب و ترجیحات", color = colors.muted, fontSize = 13.sp)
-                    }
                 }
             }
 
-            // ── Identity cards ─────────────────────────────────────────
+            // ── Identity hero card ──────────────────────────────────────
+            Entrance(index = 1) {
+                ProfileCard(
+                    name = "کاربر هم‌سفر",
+                    accountLabel = "حساب شخصی",
+                    phoneNumber = null,
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // ── Device + plan tiles ────────────────────────────────────
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Entrance(index = 1, modifier = Modifier.weight(1f)) {
-                    InfoCard(
-                        icon = Icons.Outlined.Person,
-                        gradientStart = TealStart,
-                        gradientEnd = TealEnd,
-                        label = "نام کاربر",
-                        value = "کاربر هم‌سفر",
-                    )
-                }
                 Entrance(index = 2, modifier = Modifier.weight(1f)) {
-                    InfoCard(
+                    SpecTile(
                         icon = Icons.Outlined.PhoneAndroid,
                         gradientStart = BlueStart,
                         gradientEnd = BlueEnd,
-                        label = "دستگاه",
-                        value = "Android",
+                        label = "مشخصات دستگاه",
+                        value = deviceLabel,
+                        extra = ramLabel,
                     )
                 }
                 Entrance(index = 3, modifier = Modifier.weight(1f)) {
-                    InfoCard(
-                        icon = Icons.Outlined.VerifiedUser,
-                        gradientStart = GoldStart,
-                        gradientEnd = GoldEnd,
-                        label = "حساب",
-                        value = "شخصی",
+                    SpecTile(
+                        icon = Icons.Filled.Code,
+                        gradientStart = OrangeStart,
+                        gradientEnd = OrangeEnd,
+                        label = "نوع پلن",
+                        value = "رایگان",
+                        extra = "نسخه $versionLabel",
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(14.dp))
 
             // ── Setting rows ───────────────────────────────────────────
             Column(
@@ -181,33 +228,46 @@ fun SettingsScreen(
             ) {
                 Entrance(index = 4) {
                     SettingRow(
-                        icon = Icons.Default.AutoAwesome,
-                        gradientStart = TealStart,
-                        gradientEnd = SparkleEnd,
-                        title = "هوش شخصی‌سازی‌شده",
-                        subtitle = "مدیریت حافظه و ترجیحات",
-                        badgeText = if (smartEnabled) "فعال" else "غیرفعال",
-                        badgeColor = if (smartEnabled) TealStart else colors.muted,
-                        onClick = { smartEnabled = !smartEnabled },
-                    )
-                }
-
-                Entrance(index = 5) {
-                    SettingRow(
                         icon = Icons.Outlined.Palette,
                         gradientStart = PurpleStart,
                         gradientEnd = PurpleEnd,
-                        title = "تم اپلیکیشن",
-                        subtitle = "انتخاب رنگ و ظاهر هم‌سفر",
+                        title = "تنظیمات ظاهری",
+                        subtitle = "تم، رنگ و ظاهر هم‌سفر",
                         badgeText = themeName(themeManager?.current),
                         badgeColor = PurpleStart,
                         onClick = onNavigateToTheme,
                     )
                 }
 
+                Entrance(index = 5) {
+                    SettingRow(
+                        icon = Icons.Filled.AutoAwesome,
+                        gradientStart = TealStart,
+                        gradientEnd = SparkleEnd,
+                        title = "هوش شخصی‌سازی‌شده",
+                        subtitle = "حافظه، ترجیحات و موتور هوش مصنوعی",
+                        badgeText = if (smartEnabled) "فعال" else "غیرفعال",
+                        badgeColor = if (smartEnabled) TealStart else colors.muted,
+                        onClick = { smartEnabled = !smartEnabled },
+                    )
+                }
+
+                Entrance(index = 6) {
+                    SettingRow(
+                        icon = Icons.Filled.Storage,
+                        gradientStart = OrangeStart,
+                        gradientEnd = OrangeEnd,
+                        title = "تنظیمات حافظه",
+                        subtitle = "مدیریت داده‌های ذخیره‌شده",
+                        badgeText = cacheLabel ?: "در حال محاسبه",
+                        badgeColor = OrangeStart,
+                        onClick = { openAppSystemSettings() },
+                    )
+                }
+
                 Entrance(index = 7) {
                     SettingRow(
-                        icon = Icons.Default.Notifications,
+                        icon = Icons.Filled.Notifications,
                         gradientStart = TealStart,
                         gradientEnd = TealEnd,
                         title = "اعلان‌ها و یادآوری‌ها",
@@ -238,13 +298,7 @@ fun SettingsScreen(
                         subtitle = "مجوزهای اعلان و تقویم گوگل",
                         badgeText = null,
                         badgeColor = BlueStart,
-                        onClick = {
-                            val intent = Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", context.packageName, null),
-                            )
-                            context.startActivity(intent)
-                        },
+                        onClick = { openAppSystemSettings() },
                     )
                 }
 
@@ -276,7 +330,7 @@ fun SettingsScreen(
                 Text(
                     // FSI..PDI isolate keeps the Persian digits from being
                     // reordered by the bidi algorithm in the RTL line.
-                    text = "⁨هم‌سفر · نسخه ۰٫۱٫۰⁩",
+                    text = "⁨هم‌سفر · نسخه $versionLabel⁩",
                     color = colors.muted,
                     fontSize = 11.sp,
                     modifier = Modifier.fillMaxWidth(),
@@ -287,6 +341,8 @@ fun SettingsScreen(
         }
     }
 }
+
+// ─── Hero card ──────────────────────────────────────────────────────────────
 
 /** Sequential entrance: fade + 12dp rise, staggered by [index] × 70ms. */
 @Composable
@@ -322,32 +378,234 @@ private fun Entrance(
 }
 
 @Composable
-private fun InfoCard(
+private fun ProfileCard(
+    name: String,
+    accountLabel: String,
+    phoneNumber: String?,
+) {
+    val colors = LocalAppColors.current
+    GlassCard(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        cornerRadius = 30.dp,
+        glowColor = TealStart,
+        surfaceColorOverride = colors.card,
+        borderAlpha = 0.10f,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                AvatarBadge()
+                Column(
+                    modifier = Modifier.weight(1f),
+                    horizontalAlignment = Alignment.Start,
+                ) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(name, color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    AccountPill(accountLabel)
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            PhoneRow(phoneNumber = phoneNumber)
+        }
+    }
+}
+
+@Composable
+private fun AvatarBadge() {
+    val colors = LocalAppColors.current
+    Box(modifier = Modifier.size(96.dp)) {
+        Box(
+            modifier = Modifier
+                .size(92.dp)
+                .align(Alignment.TopEnd)
+                .border(
+                    width = 3.dp,
+                    brush = Brush.sweepGradient(
+                        listOf(TealStart, BlueStart, PurpleStart, GoldStart, TealStart),
+                    ),
+                    shape = CircleShape,
+                )
+                .padding(5.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF0A1B1E)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Outlined.Person,
+                contentDescription = null,
+                tint = TealStart,
+                modifier = Modifier.size(42.dp),
+            )
+        }
+        // Camera shortcut badge. No avatar picker is built yet, so the badge
+        // is decorative and does not pretend to save anything.
+        IconTile(
+            color = BlueStart,
+            size = 34.dp,
+            cornerRadius = 17.dp,
+            gradientEnd = BlueEnd,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .offset(x = 2.dp, y = (-4).dp)
+                .border(3.dp, colors.card, CircleShape),
+        ) {
+            Icon(
+                Icons.Filled.PhotoCamera,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccountPill(label: String) {
+    Box(
+        modifier = Modifier
+            .height(32.dp)
+            .clip(HamsafarShape.full)
+            .background(GoldStart.copy(alpha = 0.12f))
+            .border(1.dp, GoldStart.copy(alpha = 0.35f), HamsafarShape.full)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                Icons.Outlined.VerifiedUser,
+                contentDescription = null,
+                tint = GoldStart,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(label, color = GoldStart, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+/**
+ * Phone row. The app has no profile storage yet, so a null [phoneNumber]
+ * renders an honest empty state and keeps its actions disabled instead of
+ * inventing a number for the user.
+ */
+@Composable
+private fun PhoneRow(phoneNumber: String?) {
+    val colors = LocalAppColors.current
+    val enabled = phoneNumber != null
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(colors.bg.copy(alpha = 0.55f))
+            .border(1.dp, colors.line.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .border(1.dp, colors.line, CircleShape)
+                .alpha(if (enabled) 1f else 0.45f),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Outlined.Edit,
+                contentDescription = "ویرایش شماره",
+                tint = TealStart,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        Text(
+            text = phoneNumber ?: "شماره‌ای ثبت نشده",
+            color = if (enabled) colors.ink else colors.muted,
+            fontSize = if (enabled) 17.sp else 13.sp,
+            fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .width(54.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(15.dp))
+                .then(
+                    if (enabled) {
+                        Modifier.background(Brush.linearGradient(listOf(TealStart, TealEnd)))
+                    } else {
+                        Modifier.background(TealStart.copy(alpha = 0.18f))
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Filled.Phone,
+                contentDescription = "تماس",
+                tint = if (enabled) Color(0xFF06201C) else TealStart.copy(alpha = 0.55f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+// ─── Info tiles ─────────────────────────────────────────────────────────────
+
+@Composable
+private fun SpecTile(
     icon: ImageVector,
     gradientStart: Color,
     gradientEnd: Color,
     label: String,
     value: String,
+    extra: String,
 ) {
     val colors = LocalAppColors.current
     GlassCard(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 112.dp),
-        cornerRadius = 26.dp,
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 28.dp,
         glowColor = gradientStart,
+        surfaceColorOverride = colors.card,
+        borderAlpha = 0.10f,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp, horizontal = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            IconTile(gradientStart, size = 36.dp, cornerRadius = 12.dp, gradientEnd = gradientEnd) {
-                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+            IconTile(gradientStart, size = 46.dp, cornerRadius = 15.dp, gradientEnd = gradientEnd) {
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             Text(label, color = colors.muted, fontSize = 12.sp)
             Spacer(Modifier.height(6.dp))
-            Text(value, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text(
+                value,
+                color = colors.ink,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(5.dp))
+            Text(
+                extra,
+                color = colors.muted.copy(alpha = 0.85f),
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }
+
+// ─── Setting row ────────────────────────────────────────────────────────────
 
 @Composable
 private fun SettingRow(
@@ -365,7 +623,7 @@ private fun SettingRow(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.96f else 1f,
+        targetValue = if (pressed && enabled) 0.97f else 1f,
         animationSpec = tween(durationMillis = 160),
         label = "rowPressScale",
     )
@@ -373,7 +631,7 @@ private fun SettingRow(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .height(84.dp)
+            .height(92.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -386,20 +644,28 @@ private fun SettingRow(
                     Modifier
                 },
             ),
-        cornerRadius = 26.dp,
+        cornerRadius = 28.dp,
         glowColor = gradientStart,
+        surfaceColorOverride = colors.card,
+        borderAlpha = 0.10f,
     ) {
         Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            IconTile(gradientStart, size = 50.dp, cornerRadius = 16.dp, gradientEnd = gradientEnd) {
+            IconTile(gradientStart, size = 50.dp, cornerRadius = 17.dp, gradientEnd = gradientEnd) {
                 Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
             }
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
                 Text(title, color = colors.ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Text(subtitle, color = colors.muted, fontSize = 13.sp)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    subtitle,
+                    color = colors.muted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
             }
             if (badgeText != null) {
                 StatusBadge(text = badgeText, color = badgeColor)
@@ -408,24 +674,25 @@ private fun SettingRow(
                 Icon(
                     Icons.Default.KeyboardArrowLeft,
                     contentDescription = null,
-                    tint = colors.muted,
-                    modifier = Modifier.size(22.dp),
+                    tint = colors.muted.copy(alpha = 0.8f),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
     }
 }
 
-/** 28dp pill status badge: 12% tint fill, same-colour text, no border. */
+/** 30dp pill status badge: 14% tint fill with a soft same-colour border. */
 @Composable
 private fun StatusBadge(text: String, color: Color) {
     val colors = LocalAppColors.current
     val textColor = if (colors.isDark) color.lighten(0.35f) else color.darken(0.30f)
     Box(
         modifier = Modifier
-            .height(28.dp)
+            .height(30.dp)
             .clip(HamsafarShape.full)
-            .background(color.copy(alpha = 0.12f))
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.32f), HamsafarShape.full)
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -446,9 +713,59 @@ private fun Color.lighten(amount: Float): Color = Color(
     alpha = alpha,
 )
 
+// ─── Real device / build data ──────────────────────────────────────────────
+
+@Composable
+private fun rememberDeviceLabel(): String = remember {
+    val release = Build.VERSION.RELEASE.orEmpty()
+    "Android ${faDigits(release)}"
+}
+
+@Composable
+private fun rememberRamLabel(context: Context): String = remember(context) {
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val info = ActivityManager.MemoryInfo()
+    activityManager?.getMemoryInfo(info)
+    val totalGb = info.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    if (totalGb <= 0.0) "RAM ناموجود" else "${faDigits(totalGb.roundToInt().toString())} گیگابایت RAM"
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun rememberVersionLabel(context: Context): String = remember(context) {
+    val version = runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }.getOrNull().orEmpty()
+    if (version.isEmpty()) "—" else faDigits(version)
+}
+
+private fun cacheBytes(context: Context): Long {
+    val cacheDir: File = context.cacheDir ?: return 0L
+    if (!cacheDir.exists()) return 0L
+    return cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L ->
+        "${faDigits(String.format(Locale.US, "%.1f", bytes / (1024.0 * 1024.0 * 1024.0)))} گیگابایت"
+    bytes >= 1024L * 1024L ->
+        "${faDigits((bytes / (1024L * 1024L)).toString())} مگابایت"
+    bytes >= 1024L ->
+        "${faDigits((bytes / 1024L).toString())} کیلوبایت"
+    else -> "${faDigits(bytes.toString())} بایت"
+}
+
+private fun faDigits(text: String): String = buildString {
+    for (ch in text) {
+        append(if (ch in '0'..'9') '۰' + (ch - '0') else ch)
+    }
+}
+
 private fun notificationsGranted(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+// ─── Edge-swipe default page ────────────────────────────────────────────────
 
 /** Page opened by swiping in from the left edge (default: My Tasks). */
 @Composable
@@ -467,8 +784,10 @@ private fun EdgeSwipePickerCard(
     )
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 26.dp,
+        cornerRadius = 28.dp,
         glowColor = TealStart,
+        surfaceColorOverride = colors.card,
+        borderAlpha = 0.10f,
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
