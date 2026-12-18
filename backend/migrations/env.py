@@ -2,9 +2,8 @@
 
 Target metadata = ``app.db.models`` (all Phase 4 agent + Phase 5
 planner/sync tables). URL resolution order:
-1. ``ALEMBIC_DATABASE_URL`` env var (explicit override),
-2. ``DATABASE_URL`` from bluffed ``app.core.config.Settings`` env,
-3. offline ``--sql`` mode uses the same resolved URL (render only).
+1. ``ALEMBIC_DATABASE_URL`` environment variable (explicit override),
+2. ``DATABASE_URL`` from bluffed ``app.core.config.Settings`` env.
 
 The models use portable types (``Uuid``/``JSON``/``DateTime(tz)``), so
 the generated baseline runs on PostgreSQL (production) and SQLite
@@ -15,6 +14,7 @@ monotonic); on SQLite it is emulated by an ORM before_insert listener
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from logging.config import fileConfig
 
@@ -69,7 +69,7 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-async def run_migrations_online() -> None:
+def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section, {}) or {}
     configuration["sqlalchemy.url"] = _resolved_url()
     if configuration["sqlalchemy.url"] is None:
@@ -77,7 +77,6 @@ async def run_migrations_online() -> None:
             "No database URL configured for online migrations. "
             "Set either ALEMBIC_DATABASE_URL or DATABASE_URL (via app.core.config.Settings) "
             "pointing at a live PostgreSQL instance (driver: postgresql+asyncpg). "
-            "Offline mode (run_migrations_offline) falls back to sqlite:///./hamsafar-dev.db for development/tests only."
         )
 
     async_engine = create_async_engine(configuration["sqlalchemy.url"], echo=False)
@@ -87,10 +86,14 @@ async def run_migrations_online() -> None:
         with context.begin_transaction():
             context.run_migrations()
 
-    async with async_engine.connect() as async_connection:
-        await async_connection.run_sync(do_migrations)
+    async def _run_async() -> None:
+        try:
+            async with async_engine.connect() as async_connection:
+                await async_connection.run_sync(do_migrations)
+        finally:
+            await async_engine.dispose()
 
-    await async_engine.dispose()
+    asyncio.run(_run_async())
 
 
 if context.is_offline_mode():

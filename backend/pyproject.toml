@@ -22,10 +22,11 @@ dependencies = [
   "tzdata",  # IANA database on Windows (no system zoneinfo database)
   "cryptography",  # AES-256-GCM envelope encryption for OAuth tokens (Phase 6)
   "httpx",  # Google Calendar API client transport (Phase 6)
+  "asyncpg",  # selected async PostgreSQL driver (B-01)
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx"]
+dev = ["pytest", "httpx", "aiosqlite"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

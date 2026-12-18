@@ -15,7 +15,7 @@ from alembic.config import Config
 
 def _config(tmp_path, monkeypatch):
     db_path = tmp_path / "mig.db"
-    url = "sqlite:///" + str(db_path).replace("\\", "/")
+    url = "sqlite+aiosqlite:///" + str(db_path).replace("\\", "/")
     monkeypatch.setenv("ALEMBIC_DATABASE_URL", url)
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")

@@ -2,9 +2,9 @@
 
 All values come from environment variables; no secret or production
 endpoint is hard-coded or committed. Unresolved items (real PostgreSQL
-plan/endpoint and async driver, Arvan slug, Redis/MinIO endpoints, token
-policy) stay BLOCKED/TBD in the architecture (F.12) and are simply absent
-here — see backend/.env.example for the full variable list.
+endpoint, Arvan slug, Redis/MinIO endpoints, token policy) stay
+BLOCKED/TBD in the architecture (F.12) and are simply absent here —
+see backend/.env.example for the full variable list.
 
 Fail-safe rule: a missing DATABASE_URL is a valid *local scaffold* state
 (health/live works, readiness reports 503), but in a `production`

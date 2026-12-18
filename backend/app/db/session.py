@@ -1,15 +1,12 @@
-"""Async database engine/session foundation (SQLAlchemy 2.x).
+"""Async database engine/session foundation (SQLAlchemy 2.x asynchronous).
 
 - Engine creation is lazy/config-driven: nothing connects at import time,
   no endpoint/credential is hard-coded; creating an async engine opens no
   connection until first use.
-- `session_scope` is the transaction boundary: commit on clean exit,
-  rollback on exception, always close.
-- The PostgreSQL async driver (asyncpg vs psycopg) is NOT selected here —
-  it depends on the blocked real plan/endpoint decision (B-01/F.12).
-  `create_database_runtime` accepts an injectable engine factory so tests
-  use fakes; production wiring is one line once DATABASE_URL (incl. driver
-  scheme) is finalised.
+- `session_scope` is the transaction boundary: commit on success, rollback on error, always close.
+- Uses the async PostgreSQL driver ``postgresql+asyncpg`` (selected in B-01);
+  create_async_engine handles the async URL. Production wiring is one line once
+  DATABASE_URL (including driver scheme) is finalised.
 """
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
