@@ -2,7 +2,7 @@
 
 Target metadata = ``app.db.models`` (all Phase 4 agent + Phase 5
 planner/sync tables). URL resolution order:
-1. ``HAMS...`` env var ``ALEMBIC_DATABASE_URL`` (explicit override),
+1. ``ALEMBIC_DATABASE_URL`` env var (explicit override),
 2. ``DATABASE_URL`` from bluffed ``app.core.config.Settings`` env,
 3. offline ``--sql`` mode uses the same resolved URL (render only).
 
@@ -19,11 +19,12 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy.ext.asyncio import create_async_engine
 
 import app.db.models  # noqa: F401  (registers all tables on Base.metadata)
 from app.db.base import Base
 
+# config object is set by alembic before executing this module
 config = context.config
 
 if config.config_file_name is not None:
@@ -35,7 +36,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
-def _resolved_url() -> str:
+def _resolved_url() -> str | None:
+    """Return the database URL to use, or ``None`` if none is configured.
+
+    Priority:
+      1. ``ALEMBIC_DATABASE_URL`` environment variable (explicit override).
+      2. ``DATABASE_URL`` from ``app.core.config.Settings`` (server env).
+      3. Return ``None`` when no URL is found.
+    """
     url = os.environ.get("ALEMBIC_DATABASE_URL")
     if url:
         return url
@@ -47,7 +55,7 @@ def _resolved_url() -> str:
             return settings.database_url
     except Exception:
         pass
-    return config.get_main_option("sqlalchemy.url") or "sqlite:///./hamsafar-dev.db"
+    return None
 
 
 def run_migrations_offline() -> None:
@@ -61,15 +69,28 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def run_migrations_online() -> None:
+async def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section, {}) or {}
     configuration["sqlalchemy.url"] = _resolved_url()
-    connectable = engine_from_config(
-        configuration, prefix="sqlalchemy.", poolclass=pool.NullPool)
-    with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+    if configuration["sqlalchemy.url"] is None:
+        raise RuntimeError(
+            "No database URL configured for online migrations. "
+            "Set either ALEMBIC_DATABASE_URL or DATABASE_URL (via app.core.config.Settings) "
+            "pointing at a live PostgreSQL instance (driver: postgresql+asyncpg). "
+            "Offline mode (run_migrations_offline) falls back to sqlite:///./hamsafar-dev.db for development/tests only."
+        )
+
+    async_engine = create_async_engine(configuration["sqlalchemy.url"], echo=False)
+
+    def do_migrations(sync_connection):
+        context.configure(connection=sync_connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
+
+    async with async_engine.connect() as async_connection:
+        await async_connection.run_sync(do_migrations)
+
+    await async_engine.dispose()
 
 
 if context.is_offline_mode():

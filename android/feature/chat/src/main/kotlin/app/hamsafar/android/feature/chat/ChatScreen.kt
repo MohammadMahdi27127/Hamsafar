@@ -36,20 +36,25 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,6 +67,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -112,6 +118,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameMillis
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -126,7 +133,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.LayoutDirection
@@ -140,7 +149,10 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -211,6 +223,7 @@ fun ChatScreen(
     val clipManager     = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     val colors          = LocalAppColors.current
     val scope           = rememberCoroutineScope()
+    val keyboardController = LocalSoftwareKeyboardController.current
     val snackbarState   = remember { SnackbarHostState() }
     var sendJob by remember { mutableStateOf<Job?>(null) }
     var scrollSignal by remember { mutableIntStateOf(0) }
@@ -366,18 +379,39 @@ fun ChatScreen(
     suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String, conversationId: String?) {
         val repo = chatRepository ?: return
         var failMsg: String? = null
+        val buffer = ChatStreamBuffer()
+        fun flush() {
+            val chunk = buffer.drain() ?: return
+            state = ChatStateLogic.appendDelta(state, assistantId, chunk)
+        }
         try {
-            repo.streamConversation(history).collect { event ->
-                when (event) {
-                    is ChatRepository.Event.Delta ->
-                        state = ChatStateLogic.appendDelta(state, assistantId, event.text)
-                    ChatRepository.Event.Done -> Unit
-                    is ChatRepository.Event.Failed ->
-                        failMsg = if (event.retryable) "لطفاً دوباره تلاش کنید." else "ارسال انجام نشد."
+            coroutineScope {
+                val flushJob = launch {
+                    while (isActive) {
+                        delay(ChatStreamBuffer.FLUSH_INTERVAL_MS)
+                        flush()
+                    }
+                }
+                try {
+                    repo.streamConversation(history).collect { event ->
+                        when (event) {
+                            is ChatRepository.Event.Delta -> buffer.append(event.text)
+                            ChatRepository.Event.Done -> Unit
+                            is ChatRepository.Event.Failed ->
+                                failMsg = if (event.retryable) {
+                                    "ارتباط با هم‌سفر برقرار نشد. لطفاً دوباره تلاش کنید."
+                                } else {
+                                    "ارسال پیام ناموفق بود."
+                                }
+                        }
+                    }
+                } finally {
+                    flushJob.cancel()
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { failMsg = "خطا در ارتباط با هم‌سفر." }
+        catch (e: Exception) { failMsg = "خطا در ارتباط با هم‌سفر. لطفاً دوباره تلاش کنید." }
+        flush()
         state = if (failMsg == null) ChatStateLogic.succeed(state, assistantId)
         else ChatStateLogic.fail(state, assistantId, failMsg!!)
         persistAssistant(conversationId, assistantId)
@@ -414,6 +448,7 @@ fun ChatScreen(
     ): String? {
         if (state.isSending) return null
         if (!ChatStateLogic.canSend(state, text)) return null
+        keyboardController?.hide()
         val repo = chatRepository
         val conversationStore = conversationRepository
         val outgoingAttachments = if (includeAttachments) state.attachments else emptyList()
@@ -486,6 +521,7 @@ fun ChatScreen(
             addAll(ChatRepository.toProviderMessages(state.messages))
         }
         if (history.none { it.role == ChatRole.USER }) return
+        keyboardController?.hide()
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
         scrollSignal++
@@ -1272,51 +1308,56 @@ private fun ChatEmptyState(
             kotlinx.coroutines.delay(70)
         }
     }
-    Column(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    Box(
+        modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.Center,
     ) {
-        HamsafarLogo(size = 116.dp)
-        Spacer(Modifier.height(16.dp))
-        HamsafarWordmark("HAMSAFAR")
-        Spacer(Modifier.height(8.dp))
-        Text(greeting, color = colors.muted, fontSize = 14.sp)
-        Spacer(Modifier.height(4.dp))
-        Text(typedHeadline.ifEmpty { " " }, color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(24.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            HamsafarLogo(size = 116.dp)
+            Spacer(Modifier.height(16.dp))
+            HamsafarWordmark("HAMSAFAR")
+            Spacer(Modifier.height(8.dp))
+            Text(greeting, color = colors.muted, fontSize = 14.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(typedHeadline.ifEmpty { " " }, color = colors.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(24.dp))
 
-        // Stats cards
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            StatsCard(
-                importantMessagesCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
-                "پیام مهم",
-                colors.accent1,
-                Modifier.weight(1f),
-                onClick = onImportantClick,
-            )
-            StatsCard(
-                upcomingTasksCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
-                "کار پیش رو",
-                colors.accent2,
-                Modifier.weight(1f),
-                onClick = onUpcomingClick,
-            )
-        }
+            // Stats cards
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                StatsCard(
+                    importantMessagesCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
+                    "پیام مهم",
+                    colors.accent1,
+                    Modifier.weight(1f),
+                    onClick = onImportantClick,
+                )
+                StatsCard(
+                    upcomingTasksCount?.let { ConversationDates.toPersianDigits(it.toString()) } ?: "—",
+                    "کار پیش رو",
+                    colors.accent2,
+                    Modifier.weight(1f),
+                    onClick = onUpcomingClick,
+                )
+            }
 
-        Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(24.dp))
 
-        // Quick suggestions
-        Text("پیشنهاد سریع", color = colors.muted, fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AppChip("خلاصه پیام‌های امروز", onClick = { onChipClick("خلاصه پیام‌های امروز") })
-            AppChip("کارهای عقب‌افتاده", onClick = { onChipClick("کارهای عقب‌افتاده") })
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AppChip("پیدا کردن قرارداد", onClick = { onChipClick("پیدا کردن قرارداد") })
-            AppChip("برنامه فردا", onClick = { onChipClick("برنامه فردا") })
+            // Quick suggestions
+            Text("پیشنهاد سریع", color = colors.muted, fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppChip("خلاصه پیام‌های امروز", onClick = { onChipClick("خلاصه پیام‌های امروز") })
+                AppChip("کارهای عقب‌افتاده", onClick = { onChipClick("کارهای عقب‌افتاده") })
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppChip("پیدا کردن قرارداد", onClick = { onChipClick("پیدا کردن قرارداد") })
+                AppChip("برنامه فردا", onClick = { onChipClick("برنامه فردا") })
+            }
         }
     }
 }
@@ -1341,6 +1382,7 @@ private fun StatsCard(value: String, label: String, color: Color, modifier: Modi
 
 // ─── Message list ─────────────────────────────────────────────────────────────
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageList(
     messages: List<ChatMessage>,
@@ -1361,8 +1403,7 @@ private fun MessageList(
     val bubbleBounds = remember { androidx.compose.runtime.mutableStateMapOf<String, Rect>() }
     val scope = rememberCoroutineScope()
     var follow by remember { mutableStateOf(true) }
-    var revealLength by remember { mutableIntStateOf(0) }
-    var programmaticScroll by remember { mutableStateOf(false) }
+    val scrollGate = remember { ScrollGate() }
     var previousSize by remember { mutableIntStateOf(0) }
 
     val isAtBottom by remember {
@@ -1387,21 +1428,37 @@ private fun MessageList(
     // Programmatic scrolls are ignored so they never cancel following.
     LaunchedEffect(listState) {
         snapshotFlow { isAtBottom }.collect { atBottom ->
-            if (!programmaticScroll) {
+            if (scrollGate.depth == 0) {
                 if (atBottom) follow = true
                 else if (listState.isScrollInProgress) follow = false
             }
         }
     }
 
+    // Bring the newest message fully into view. scrollToItem(lastIndex, 0)
+    // alone leaves a tall bubble showing its top, and Int.MAX_VALUE overflows
+    // the lazy list offsets, so the remaining overflow is consumed explicitly.
     suspend fun scrollToBottom(animated: Boolean) {
         if (messages.isEmpty()) return
-        programmaticScroll = true
+        val lastIndex = messages.lastIndex
+        scrollGate.depth++
         try {
-            if (animated) listState.animateScrollToItem(messages.lastIndex, Int.MAX_VALUE)
-            else listState.scrollToItem(messages.lastIndex, Int.MAX_VALUE)
+            if (animated) {
+                listState.animateScrollToItem(lastIndex, 0)
+            } else {
+                listState.scrollToItem(lastIndex, 0)
+            }
+            withFrameNanos { }
+            val info = listState.layoutInfo
+            val lastItem = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
+            val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+            val overflow = lastItem.offset + lastItem.size - viewportEnd
+            if (overflow != 0) {
+                if (animated) listState.animateScrollBy(overflow.toFloat())
+                else listState.scrollBy(overflow.toFloat())
+            }
         } finally {
-            programmaticScroll = false
+            scrollGate.depth--
         }
     }
 
@@ -1412,23 +1469,47 @@ private fun MessageList(
         scrollToBottom(animated = true)
     }
 
-    // New messages animate; streaming growth/content changes follow instantly.
-    val lastAssistant = messages.lastOrNull() as? ChatMessage.Assistant
-    val lastTextLength = lastAssistant?.text?.length ?: 0
-    val lastStreaming = lastAssistant?.isStreaming ?: false
-    LaunchedEffect(messages.size, lastTextLength, lastStreaming) {
+    // Keyboard open/close: re-pin to the latest message when following.
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(imeVisible) {
         if (messages.isEmpty()) return@LaunchedEffect
+        withFrameNanos { }
+        if (follow) scrollToBottom(animated = false)
+    }
+
+    // New messages animate into view; later streaming growth is handled by
+    // the overflow follower below.
+    LaunchedEffect(messages.size) {
         val isNewMessage = messages.size != previousSize
         val firstLayout = previousSize == 0
         previousSize = messages.size
-        if (!follow) return@LaunchedEffect
-        scrollToBottom(animated = isNewMessage && !firstLayout)
+        if (!isNewMessage) return@LaunchedEffect
+        if (firstLayout) scrollToBottom(animated = false)
+        else if (follow) scrollToBottom(animated = true)
     }
 
-    // Reveal growth drives instant per-frame following, so the bubble
-    // bottom stays glued while the typewriter prints between deltas.
-    LaunchedEffect(revealLength) {
-        if (follow && revealLength > 0) scrollToBottom(animated = false)
+    // While following, consume exactly the pixels added by new content each
+    // frame so the bottom edge stays pinned without re-anchoring jumps.
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            if (lastVisible == null || lastVisible.index < info.totalItemsCount - 1) {
+                0
+            } else {
+                val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+                (lastVisible.offset + lastVisible.size - viewportEnd).coerceAtLeast(0)
+            }
+        }.collect { overflow ->
+            if (follow && overflow > 0 && scrollGate.depth == 0) {
+                scrollGate.depth++
+                try {
+                    listState.scrollBy(overflow.toFloat())
+                } finally {
+                    scrollGate.depth--
+                }
+            }
+        }
     }
 
     val lastAssistantIndex = messages.indexOfLast { it is ChatMessage.Assistant }
@@ -1460,7 +1541,6 @@ private fun MessageList(
                             onLike = { onLike(msg.id) },
                             onDislike = { onDislike(msg.id) },
                             onRegenerate = onRegenerate,
-                            onRevealProgress = { revealLength = it },
                         )
                         is ChatMessage.System    -> SystemBubble(msg)
                     }
@@ -1579,44 +1659,41 @@ private fun AssistantBubble(
     onRegenerate: () -> Unit,
     showQuestions: Boolean = true,
     onBounds: (Rect) -> Unit = {},
-    onRevealProgress: (Int) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val grad   = Brush.verticalGradient(listOf(colors.accent1, colors.accent2))
 
-    // Smooth typewriter reveal: streamed text is printed gradually on a
-    // frame ticker (exponential catch-up: gentle when nearly caught up,
-    // faster while the stream races ahead) instead of arriving in jumps,
-    // and the tail keeps printing smoothly even after the stream ends.
+    // Calm typewriter reveal: the text advances continuously at a gentle
+    // character rate and is only committed on word boundaries, so Persian
+    // glyph shaping stays intact and layout updates once per word instead of
+    // reshaping on every character. Completed history messages start full.
     val currentText by rememberUpdatedState(msg.text)
     val currentStreaming by rememberUpdatedState(msg.isStreaming)
-    var revealedFloat by remember(msg.id) { mutableFloatStateOf(0f) }
+    var revealedChars by remember(msg.id) {
+        mutableIntStateOf(if (msg.isStreaming) 0 else msg.text.length)
+    }
     LaunchedEffect(msg.id) {
+        var progress = revealedChars.toFloat()
         var lastFrameMs = -1L
-        while (true) {
+        while (revealedChars < currentText.length || currentStreaming) {
             withFrameMillis { frameMs ->
                 if (lastFrameMs >= 0L) {
                     val dtMs = (frameMs - lastFrameMs).toFloat()
-                    val target = currentText.length.toFloat()
-                    val backlog = (target - revealedFloat).coerceAtLeast(0f)
-                    val charsPerMs = (0.09f + backlog * 0.002f).coerceIn(0.09f, 2.5f)
-                    revealedFloat = (revealedFloat + dtMs * charsPerMs).coerceAtMost(target)
+                    val textLength = currentText.length
+                    val backlog = (textLength - progress).coerceAtLeast(0f).toInt()
+                    val charsPerMs = ChatRevealLogic.speedCharsPerSecond(backlog) / 1000f
+                    progress = (progress + dtMs * charsPerMs).coerceAtMost(textLength.toFloat())
                 }
                 lastFrameMs = frameMs
             }
-            if (revealedFloat >= currentText.length && !currentStreaming) break
+            val nextReveal = ChatRevealLogic.revealedLength(currentText, progress.toInt())
+            if (nextReveal != revealedChars) revealedChars = nextReveal
         }
     }
-    val revealedChars = revealedFloat.toInt().coerceIn(0, msg.text.length)
-    val lastReportedReveal = remember(msg.id) { mutableIntStateOf(-1) }
-    SideEffect {
-        if (revealedChars != lastReportedReveal.intValue) {
-            lastReportedReveal.intValue = revealedChars
-            onRevealProgress(revealedChars)
-        }
-    }
-    val shownText = msg.text.substring(0, revealedChars)
-    val fullyRevealed = revealedChars >= msg.text.length
+    val revealedSafe = revealedChars.coerceIn(0, msg.text.length)
+    val shownText = msg.text.substring(0, revealedSafe)
+    val fullyRevealed = revealedSafe >= msg.text.length
+    val printing = msg.isStreaming || !fullyRevealed
 
     val parsed = remember(msg.id, msg.text, msg.isStreaming) {
         if (msg.isStreaming) {
@@ -1636,12 +1713,12 @@ private fun AssistantBubble(
     ) {
         HamsafarAvatarSmall(size = 26.dp, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
         Box(
-            modifier = (if (hasQuestions) Modifier.weight(1f) else Modifier.widthIn(max = 320.dp).padding(end = 48.dp))
+            modifier = (if (hasQuestions) Modifier.weight(1f) else Modifier.widthIn(max = 320.dp).fillMaxWidth().padding(end = 48.dp))
                 .onGloballyPositioned { onBounds(it.boundsInWindow()) }
                 .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
         ) {
             Column {
-            GlassCard(cornerRadius = 22.dp, glowColor = colors.accent1) {
+            GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp, glowColor = colors.accent1) {
                 Column(Modifier.padding(14.dp)) {
                     // Header
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1662,19 +1739,19 @@ private fun AssistantBubble(
                     }
                     Spacer(Modifier.height(6.dp))
                     if (displayText.isNotBlank()) {
-                        ChatMarkdown(text = displayText, textColor = colors.ink)
-                    } else if (msg.text.isBlank() && !msg.isStreaming) {
+                        val renderedText = if (printing) "$displayText ▎" else displayText
+                        ChatMarkdown(text = renderedText, textColor = colors.ink)
+                    } else if (msg.isStreaming) {
+                        AnalyzingPlaceholder()
+                    } else {
                         Text("…", color = colors.ink, fontSize = 15.sp, lineHeight = 29.sp)
-                    }
-                    if (msg.isStreaming && displayText.isNotBlank()) {
-                        BlinkCursor()
                     }
                     visibleQuestions.forEach { question ->
                         Spacer(Modifier.height(10.dp))
                         StructuredQuestionCard(
                             question = question,
                             assistantMessageId = msg.id,
-                            enabled = questionsEnabled && !msg.isStreaming,
+                            enabled = questionsEnabled && !printing,
                             existingAnswer = msg.questionAnswers.firstOrNull { it.questionId == question.id },
                             onSubmit = { submission -> onQuestionSubmit(msg.id, question, submission) },
                         )
@@ -1682,8 +1759,9 @@ private fun AssistantBubble(
                 }
             }
 
-            // Action bar below the answer bubble (never inside it).
-            if (!msg.isStreaming) {
+            // Action bar below the answer bubble (never inside it), shown
+            // once the answer has finished streaming and printing.
+            if (!printing) {
                 Row(
                     modifier = Modifier.padding(start = 6.dp, top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1713,11 +1791,32 @@ private fun StreamingIndicator() {
     Text("●", color = LocalAppColors.current.accent1.copy(alpha), fontSize = 10.sp)
 }
 
+/** Shimmering "analyzing" text shown while the answer has not produced text yet. */
 @Composable
-private fun BlinkCursor() {
-    val transition = rememberInfiniteTransition(label = "blink")
-    val alpha by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "b")
-    Text("▎", color = LocalAppColors.current.accent1.copy(alpha), fontSize = 14.sp)
+private fun AnalyzingPlaceholder() {
+    val colors = LocalAppColors.current
+    val transition = rememberInfiniteTransition(label = "analyzing")
+    val sweep by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "sweep",
+    )
+    val brush = remember(sweep) {
+        Brush.linearGradient(
+            colors = listOf(colors.muted.copy(alpha = 0.55f), colors.ink, colors.muted.copy(alpha = 0.55f)),
+            start = Offset(sweep * 720f - 360f, 0f),
+            end = Offset(sweep * 720f, 0f),
+        )
+    }
+    Text(
+        text = "در حال تحلیل پیام‌ها…",
+        style = TextStyle(
+            brush = brush,
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.sp,
+        ),
+    )
 }
 
 @Composable
@@ -2200,4 +2299,8 @@ private fun BoxScope.FeedbackSheet(
             }
         }
     }
+}
+
+private class ScrollGate {
+    var depth: Int = 0
 }

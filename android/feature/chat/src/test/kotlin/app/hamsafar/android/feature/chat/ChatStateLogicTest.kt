@@ -143,4 +143,33 @@ class ChatStateLogicTest {
         assertTrue(user.attachments.isEmpty())
         assertEquals(listOf(attachment), next.attachments)
     }
+
+    @Test
+    fun `stopStreaming keeps partial text and marks stopped`() {
+        var current = ChatStateLogic.beginAssistant(state(), id = "a1", timestamp = 20L)
+        current = ChatStateLogic.appendDelta(current, "a1", "نیمه‌کاره")
+        val stopped = ChatStateLogic.stopStreaming(current)
+        val assistant = stopped.messages.single() as ChatMessage.Assistant
+        assertEquals("نیمه‌کاره", assistant.text)
+        assertFalse(assistant.isStreaming)
+        assertTrue(assistant.isStopped)
+        assertFalse(stopped.isSending)
+    }
+
+    @Test
+    fun `stream buffer coalesces tokens in order and drains once`() {
+        val buffer = ChatStreamBuffer()
+        assertEquals(null, buffer.drain())
+        buffer.append("سلام")
+        buffer.append("")
+        buffer.append(" دنیا")
+        buffer.append("!")
+        assertEquals("سلام دنیا!", buffer.drain())
+        assertEquals(null, buffer.drain())
+    }
+
+    @Test
+    fun `stream buffer flush interval is about one frame`() {
+        assertEquals(33L, ChatStreamBuffer.FLUSH_INTERVAL_MS)
+    }
 }

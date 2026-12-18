@@ -7,6 +7,30 @@ package app.hamsafar.android.feature.chat
 internal enum class ChatComposerAction { VOICE, SEND, STOP }
 
 /**
+ * Coalesces streamed token deltas so the UI state is updated at most once
+ * per [FLUSH_INTERVAL_MS] (~33 ms) instead of once per token. Pure JVM.
+ */
+internal class ChatStreamBuffer {
+    private val pending = StringBuilder()
+
+    fun append(delta: String) {
+        if (delta.isNotEmpty()) pending.append(delta)
+    }
+
+    /** Returns all buffered text and clears the buffer, or null when empty. */
+    fun drain(): String? {
+        if (pending.isEmpty()) return null
+        val chunk = pending.toString()
+        pending.clear()
+        return chunk
+    }
+
+    companion object {
+        const val FLUSH_INTERVAL_MS = 33L
+    }
+}
+
+/**
  * Pure ChatScreenState transitions used by the Compose shell. Kept free
  * of Android/Compose types so send-state behavior (including duplicate
  * submission prevention) is unit-testable on the JVM.

@@ -12,6 +12,7 @@ import app.hamsafar.android.core.designsystem.LocalAppColors
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
+import com.mikepenz.markdown.model.rememberMarkdownState
 
 /**
  * Native Markdown rendering for chat bubbles (GFM flavor incl. tables,
@@ -33,8 +34,15 @@ internal fun ChatMarkdown(
         lineHeight = 26.sp,
         color = textColor,
     )
-    Markdown(
+    // Parse synchronously. The library's default async path renders an empty
+    // Box while a fresh parse is in flight, so every streamed word collapsed
+    // the bubble for a frame or more and made the list jump/flicker.
+    val markdownState = rememberMarkdownState(
         content = text,
+        immediate = true,
+    )
+    Markdown(
+        markdownState = markdownState,
         colors = markdownColor(
             text = textColor,
             codeBackground = if (isUser) Color.White.copy(alpha = 0.18f) else colors.card.copy(alpha = 0.85f),
