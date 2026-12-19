@@ -55,7 +55,6 @@ def upgrade() -> None:
         sa.CheckConstraint('expires_at > created_at', name='ck_sessions_expires_after_created'),
     )
     op.create_index('ix_sessions_user_id', 'sessions', ['user_id'])
-    op.create_index('ix_sessions_user_status_due', 'sessions', ['status', 'due_at'])
 
     op.create_table(
         'session_token_history',
@@ -136,6 +135,7 @@ def upgrade() -> None:
     )
     op.create_index('ix_ami_user_id', 'agent_memory_items', ['user_id'])
     op.create_index('ix_ami_user_memory_type', 'agent_memory_items', ['user_id', 'memory_type'])
+    op.create_index('ix_ami_user_status_memory', 'agent_memory_items', ['user_id', 'status', 'memory_type'])
 
     op.create_table(
         'preference_observations',
@@ -230,6 +230,7 @@ def upgrade() -> None:
         sa.CheckConstraint('expected_bytes > 0', name='ck_reservation_expected_bytes_positive'),
     )
     op.create_index('ix_reservation_user_id', 'storage_reservations', ['user_id'])
+    op.create_index('ix_storage_reservations_status_expires_at', 'storage_reservations', ['status', 'expires_at'])
 
     op.create_table(
         'outbox_events',
@@ -270,6 +271,7 @@ def upgrade() -> None:
     )
     op.create_index('ix_usage_user_id', 'usage_events', ['user_id'])
     op.create_index('ix_usage_user_occurred', 'usage_events', ['user_id', 'occurred_at'])
+    op.create_index('ix_usage_user_created', 'usage_events', ['user_id', 'created_at'])
 
     op.create_table(
         'audit_events',
@@ -297,6 +299,9 @@ def upgrade() -> None:
     # tasks: add default 3 for priority if not present
     op.alter_column('tasks', 'priority', existing_type=sa.Integer(), server_default=sa.text('3'), existing_nullable=False)
 
+    # storage_quotas: locked default quota_bytes = 5 GiB (LOCKED)
+    op.alter_column('storage_quotas', 'quota_bytes', existing_type=sa.BigInteger(), server_default=sa.text('5368709120'), existing_nullable=False)
+
     # agent_runs: check finished_at >= started_at
     op.create_check_constraint('ck_agent_runs_finished_after_started', 'agent_runs', 'finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at')
     op.create_check_constraint('ck_agent_runs_tokens_nonneg', 'agent_runs', 'input_tokens IS NULL OR input_tokens >= 0')
@@ -323,6 +328,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Drop indexes added in upgrade (in reverse order of creation)
     for idx in [
+        'ix_usage_user_created',
+        'ix_storage_reservations_status_expires_at',
+        'ix_ami_user_status_memory',
         'ix_scanner_reports_user_status_created',
         'ix_sync_changes_user_change_seq',
         'ix_pending_confirmations_status_expires_at',
@@ -346,6 +354,9 @@ def downgrade() -> None:
     op.drop_constraint('ck_agent_runs_finished_after_started', 'agent_runs', type_='check')
     op.drop_constraint('fk_conversations_device', 'conversations', type_='foreignkey')
 
+    # storage_quotas: revert locked default
+    op.alter_column('storage_quotas', 'quota_bytes', existing_type=sa.BigInteger(), server_default=None, existing_nullable=False)
+
     op.drop_table('audit_events')
     op.drop_table('usage_events')
     op.drop_table('outbox_events')
@@ -356,8 +367,6 @@ def downgrade() -> None:
     op.drop_table('preference_observations')
     op.drop_table('agent_memory_items')
     op.drop_table('user_preferences')
-    op.drop_table('agent_memory_items')
     op.drop_table('message_attachments')
-    op.drop_table('preference_observations')
     op.drop_table('session_token_history')
     op.drop_table('sessions')
