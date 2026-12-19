@@ -93,13 +93,13 @@ Invariant: a selected `calendar_id` must have a corresponding `calendar_sync_sta
 `id UUID NN PK` · `user_id, report_id UUID NN` composite FK · `category VARCHAR(32) NN` · `severity VARCHAR(16) NN` info/low/medium/high/critical · `title VARCHAR(240) NN` · `description TEXT Y` · `evidence JSONB Y` minimal/redacted · `confidence NUMERIC(4,3) Y` · `recommendation JSONB Y` versioned suggested-action guidance (canonical name per Appendix B.6 ScannerFinding; execution requests are the separate ScannerActionRequest concept) · `status VARCHAR(16) NN` open/acknowledged/resolved/dismissed · `created_at, updated_at NN`
 
 ### storage_quotas
-`user_id UUID NN PK FK→users` · `quota_bytes BIGINT NN` default 5,368,709,120 (5 GiB, LOCKED) · `used_bytes, reserved_bytes BIGINT NN ≥0`, sum ≤ quota · `updated_at NN`
+`user_id UUID NN PK FK→users` · `quota_bytes BIGINT NN` nullable (no fixed per-user allocation by default) · `used_bytes BIGINT NN ≥0` · `reserved_bytes BIGINT NN ≥0` · `sum(used_bytes, reserved_bytes) ≤ quota_bytes IF quota_bytes IS NOT NULL` · `updated_at NN`
 
 ### storage_objects
-`id UUID NN PK` · `user_id UUID NN FK` · `object_key VARCHAR(512) NN UQ` random/opaque · `original_name VARCHAR(255) Y` sanitized display name · `mime_type VARCHAR(160) Y` untrusted · `size_bytes BIGINT NN ≥0` · `checksum_sha256 CHAR(64) Y` · `status VARCHAR(20) NN` pending/active/pending_deletion/deleted/failed · `created_at, updated_at NN` · `deleted_at Y`
+`id UUID NN PK` · `user_id UUID NN FK` · `UQ(user_id,id)` ownership · `object_key VARCHAR(512) NN UQ` random/opaque globally unique · `original_name VARCHAR(255) Y` sanitized display name · `mime_type VARCHAR(160) Y` untrusted · `size_bytes BIGINT NN ≥0` · `checksum_sha256 CHAR(64) Y` · `status VARCHAR(20) NN` pending/active/pending_deletion/deleted/failed · `created_at, updated_at NN` · `deleted_at Y`
 
 ### storage_reservations
-`id UUID NN PK` · `user_id UUID NN FK` · `expected_bytes BIGINT NN >0` · `status VARCHAR(16) NN` reserved/committed/released/expired · `expires_at NN` · `storage_object_id UUID Y` composite FK · `created_at, updated_at NN`
+`id UUID NN PK` · `user_id UUID NN FK` · `expected_bytes BIGINT NN >0` · `status VARCHAR(16) NN` reserved/committed/released/expired · `expires_at NN` · `storage_object_id UUID Y` composite FK → storage_objects(user_id,id) · `created_at, updated_at NN`
 
 ### sync_operations (inbound, per device submission)
 `id UUID NN PK` · `user_id, device_id UUID NN` · `operation_id UUID NN UQ(user_id,device_id,operation_id)` · `entity_type VARCHAR(40) NN` · `entity_id UUID NN` · `operation VARCHAR(16) NN` create/update/delete · `base_version BIGINT Y` version client edited · `payload JSONB NN` versioned command · `payload_schema_version VARCHAR(40) NN` · `status VARCHAR(16) NN` received/applied/conflict/rejected · `received_at NN` · `processed_at Y`

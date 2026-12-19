@@ -55,6 +55,8 @@ def upgrade() -> None:
         sa.CheckConstraint('expires_at > created_at', name='ck_sessions_expires_after_created'),
     )
     op.create_index('ix_sessions_user_id', 'sessions', ['user_id'])
+    op.create_index('ix_sessions_user_status_expires_at', 'sessions', ['user_id', 'status', 'expires_at'])
+    op.create_index('ix_sessions_token_family_status', 'sessions', ['token_family_id', 'status'])
 
     op.create_table(
         'session_token_history',
@@ -183,13 +185,13 @@ def upgrade() -> None:
     op.create_table(
         'storage_quotas',
         sa.Column('user_id', _Uuid(), nullable=False),
-        sa.Column('quota_bytes', sa.BigInteger(), nullable=False),
-        sa.Column('used_bytes', sa.BigInteger(), nullable=False),
-        sa.Column('reserved_bytes', sa.BigInteger(), nullable=False),
+        sa.Column('quota_bytes', sa.BigInteger(), nullable=True),
+        sa.Column('used_bytes', sa.BigInteger(), nullable=False, server_default=sa.text('0')),
+        sa.Column('reserved_bytes', sa.BigInteger(), nullable=False, server_default=sa.text('0')),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_storage_quota_user'),
         sa.PrimaryKeyConstraint('user_id'),
-        sa.CheckConstraint('used_bytes >= 0 AND reserved_bytes >= 0 AND used_bytes + reserved_bytes <= quota_bytes', name='ck_storage_used_reserved_total'),
+        sa.CheckConstraint('used_bytes >= 0 AND reserved_bytes >= 0 AND (quota_bytes IS NULL OR used_bytes + reserved_bytes <= quota_bytes)', name='ck_storage_used_reserved_total'),
     )
     op.create_index('ix_storage_quota_user', 'storage_quotas', ['user_id'])
 
@@ -207,7 +209,7 @@ def upgrade() -> None:
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_storage_object_user'),
         sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', 'object_key', name='uq_storage_object_user_key'),
+        sa.UniqueConstraint('object_key', name='uq_storage_object_object_key'),
         sa.UniqueConstraint('user_id', 'id', name='uq_storage_object_user_id'),
         sa.CheckConstraint('size_bytes >= 0', name='ck_storage_object_size_nonneg'),
     )
@@ -220,13 +222,12 @@ def upgrade() -> None:
         sa.Column('expected_bytes', sa.BigInteger(), nullable=False),
         sa.Column('status', sa.String(length=16), nullable=False),
         sa.Column('storage_object_id', _Uuid(), nullable=True),
-        sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_reservation_user'),
         sa.ForeignKeyConstraint(['user_id', 'storage_object_id'], ['storage_objects.user_id', 'storage_objects.id'], name='fk_reservation_storage_object'),
         sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', 'expected_bytes', name='uq_reservation_user_expected'),
         sa.CheckConstraint('expected_bytes > 0', name='ck_reservation_expected_bytes_positive'),
     )
     op.create_index('ix_reservation_user_id', 'storage_reservations', ['user_id'])
@@ -271,7 +272,6 @@ def upgrade() -> None:
     )
     op.create_index('ix_usage_user_id', 'usage_events', ['user_id'])
     op.create_index('ix_usage_user_occurred', 'usage_events', ['user_id', 'occurred_at'])
-    op.create_index('ix_usage_user_created', 'usage_events', ['user_id', 'created_at'])
 
     op.create_table(
         'audit_events',
@@ -299,9 +299,6 @@ def upgrade() -> None:
     # tasks: add default 3 for priority if not present
     op.alter_column('tasks', 'priority', existing_type=sa.Integer(), server_default=sa.text('3'), existing_nullable=False)
 
-    # storage_quotas: locked default quota_bytes = 5 GiB (LOCKED)
-    op.alter_column('storage_quotas', 'quota_bytes', existing_type=sa.BigInteger(), server_default=sa.text('5368709120'), existing_nullable=False)
-
     # agent_runs: check finished_at >= started_at
     op.create_check_constraint('ck_agent_runs_finished_after_started', 'agent_runs', 'finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at')
     op.create_check_constraint('ck_agent_runs_tokens_nonneg', 'agent_runs', 'input_tokens IS NULL OR input_tokens >= 0')
@@ -328,9 +325,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Drop indexes added in upgrade (in reverse order of creation)
     for idx in [
-        'ix_usage_user_created',
         'ix_storage_reservations_status_expires_at',
         'ix_ami_user_status_memory',
+        'ix_sessions_token_family_status',
+        'ix_sessions_user_status_expires_at',
         'ix_scanner_reports_user_status_created',
         'ix_sync_changes_user_change_seq',
         'ix_pending_confirmations_status_expires_at',
@@ -355,8 +353,8 @@ def downgrade() -> None:
     op.drop_constraint('fk_conversations_device', 'conversations', type_='foreignkey')
 
     # storage_quotas: revert locked default
-    op.alter_column('storage_quotas', 'quota_bytes', existing_type=sa.BigInteger(), server_default=None, existing_nullable=False)
-
+    # (no longer set; quota_bytes is now nullable)
+    
     op.drop_table('audit_events')
     op.drop_table('usage_events')
     op.drop_table('outbox_events')

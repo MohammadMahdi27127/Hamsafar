@@ -71,7 +71,7 @@
 
 **Composite ownership FKs (ARCH-CONFLICT-01, LOCKED):** added `fk_conversations_device` (`conversations` → `devices(user_id,id)`) and all composite FKs on the 13 new tables per `DATABASE_CONTRACT.md §3`.
 
-**Missing defaults:** `tasks.priority` default `3`; `storage_quotas.quota_bytes` default `5368709120` (5 GiB, LOCKED).
+**Missing defaults:** `tasks.priority` default `3`. The `storage_quotas` table uses an optional `quota_bytes` column (NULL = no per-user quota assigned); no fixed per-user quota is set by default. Physical storage consumption grows only when the user actually uploads content.
 
 **Check constraints added:** `sessions.expires_at > created_at`; `agent_runs.finished_at >= started_at`; `agent_runs.input/output_tokens >= 0`; `storage_quotas` used+reserved <= quota; `storage_reservations.expected_bytes > 0`; `audit_events.result` in (`success`,`denied`,`failure`); confidence ranges on memory/preference/outbox/usage tables; attempts >= 0; quantity >= 0.
 
