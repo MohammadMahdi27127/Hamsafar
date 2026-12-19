@@ -93,7 +93,7 @@ Invariant: a selected `calendar_id` must have a corresponding `calendar_sync_sta
 `id UUID NN PK` · `user_id, report_id UUID NN` composite FK · `category VARCHAR(32) NN` · `severity VARCHAR(16) NN` info/low/medium/high/critical · `title VARCHAR(240) NN` · `description TEXT Y` · `evidence JSONB Y` minimal/redacted · `confidence NUMERIC(4,3) Y` · `recommendation JSONB Y` versioned suggested-action guidance (canonical name per Appendix B.6 ScannerFinding; execution requests are the separate ScannerActionRequest concept) · `status VARCHAR(16) NN` open/acknowledged/resolved/dismissed · `created_at, updated_at NN`
 
 ### storage_quotas
-`user_id UUID NN PK FK→users` · `quota_bytes BIGINT NN` nullable (no fixed per-user allocation by default) · `used_bytes BIGINT NN ≥0` · `reserved_bytes BIGINT NN ≥0` · `sum(used_bytes, reserved_bytes) ≤ quota_bytes IF quota_bytes IS NOT NULL` · `updated_at NN`
+`user_id UUID NN PK FK→users` · `quota_bytes BIGINT Y` NULL = no per-user logical quota assigned (elastic) · `used_bytes BIGINT NN ≥0` default 0 · `reserved_bytes BIGINT NN ≥0` default 0 · `sum(used_bytes, reserved_bytes) ≤ quota_bytes IF quota_bytes IS NOT NULL` · `updated_at NN`
 
 ### storage_objects
 `id UUID NN PK` · `user_id UUID NN FK` · `UQ(user_id,id)` ownership · `object_key VARCHAR(512) NN UQ` random/opaque globally unique · `original_name VARCHAR(255) Y` sanitized display name · `mime_type VARCHAR(160) Y` untrusted · `size_bytes BIGINT NN ≥0` · `checksum_sha256 CHAR(64) Y` · `status VARCHAR(20) NN` pending/active/pending_deletion/deleted/failed · `created_at, updated_at NN` · `deleted_at Y`

@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
-revision: str = "0005_add_identity_and_missing_tables"
+revision: str = "0005_identity_missing_tables"
 down_revision: Union[str, None] = "7f3a9c1e5b02"  # migration 0004 (head)
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -76,40 +76,6 @@ def upgrade() -> None:
     op.create_index('ix_sth_user_session', 'session_token_history', ['user_id', 'session_id'])
 
     op.create_table(
-        'user_preferences',
-        sa.Column('id', _Uuid(), nullable=False),
-        sa.Column('user_id', _Uuid(), nullable=False),
-        sa.Column('preference_key', sa.String(length=120), nullable=False),
-        sa.Column('value', _JSONB, nullable=False),
-        sa.Column('source', sa.String(length=20), nullable=False),
-        sa.Column('confidence', sa.Numeric(4, 3), nullable=True),
-        sa.Column('memory_item_id', _Uuid(), nullable=True),
-        sa.Column('confirmation_status', sa.String(length=16), nullable=False),
-        sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
-        sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
-        sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_user_preferences_user'),
-        sa.ForeignKeyConstraint(['user_id', 'memory_item_id'], ['agent_memory_items.user_id', 'agent_memory_items.id'], name='fk_up_memory'),
-        sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', 'preference_key', name='uq_user_preferences_user_key'),
-        sa.CheckConstraint('confidence IS NULL OR (confidence >= 0 AND confidence <= 1)', name='ck_up_confidence'),
-    )
-    op.create_index('ix_up_user_id', 'user_preferences', ['user_id'])
-
-    op.create_table(
-        'message_attachments',
-        sa.Column('id', _Uuid(), nullable=False),
-        sa.Column('user_id', _Uuid(), nullable=False),
-        sa.Column('message_id', _Uuid(), nullable=False),
-        sa.Column('storage_object_id', _Uuid(), nullable=True),
-        sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
-        sa.ForeignKeyConstraint(['user_id', 'message_id'], ['conversation_messages.user_id', 'conversation_messages.id'], name='fk_ma_conversation_msg'),
-        sa.ForeignKeyConstraint(['user_id', 'storage_object_id'], ['storage_objects.user_id', 'storage_objects.id'], name='fk_ma_storage_obj'),
-        sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('message_id', 'storage_object_id', name='uq_ma_message_storage'),
-    )
-    op.create_index('ix_ma_message_id', 'message_attachments', ['message_id'])
-
-    op.create_table(
         'agent_memory_items',
         sa.Column('id', _Uuid(), nullable=False),
         sa.Column('user_id', _Uuid(), nullable=False),
@@ -138,6 +104,26 @@ def upgrade() -> None:
     op.create_index('ix_ami_user_id', 'agent_memory_items', ['user_id'])
     op.create_index('ix_ami_user_memory_type', 'agent_memory_items', ['user_id', 'memory_type'])
     op.create_index('ix_ami_user_status_memory', 'agent_memory_items', ['user_id', 'status', 'memory_type'])
+
+    op.create_table(
+        'user_preferences',
+        sa.Column('id', _Uuid(), nullable=False),
+        sa.Column('user_id', _Uuid(), nullable=False),
+        sa.Column('preference_key', sa.String(length=120), nullable=False),
+        sa.Column('value', _JSONB, nullable=False),
+        sa.Column('source', sa.String(length=20), nullable=False),
+        sa.Column('confidence', sa.Numeric(4, 3), nullable=True),
+        sa.Column('memory_item_id', _Uuid(), nullable=True),
+        sa.Column('confirmation_status', sa.String(length=16), nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
+        sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
+        sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_user_preferences_user'),
+        sa.ForeignKeyConstraint(['user_id', 'memory_item_id'], ['agent_memory_items.user_id', 'agent_memory_items.id'], name='fk_up_memory'),
+        sa.PrimaryKeyConstraint('id'),
+        sa.UniqueConstraint('user_id', 'preference_key', name='uq_user_preferences_user_key'),
+        sa.CheckConstraint('confidence IS NULL OR (confidence >= 0 AND confidence <= 1)', name='ck_up_confidence'),
+    )
+    op.create_index('ix_up_user_id', 'user_preferences', ['user_id'])
 
     op.create_table(
         'preference_observations',
@@ -203,7 +189,7 @@ def upgrade() -> None:
         sa.Column('original_name', sa.String(length=255), nullable=True),
         sa.Column('mime_type', sa.String(length=160), nullable=True),
         sa.Column('size_bytes', sa.BigInteger(), nullable=False),
-        sa.Column('checksum_sha256', sa.String(length=64), nullable=True),
+        sa.Column('checksum_sha256', sa.CHAR(length=64), nullable=True),
         sa.Column('status', sa.String(length=20), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
@@ -214,6 +200,20 @@ def upgrade() -> None:
         sa.CheckConstraint('size_bytes >= 0', name='ck_storage_object_size_nonneg'),
     )
     op.create_index('ix_storage_object_user_id', 'storage_objects', ['user_id'])
+
+    op.create_table(
+        'message_attachments',
+        sa.Column('id', _Uuid(), nullable=False),
+        sa.Column('user_id', _Uuid(), nullable=False),
+        sa.Column('message_id', _Uuid(), nullable=False),
+        sa.Column('storage_object_id', _Uuid(), nullable=True),
+        sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
+        sa.ForeignKeyConstraint(['user_id', 'message_id'], ['conversation_messages.user_id', 'conversation_messages.id'], name='fk_ma_conversation_msg'),
+        sa.ForeignKeyConstraint(['user_id', 'storage_object_id'], ['storage_objects.user_id', 'storage_objects.id'], name='fk_ma_storage_obj'),
+        sa.PrimaryKeyConstraint('id'),
+        sa.UniqueConstraint('message_id', 'storage_object_id', name='uq_ma_message_storage'),
+    )
+    op.create_index('ix_ma_message_id', 'message_attachments', ['message_id'])
 
     op.create_table(
         'storage_reservations',
@@ -294,15 +294,18 @@ def upgrade() -> None:
     # ADD missing defaults/checks/indexes on existing tables (additive)
     # =========================================================================
     # conversations -> devices composite FK (ARCH-CONFLICT-01 LOCKED)
-    op.create_foreign_key('fk_conversations_device', 'conversations', 'devices', ['user_id', 'device_id'], ['user_id', 'id'])
+    with op.batch_alter_table('conversations') as batch_op:
+        batch_op.create_foreign_key('fk_conversations_device', 'devices', ['user_id', 'device_id'], ['user_id', 'id'])
 
     # tasks: add default 3 for priority if not present
-    op.alter_column('tasks', 'priority', existing_type=sa.Integer(), server_default=sa.text('3'), existing_nullable=False)
+    with op.batch_alter_table('tasks') as batch_op:
+        batch_op.alter_column('priority', existing_type=sa.Integer(), server_default=sa.text('3'), existing_nullable=False)
 
     # agent_runs: check finished_at >= started_at
-    op.create_check_constraint('ck_agent_runs_finished_after_started', 'agent_runs', 'finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at')
-    op.create_check_constraint('ck_agent_runs_tokens_nonneg', 'agent_runs', 'input_tokens IS NULL OR input_tokens >= 0')
-    op.create_check_constraint('ck_agent_runs_output_tokens_nonneg', 'agent_runs', 'output_tokens IS NULL OR output_tokens >= 0')
+    with op.batch_alter_table('agent_runs') as batch_op:
+        batch_op.create_check_constraint('ck_agent_runs_finished_after_started', 'finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at')
+        batch_op.create_check_constraint('ck_agent_runs_tokens_nonneg', 'input_tokens IS NULL OR input_tokens >= 0')
+        batch_op.create_check_constraint('ck_agent_runs_output_tokens_nonneg', 'output_tokens IS NULL OR output_tokens >= 0')
 
     # users: case-insensitive uniqueness via expression indexes (partial unique)
     op.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower ON users (lower(email)) WHERE email IS NOT NULL")
@@ -311,7 +314,6 @@ def upgrade() -> None:
     # indexes contract minimum
     op.create_index('ix_tasks_user_updated_at', 'tasks', ['user_id', 'updated_at'])
     op.create_index('ix_planning_proposals_user_updated_at', 'planning_proposals', ['user_id', 'updated_at'])
-    op.create_index('ix_planning_proposal_items_user_updated_at', 'planning_proposal_items', ['user_id', 'updated_at'])
     op.create_index('ix_task_reminders_user_updated_at', 'task_reminders', ['user_id', 'updated_at'])
     op.create_index('ix_conversations_user_updated_at', 'conversations', ['user_id', 'updated_at'])
     op.create_index('ix_agent_runs_user_updated_at', 'agent_runs', ['user_id', 'updated_at'])
@@ -337,7 +339,6 @@ def downgrade() -> None:
         'ix_agent_runs_user_updated_at',
         'ix_conversations_user_updated_at',
         'ix_task_reminders_user_updated_at',
-        'ix_planning_proposal_items_user_updated_at',
         'ix_planning_proposals_user_updated_at',
         'ix_tasks_user_updated_at',
     ]:
@@ -347,10 +348,12 @@ def downgrade() -> None:
     op.execute("DROP INDEX IF EXISTS uq_users_phone_e164_norm")
     op.execute("DROP INDEX IF EXISTS uq_users_email_lower")
 
-    op.drop_constraint('ck_agent_runs_output_tokens_nonneg', 'agent_runs', type_='check')
-    op.drop_constraint('ck_agent_runs_tokens_nonneg', 'agent_runs', type_='check')
-    op.drop_constraint('ck_agent_runs_finished_after_started', 'agent_runs', type_='check')
-    op.drop_constraint('fk_conversations_device', 'conversations', type_='foreignkey')
+    with op.batch_alter_table('agent_runs') as batch_op:
+        batch_op.drop_constraint('ck_agent_runs_output_tokens_nonneg', type_='check')
+        batch_op.drop_constraint('ck_agent_runs_tokens_nonneg', type_='check')
+        batch_op.drop_constraint('ck_agent_runs_finished_after_started', type_='check')
+    with op.batch_alter_table('conversations') as batch_op:
+        batch_op.drop_constraint('fk_conversations_device', type_='foreignkey')
 
     # storage_quotas: revert locked default
     # (no longer set; quota_bytes is now nullable)
@@ -359,12 +362,12 @@ def downgrade() -> None:
     op.drop_table('usage_events')
     op.drop_table('outbox_events')
     op.drop_table('storage_reservations')
+    op.drop_table('message_attachments')
     op.drop_table('storage_objects')
     op.drop_table('storage_quotas')
     op.drop_table('task_recurrence_rules')
     op.drop_table('preference_observations')
-    op.drop_table('agent_memory_items')
     op.drop_table('user_preferences')
-    op.drop_table('message_attachments')
+    op.drop_table('agent_memory_items')
     op.drop_table('session_token_history')
     op.drop_table('sessions')

@@ -9,9 +9,11 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import (
     DateTime,
     ForeignKeyConstraint,
+    Index,
     UniqueConstraint,
     Uuid,
 )
@@ -32,23 +34,26 @@ class MessageAttachment(Base):
         ForeignKeyConstraint(
             ["user_id", "message_id"],
             ["conversation_messages.user_id", "conversation_messages.id"],
-            name="fk_message_attachments_conversation_msg",
+            name="fk_ma_conversation_msg",
         ),
         ForeignKeyConstraint(
             ["user_id", "storage_object_id"],
             ["storage_objects.user_id", "storage_objects.id"],
-            name="fk_message_attachments_storage_obj",
+            name="fk_ma_storage_obj",
         ),
         UniqueConstraint(
-            "message_id", "storage_object_id", name="uq_message_attachments_message_storage"
+            "message_id", "storage_object_id", name="uq_ma_message_storage"
         ),
+        Index("ix_ma_message_id", "message_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     message_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     storage_object_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
 
 
 __all__ = ["MessageAttachment"]

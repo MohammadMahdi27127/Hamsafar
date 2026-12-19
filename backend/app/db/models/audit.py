@@ -5,10 +5,12 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     String,
     Uuid,
 )
@@ -30,10 +32,13 @@ class AuditEvent(Base):
 
     __tablename__ = "audit_events"
     __table_args__ = (
+        ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_audit_user"),
         CheckConstraint(
             "result IN ('success', 'denied', 'failure')",
-            name="ck_audit_event_result",
+            name="ck_audit_result",
         ),
+        Index("ix_audit_user_id", "user_id"),
+        Index("ix_audit_user_occurred", "user_id", "occurred_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -42,8 +47,10 @@ class AuditEvent(Base):
     action: Mapped[str] = mapped_column(String(120), nullable=False)
     resource_type: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     result: Mapped[str] = mapped_column(String(20), nullable=False)
-    event_metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    event_metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True, name="metadata")
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
 
 
 __all__ = ["AuditEvent"]

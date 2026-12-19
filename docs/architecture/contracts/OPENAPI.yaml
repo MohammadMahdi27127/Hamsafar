@@ -1076,6 +1076,6 @@ components:
       type: object
       x-status: PROVISIONAL (C-11 blocked)
       properties:
-        quota_bytes: { type: integer, format: int64, example: 5368709120 }
+        quota_bytes: { type: ["integer", "null"], format: int64, description: optional per-user logical quota; null = no fixed quota (elastic) }
         used_bytes: { type: integer, format: int64 }
         reserved_bytes: { type: integer, format: int64 }

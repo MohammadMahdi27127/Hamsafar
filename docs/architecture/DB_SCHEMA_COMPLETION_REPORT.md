@@ -52,7 +52,7 @@
 
 | File | Revision | down_revision | Purpose |
 |------|----------|---------------|---------|
-| `backend/migrations/versions/0005_add_identity_and_missing_tables.py` | `0005_add_identity_and_missing_tables` | `7f3a9c1e5b02` | Adds all 13 missing tables + missing composite FKs + defaults/checks/indexes on existing tables |
+| `backend/migrations/versions/0005_add_identity_and_missing_tables.py` | `0005_identity_missing_tables` | `7f3a9c1e5b02` | Adds all 13 missing tables + missing composite FKs + defaults/checks/indexes on existing tables |
 | `backend/app/db/models/__init__.py` | — | — | Registers 10 new model modules so `Base.metadata` includes all 36 tables |
 | `backend/alembic.ini` | — | — | Added `prepend_sys_path = .` so Alembic imports resolve |
 

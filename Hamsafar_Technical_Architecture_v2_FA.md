@@ -240,11 +240,13 @@ streaming هنگام اتصال عملیاتی تأیید شوند.
 
 ### سهمیه ذخیره‌سازی
 
-**تصمیم تثبیت‌شده: 5 GiB برای هر کاربر.**
+**تصمیم تثبیت‌شده: سهمیه اختیاری (elastic storage).**
 
 -   فایل‌ها در Object Storage نگهداری می‌شوند.
 -   PostgreSQL فقط metadata، مالکیت، مسیر object و اطلاعات quota را
     نگهداری می‌کند.
+-   quota_bytes nullable است؛ NULL یعنی سهمیه منطقی کف‌ت‌رده نیست و
+    هیچ سهمیه-fixed 5 GiB به کاربران اختصاص داده نمی‌شود.
 -   رزرو، commit و release سهمیه باید اتمیک و قابل بازیابی باشد.
 -   در شکست upload باید reservation اصلاح یا آزاد شود.
 -   retention فایل‌ها و جزئیات محاسبه مصرف هنوز باز است.
@@ -638,8 +640,7 @@ OpenCode.
                                       منبع، confidence و وضعیت تأیید و
                                       امکان مدیریت توسط کاربر.
 
-  فضای هر کاربر                       دقیقاً ۵ GiB، یعنی ۵ × ۲³⁰ بایت؛ نه
-                                      ۵ GB ده‌دهی.
+  فضای هر کاربر                       اختیاری - quota_bytes NULL یعنی سهمیه منطقی کف‌ت‌رده نیست؛ هیچ سهمیه fixed 5 GiB اختصاص داده نمی‌شود
 
   پیام مرتبط با رویداد                پیام منبع تا تاریخ رویداد نگهداری
                                       شود؛ سیاست پس از آن هنوز باز است.
@@ -692,7 +693,8 @@ PostgreSQL پایگاه داده اصلی و مرجع حقیقت سمت سرور
 3.  زمان رویدادها `timestamptz` و در UTC ذخیره شود. timezone IANA کاربر
     مانند `Europe/Vienna` نیز در تنظیمات/رکورد مربوط نگهداری شود؛ offset
     به‌تنهایی برای محاسبه آینده کافی نیست.
-4.  زمان‌های audit شامل `created_at` و `updated_at` باشند. حذف منطقی فقط
+4.  رویدادهای append-only (مانند `audit_events`) فقط `occurred_at` دارند؛
+    جدول‌های mutable دارای `created_at` و `updated_at` باشند. حذف منطقی فقط
     در جاهایی استفاده شود که بازیابی یا sync لازم است؛ حذف منطقی نباید
     جایگزین retention واقعی و حذف داده شخصی شود.
 5.  جدول‌های tenant-owned دارای `user_id` باشند. مالکیت از access token
@@ -1069,11 +1071,11 @@ PostgreSQL پایگاه داده اصلی و مرجع حقیقت سمت سرور
 #### `storage_quotas`
 
 -   `user_id UUID PK FK users`
--   `quota_bytes BIGINT NOT NULL DEFAULT 5368709120`
+-   `quota_bytes BIGINT NULL` (سهمیه منطقی اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته)
 -   `used_bytes BIGINT NOT NULL DEFAULT 0 CHECK (used_bytes >= 0)`
 -   `reserved_bytes BIGINT NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)`
 -   `updated_at TIMESTAMPTZ NOT NULL`.
--   invariant: `used_bytes + reserved_bytes <= quota_bytes`.
+-   invariant: `used_bytes >= 0 AND reserved_bytes >= 0 AND (quota_bytes IS NULL OR used_bytes + reserved_bytes <= quota_bytes)`.
 
 #### `storage_objects`
 
@@ -1623,7 +1625,7 @@ state، retry و confirmation برای نوشتن.
 
 ### فاز اجرا ۱۰ --- Worker، Storage و Production
 
-خروجی‌ها: Redis/Celery با durability، MinIO/S3 با quota 5 GiB، analytics
+خروجی‌ها: Redis/Celery با durability، MinIO/S3 compliant، analytics
 حداقلی، Darkube staging، monitoring، backup/restore و rollback.
 
 ### فاز اجرا ۱۱ --- OTP و انتشار
@@ -1978,9 +1980,9 @@ Tool Registry منبع تعریف ابزار در کد Backend است؛ دیتا
 
 #### `storage_quotas`
 
-- `user_id UUID PK`, `quota_bytes BIGINT NOT NULL DEFAULT 5368709120`, `used_bytes BIGINT NOT NULL DEFAULT 0`, `reserved_bytes BIGINT NOT NULL DEFAULT 0`, `updated_at`.
-- CHECK: هر دو مقدار non-negative و `used_bytes + reserved_bytes <= quota_bytes`.
-- quota دقیق 5 GiB = `5368709120` bytes.
+- `user_id UUID PK`, `quota_bytes BIGINT NULL` (سهمیه منطقی اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته), `used_bytes BIGINT NOT NULL DEFAULT 0`, `reserved_bytes BIGINT NOT NULL DEFAULT 0`, `updated_at`.
+- CHECK: `used_bytes >= 0 AND reserved_bytes >= 0 AND (quota_bytes IS NULL OR used_bytes + reserved_bytes <= quota_bytes)`.
+- ذخیره‌سازی elastic است؛ هیچ سهمیه ثابت 5 GiB به‌صورت پیش‌فرض تخصیص نمی‌یابد و فضای فیزیکی فقط با آپلود واقعی رشد می‌کند.
 
 #### `storage_objects`
 
@@ -2029,7 +2031,7 @@ Tool Registry منبع تعریف ابزار در کد Backend است؛ دیتا
 #### `usage_events` و `audit_events`
 
 - `usage_events`: `id`, `user_id NULL`, `device_id NULL`, `event_name`, `occurred_at`, `properties JSONB`, `created_at`؛ بدون متن مکالمه، توکن یا payload حساس.
-- `audit_events`: `id`, `user_id NULL`, `actor_type`, `action`, `resource_type`, `resource_id`, `outcome`, `correlation_id`, `metadata JSONB`, `created_at`.
+- `audit_events`: `id`, `user_id NULL`, `actor_type`, `action`, `resource_type`, `resource_id`, `result`, `correlation_id`, `metadata JSONB`, `occurred_at`.
 - audit append-only، کمینه و دسترسی خواندن محدود دارد. retention، aggregation و حذف/ناشناس‌سازی باید بر اساس سیاست داده تعریف شوند؛ append-only بودن به معنی نگهداری نامحدود PII نیست.
 
 ## ۳۶. سیاست قطعی حذف پیام پس از تاریخ رویداد
@@ -2542,7 +2544,7 @@ erDiagram
 | scanner_findings | status | VARCHAR(16) | NN | open/acknowledged/resolved/dismissed |
 | scanner_findings | created_at, updated_at | TIMESTAMPTZ | NN | timestamps |
 | storage_quotas | user_id | UUID | NN | PK و FK users |
-| storage_quotas | quota_bytes | BIGINT | NN | پیش‌فرض 5,368,709,120 |
+| storage_quotas | quota_bytes | BIGINT | Y | سهمیه اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته |
 | storage_quotas | used_bytes, reserved_bytes | BIGINT | NN | غیرمنفی و مجموع <= quota |
 | storage_quotas | updated_at | TIMESTAMPTZ | NN | زمان تغییر |
 | storage_objects | id, user_id | UUID | NN | PK و مالک |
@@ -5001,7 +5003,7 @@ Log level در release محدود است. redaction در لایه مرکزی ا�
 - Task حاصل از مکالمه ابتدا Proposal است. ایجاد Task و Reminderهای همان Proposal پس از تأیید کاربر و در یک transaction انجام می‌شود.
 - حافظه صریح و استنباطی تفکیک می‌شوند. استنباط کم‌خطر با provenance، confidence و برچسب قابل مدیریت است؛ داده حساس نباید صرفاً از استنباط ساخته شود.
 - عملیات حساس تأیید معتبر و متصل به همان invocation و hash ورودی می‌خواهد. Grant دائمی محدود، قابل مشاهده، قابل انقضا و قابل لغو است.
-- سهمیه ذخیره‌سازی هر کاربر ۵ GiB (۵ × ۲³⁰ بایت) است.
+- ذخیره‌سازی elastic است: سهمیه منطقی هر کاربر اختیاری است (`quota_bytes` قابل NULL؛ NULL یعنی سهمیه ثابت اختصاص نیافته) و مصرف فیزیکی فقط با آپلود واقعی رشد می‌کند.
 - Messenger در نسخه اول پیاده‌سازی نمی‌شود؛ فقط مرزهای معماری لازم برای توسعه آینده حفظ می‌شوند.
 - OpenCode مجری است، نه معمار؛ تغییر فناوری، قرارداد، دامنه قابلیت یا تصمیم محصولی بدون تأیید صریح ممنوع است.
 

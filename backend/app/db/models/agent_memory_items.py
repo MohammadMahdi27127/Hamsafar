@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
@@ -38,18 +39,25 @@ class AgentMemoryItem(Base):
 
     __tablename__ = "agent_memory_items"
     __table_args__ = (
-        ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_agent_memory_user"),
+        ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_ami_user"),
         ForeignKeyConstraint(
             ["user_id", "source_message_id"],
             ["conversation_messages.user_id", "conversation_messages.id"],
-            name="fk_agent_memory_source_message",
+            name="fk_ami_source_msg",
         ),
         ForeignKeyConstraint(
             ["user_id", "supersedes_memory_id"],
             ["agent_memory_items.user_id", "agent_memory_items.id"],
-            name="fk_agent_memory_supersedes",
+            name="fk_ami_supersedes",
         ),
-        UniqueConstraint("user_id", "id", name="uq_agent_memory_user_id_id"),
+        UniqueConstraint("user_id", "id", name="uq_ami_user_id_id"),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+            name="ck_ami_confidence",
+        ),
+        Index("ix_ami_user_id", "user_id"),
+        Index("ix_ami_user_memory_type", "user_id", "memory_type"),
+        Index("ix_ami_user_status_memory", "user_id", "status", "memory_type"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -67,8 +75,12 @@ class AgentMemoryItem(Base):
     valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     supersedes_memory_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
 
 
 __all__ = [

@@ -9,10 +9,12 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     JSON,
     Numeric,
     String,
@@ -36,13 +38,20 @@ class PreferenceObservation(Base):
         ForeignKeyConstraint(
             ["user_id", "memory_item_id"],
             ["agent_memory_items.user_id", "agent_memory_items.id"],
-            name="fk_preference_obs_memory",
+            name="fk_po_memory",
         ),
         ForeignKeyConstraint(
             ["user_id", "source_message_id"],
             ["conversation_messages.user_id", "conversation_messages.id"],
-            name="fk_preference_obs_source_msg",
+            name="fk_po_source_msg",
         ),
+        ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_po_user"),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+            name="ck_po_confidence",
+        ),
+        Index("ix_po_user_id", "user_id"),
+        Index("ix_po_user_key", "user_id", "preference_key"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -50,11 +59,17 @@ class PreferenceObservation(Base):
     memory_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     source_message_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     preference_key: Mapped[str] = mapped_column(String(120), nullable=False)
-    observed_value: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    observed_value: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
     confidence: Mapped[Optional[float]] = mapped_column(Numeric(4, 3), nullable=True)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
     evaluation_status: Mapped[str] = mapped_column(String(20), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
 
 __all__ = ["PreferenceObservation"]

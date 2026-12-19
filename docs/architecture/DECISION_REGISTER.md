@@ -13,7 +13,7 @@
 | L-07 | قطع اینترنت: عملیات قابل صف‌بندی ذخیره و پس از اتصال مجدد ادامه داده شده (`queue`). | LOCKED | 전반 ۰، ۱۹، ۵۲ |
 | L-08 | Planner آفلاین: مشاهده و مدیریت محلی Task و Reminder آفلاین فعال؛ AI و Sync نیازمند اینترنت‌اند. | LOCKED | 전반 ۰، ۱۹، ۵۲ |
 | L-09 | حافظه: حافظه ترکیبی explicit و inferred با منبع، confidence و وضعیت تأیید و امکان مدیریت توسط کاربر. | LOCKED | 전반 ۰، ۱۹، ۵۲ |
-| L-10 | فضای هر کاربر: دقیقاً ۵ GiB، یعنی ۵ × ۲³⁰ بایت؛ نه ۵ GB ده‌دهی. | LOCKED | 전반 ۰، ۱۹، ۵۲ |
+| L-10 | فضای هر کاربر: ذخیره‌سازی کشسان (elastic storage) و سهمیه منطقی اختیاری؛ `quota_bytes` قابل NULL است (NULL یعنی سهمیه ثابت اختصاص نیافته)، و مصرف فیزیکی فقط با آپلود واقعی رشد می‌کند. هیچ سهمیه ثابت 5 GiB به‌صورت پیش‌فرض تخصیص نمی‌یابد. | LOCKED | 전반 ۰، ۱۹، ۵۲ |
 | L-11 | پیام مرتبط با رویداد: پیام منبع تا تاریخ رویداد نگهداری می‌شود. política cleavage subsequently (after event date) was preliminary designation before Section 32 finalization; see L-14 for locked decision. | LOCKED | 전반 ۰، ۱۹، ۵۲ Section 32 finalization |
 | L-12 | حداقل Android: API 28 / Android 9 به بالا. | LOCKED | 전반 ۰، ۱۹، ۵۲ |
 | L-13 | OTP: در فاز پایانی؛ مدل هویت و نشست از ابتدا آماده باشد. | LOCKED | 전반 ۰، ۱۹، ۵۲ |

@@ -11,10 +11,12 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     Numeric,
     String,
     Text,
@@ -50,6 +52,9 @@ class Session(Base):
             name="fk_sessions_device",
         ),
         CheckConstraint("expires_at > created_at", name="ck_sessions_expires_after_created"),
+        Index("ix_sessions_user_id", "user_id"),
+        Index("ix_sessions_user_status_expires_at", "user_id", "status", "expires_at"),
+        Index("ix_sessions_token_family_status", "token_family_id", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -58,7 +63,9 @@ class Session(Base):
     token_family_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     refresh_token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -70,12 +77,13 @@ class SessionTokenHistory(Base):
 
     __tablename__ = "session_token_history"
     __table_args__ = (
-        UniqueConstraint("user_id", "session_id", name="uq_session_token_history_user_session"),
+        UniqueConstraint("user_id", "session_id", name="uq_sth_user_session"),
         ForeignKeyConstraint(
             ["user_id", "session_id"],
             ["sessions.user_id", "sessions.id"],
-            name="fk_session_token_history_session",
+            name="fk_sth_session",
         ),
+        Index("ix_sth_user_session", "user_id", "session_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -83,8 +91,12 @@ class SessionTokenHistory(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     token_family_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
-    consumed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
     replaced_by_hash: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
@@ -95,10 +107,16 @@ class UserPreference(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "preference_key", name="uq_user_preferences_user_key"),
         ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_user_preferences_user"),
+        ForeignKeyConstraint(
+            ["user_id", "memory_item_id"],
+            ["agent_memory_items.user_id", "agent_memory_items.id"],
+            name="fk_up_memory",
+        ),
         CheckConstraint(
             "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
-            name="ck_user_preferences_confidence",
+            name="ck_up_confidence",
         ),
+        Index("ix_up_user_id", "user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -109,8 +127,12 @@ class UserPreference(Base):
     confidence: Mapped[Optional[float]] = mapped_column(Numeric(4, 3), nullable=True)
     memory_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     confirmation_status: Mapped[str] = mapped_column(String(16), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+    )
 
 
 __all__ = ["Session", "SessionTokenHistory", "UserPreference"]

@@ -1,4 +1,4 @@
-"""Storage domain boundary. Quota/reservation logic NOT implemented (C-11, 5 GiB locked).
+"""Storage domain boundary. Quota/reservation logic NOT implemented (C-11, elastic optional quota).
 
 Repository boundary only; no queries implemented in scaffold.
 """

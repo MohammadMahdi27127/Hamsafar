@@ -77,7 +77,7 @@ no schemas generated, no code written, and no infrastructure configured in Fase 
 | 5 | Planner MVP | Proposal→approval→Task/Reminder transaction; timezone/DST; duplicate approval tests |
 | 6 | Google Calendar | OAuth, token encryption, mapping, bidirectional sync; mock/contract tests |
 | 7 | Scanner MVP | Permission flow, app/device/storage inventory, findings; capability tests |
-| 8 | Storage & Workers | Upload reservation, quota 5 GiB, object storage, worker jobs, retention tests |
+| 8 | Storage & Workers | Upload reservation, elastic optional quota, object storage, worker jobs, retention tests |
 | 9 | Hardening & Release | Privacy controls, observability, backup/restore, signing, staged rollout |
 | 10 | Hardening & Release (continued) | Threat model, RPO/RTO, release checklist, human approval |
 | Future | Messenger | Connector/integration independent (post product decision, API review) |
