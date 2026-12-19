@@ -13,6 +13,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    JSON,
     Numeric,
     String,
     UniqueConstraint,

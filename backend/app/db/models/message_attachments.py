@@ -15,12 +15,9 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-
-_JSONB = JSON().with_variant(JSONB(), "postgresql")
 
 
 def _uuid() -> uuid.UUID:

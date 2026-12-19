@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    JSON,
     Numeric,
     String,
     Uuid,
@@ -40,7 +41,7 @@ class UsageEvent(Base):
     resource: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     quantity: Mapped[Optional[float]] = mapped_column(Numeric(20, 6), nullable=True)
     unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
-    metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
+    event_metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

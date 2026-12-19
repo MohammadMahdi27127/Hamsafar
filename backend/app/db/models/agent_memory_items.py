@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKeyConstraint,
     Index,
+    JSON,
     Numeric,
     String,
     Text,
@@ -39,7 +40,7 @@ class AgentMemoryItem(Base):
     __table_args__ = (
         ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_agent_memory_user"),
         ForeignKeyConstraint(
-            ["user_id", "conversation_messages.id"],
+            ["user_id", "source_message_id"],
             ["conversation_messages.user_id", "conversation_messages.id"],
             name="fk_agent_memory_source_message",
         ),

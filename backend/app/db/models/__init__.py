@@ -57,18 +57,18 @@ from app.db.models.preference_observations import (  # noqa: F401
 from app.db.models.task_recurrence_rules import (  # noqa: F401
     TaskRecurrenceRule,
 )
-from app.db.models.storage_quotas import (  # noqa: F401
+from app.db.models.storage import (  # noqa: F401
     StorageQuota,
     StorageObject,
     StorageReservation,
 )
-from app.db.models.outbox_events import (  # noqa: F401
+from app.db.models.outbox import (  # noqa: F401
     OutboxEvent,
 )
-from app.db.models.usage_events import (  # noqa: F401
+from app.db.models.usage import (  # noqa: F401
     UsageEvent,
 )
-from app.db.models.audit_events import (  # noqa: F401
+from app.db.models.audit import (  # noqa: F401
     AuditEvent,
 )
 
@@ -86,7 +86,7 @@ __all__ = [
     "PlanningProposal",
     "PlanningProposalItem",
     "PreferenceObservation",
-    "RecurrenceRule",
+    "TaskRecurrenceRule",
     "SyncChange",
     "SyncConflict",
     "SyncOperation",

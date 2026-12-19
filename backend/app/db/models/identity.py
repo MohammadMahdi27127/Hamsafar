@@ -20,11 +20,14 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    JSON,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+
+_JSONB = JSON().with_variant(JSONB(), "postgresql")
 
 
 def _uuid() -> uuid.UUID:
@@ -109,7 +112,5 @@ class UserPreference(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
-
-_JSONB = JSON().with_variant(JSONB(), "postgresql")
 
 __all__ = ["Session", "SessionTokenHistory", "UserPreference"]

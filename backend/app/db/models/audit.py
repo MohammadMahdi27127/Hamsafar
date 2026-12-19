@@ -42,7 +42,7 @@ class AuditEvent(Base):
     action: Mapped[str] = mapped_column(String(120), nullable=False)
     resource_type: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     result: Mapped[str] = mapped_column(String(20), nullable=False)
-    metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
+    event_metadata: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
