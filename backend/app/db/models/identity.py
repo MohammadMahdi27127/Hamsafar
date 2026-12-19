@@ -45,6 +45,7 @@ class Session(Base):
     __tablename__ = "sessions"
     __table_args__ = (
         UniqueConstraint("user_id", "id", name="uq_sessions_user_id_id"),
+        UniqueConstraint("refresh_token_hash", name="uq_sessions_refresh_token_hash"),
         ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_sessions_user"),
         ForeignKeyConstraint(
             ["user_id", "device_id"],
@@ -61,7 +62,7 @@ class Session(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     device_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     token_family_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    refresh_token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    refresh_token_hash: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
@@ -77,7 +78,7 @@ class SessionTokenHistory(Base):
 
     __tablename__ = "session_token_history"
     __table_args__ = (
-        UniqueConstraint("user_id", "session_id", name="uq_sth_user_session"),
+        UniqueConstraint("token_hash", name="uq_sth_token_hash"),
         ForeignKeyConstraint(
             ["user_id", "session_id"],
             ["sessions.user_id", "sessions.id"],
@@ -90,7 +91,7 @@ class SessionTokenHistory(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     token_family_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
     consumed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
     )

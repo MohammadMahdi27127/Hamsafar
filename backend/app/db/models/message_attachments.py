@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
 
 import sqlalchemy as sa
 from sqlalchemy import (
@@ -50,7 +49,7 @@ class MessageAttachment(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     message_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    storage_object_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    storage_object_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
     )

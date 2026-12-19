@@ -63,7 +63,7 @@ class AgentMemoryItem(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     memory_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
     structured_value: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)
     source_message_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)

@@ -51,7 +51,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(['user_id', 'device_id'], ['devices.user_id', 'devices.id'], name='fk_sessions_device'),
         sa.PrimaryKeyConstraint('id'),
         sa.UniqueConstraint('user_id', 'id', name='uq_sessions_user_id_id'),
-        sa.UniqueConstraint('refresh_token_hash'),
+        sa.UniqueConstraint('refresh_token_hash', name='uq_sessions_refresh_token_hash'),
         sa.CheckConstraint('expires_at > created_at', name='ck_sessions_expires_after_created'),
     )
     op.create_index('ix_sessions_user_id', 'sessions', ['user_id'])
@@ -70,8 +70,7 @@ def upgrade() -> None:
         sa.Column('replaced_by_hash', sa.Text(), nullable=True),
         sa.ForeignKeyConstraint(['user_id', 'session_id'], ['sessions.user_id', 'sessions.id'], name='fk_sth_session'),
         sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', 'session_id', name='uq_sth_user_session'),
-        sa.UniqueConstraint('token_hash'),
+        sa.UniqueConstraint('token_hash', name='uq_sth_token_hash'),
     )
     op.create_index('ix_sth_user_session', 'session_token_history', ['user_id', 'session_id'])
 
@@ -80,7 +79,7 @@ def upgrade() -> None:
         sa.Column('id', _Uuid(), nullable=False),
         sa.Column('user_id', _Uuid(), nullable=False),
         sa.Column('memory_type', sa.String(length=20), nullable=False),
-        sa.Column('content', sa.Text(), nullable=True),
+        sa.Column('content', sa.Text(), nullable=False),
         sa.Column('structured_value', _JSONB, nullable=True),
         sa.Column('source_type', sa.String(length=32), nullable=False),
         sa.Column('source_message_id', _Uuid(), nullable=True),
@@ -137,7 +136,6 @@ def upgrade() -> None:
         sa.Column('observed_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('evaluation_status', sa.String(length=20), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
-        sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id', 'memory_item_id'], ['agent_memory_items.user_id', 'agent_memory_items.id'], name='fk_po_memory'),
         sa.ForeignKeyConstraint(['user_id', 'source_message_id'], ['conversation_messages.user_id', 'conversation_messages.id'], name='fk_po_source_msg'),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_po_user'),
@@ -154,18 +152,17 @@ def upgrade() -> None:
         sa.Column('task_id', _Uuid(), nullable=False),
         sa.Column('rrule', sa.String(length=500), nullable=False),
         sa.Column('timezone', sa.String(length=64), nullable=False),
-        sa.Column('starts_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('starts_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('ends_at', sa.DateTime(timezone=True), nullable=True),
-        sa.Column('exceptions', _JSONB, nullable=True),
+        sa.Column('exceptions', _JSONB, server_default=sa.text("'[]'"), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id', 'task_id'], ['tasks.user_id', 'tasks.id'], name='fk_recurrence_task'),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_recurrence_user'),
         sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('user_id', 'task_id', name='uq_recurrence_task_user_task'),
-        sa.CheckConstraint('ends_at IS NULL OR starts_at IS NULL OR ends_at >= starts_at', name='ck_recurrence_ends_after_starts'),
+        sa.UniqueConstraint('task_id', name='uq_recurrence_task_id'),
+        sa.CheckConstraint('ends_at IS NULL OR ends_at >= starts_at', name='ck_recurrence_ends_after_starts'),
     )
-    op.create_index('ix_recurrence_task_id', 'task_recurrence_rules', ['task_id'])
     op.create_index('ix_recurrence_user_id', 'task_recurrence_rules', ['user_id'])
 
     op.create_table(
@@ -193,6 +190,7 @@ def upgrade() -> None:
         sa.Column('status', sa.String(length=20), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
+        sa.Column('deleted_at', sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_storage_object_user'),
         sa.PrimaryKeyConstraint('id'),
         sa.UniqueConstraint('object_key', name='uq_storage_object_object_key'),
@@ -206,7 +204,7 @@ def upgrade() -> None:
         sa.Column('id', _Uuid(), nullable=False),
         sa.Column('user_id', _Uuid(), nullable=False),
         sa.Column('message_id', _Uuid(), nullable=False),
-        sa.Column('storage_object_id', _Uuid(), nullable=True),
+        sa.Column('storage_object_id', _Uuid(), nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.ForeignKeyConstraint(['user_id', 'message_id'], ['conversation_messages.user_id', 'conversation_messages.id'], name='fk_ma_conversation_msg'),
         sa.ForeignKeyConstraint(['user_id', 'storage_object_id'], ['storage_objects.user_id', 'storage_objects.id'], name='fk_ma_storage_obj'),
@@ -242,7 +240,7 @@ def upgrade() -> None:
         sa.Column('event_type', sa.String(length=100), nullable=False),
         sa.Column('payload', _JSONB, nullable=False),
         sa.Column('status', sa.String(length=16), nullable=False),
-        sa.Column('attempts', sa.Integer(), nullable=False),
+        sa.Column('attempts', sa.SmallInteger(), nullable=False),
         sa.Column('available_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
         sa.Column('locked_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('published_at', sa.DateTime(timezone=True), nullable=True),
@@ -276,14 +274,17 @@ def upgrade() -> None:
     op.create_table(
         'audit_events',
         sa.Column('id', _Uuid(), nullable=False),
-        sa.Column('user_id', _Uuid(), nullable=False),
+        sa.Column('user_id', _Uuid(), nullable=True),
+        sa.Column('actor_id', _Uuid(), nullable=True),
+        sa.Column('resource_id', _Uuid(), nullable=True),
+        sa.Column('request_id', _Uuid(), nullable=True),
         sa.Column('actor_type', sa.String(length=20), nullable=False),
         sa.Column('action', sa.String(length=120), nullable=False),
         sa.Column('resource_type', sa.String(length=80), nullable=True),
         sa.Column('result', sa.String(length=20), nullable=False),
         sa.Column('metadata', _JSONB, nullable=True),
         sa.Column('occurred_at', sa.DateTime(timezone=True), server_default=_CURTIME, nullable=False),
-        sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_audit_user'),
+        sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_audit_user', ondelete='SET NULL'),
         sa.PrimaryKeyConstraint('id'),
         sa.CheckConstraint("result IN ('success', 'denied', 'failure')", name='ck_audit_result'),
     )
@@ -354,10 +355,9 @@ def downgrade() -> None:
         batch_op.drop_constraint('ck_agent_runs_finished_after_started', type_='check')
     with op.batch_alter_table('conversations') as batch_op:
         batch_op.drop_constraint('fk_conversations_device', type_='foreignkey')
+    with op.batch_alter_table('tasks') as batch_op:
+        batch_op.alter_column('priority', existing_type=sa.Integer(), server_default=None, existing_nullable=False)
 
-    # storage_quotas: revert locked default
-    # (no longer set; quota_bytes is now nullable)
-    
     op.drop_table('audit_events')
     op.drop_table('usage_events')
     op.drop_table('outbox_events')

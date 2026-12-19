@@ -32,7 +32,12 @@ class AuditEvent(Base):
 
     __tablename__ = "audit_events"
     __table_args__ = (
-        ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_audit_user"),
+        ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            name="fk_audit_user",
+            ondelete="SET NULL",
+        ),
         CheckConstraint(
             "result IN ('success', 'denied', 'failure')",
             name="ck_audit_result",
@@ -42,7 +47,10 @@ class AuditEvent(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
-    user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    resource_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    request_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     actor_type: Mapped[str] = mapped_column(String(20), nullable=False)
     action: Mapped[str] = mapped_column(String(120), nullable=False)
     resource_type: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)

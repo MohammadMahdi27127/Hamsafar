@@ -68,8 +68,5 @@ class PreferenceObservation(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
     )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
-    )
 
 __all__ = ["PreferenceObservation"]
