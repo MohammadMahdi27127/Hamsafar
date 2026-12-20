@@ -50,6 +50,26 @@
 - **Error**: Error types documented from main doc where specific; C-11, C-12 have generic error types (TDB per B-01 through B-12)
 - **Version**: C-01 through C-10 have version 1.0 documented; C-11, C-12 versions TDB (no speculative values)
 
+## Implementation Evidence - Phase 2 Closure (2026-12-20)
+
+The canonical contracts and actual implementations remain the source of truth. This section records verified Phase 2 implementation evidence without changing the Phase Zero contract classifications above.
+
+| Area | Contract | Implementation | Acceptance Evidence | Status |
+|---|---|---|---|---|
+| Agent run acceptance idempotency | C-02, C-04 (OPENAPI `POST /agent/runs`, DB contract) | `Idempotency-Key` header canonical; legacy `client_message_id` only when header absent, equality required when both supplied; blank/missing/over-160 -> `422`; replay returns original `202` without rerun; fingerprint mismatch -> `409 IDEMPOTENCY_KEY_REUSED`; scoped by `(user_id, operation_scope, idempotency_key)` with 24h TTL | `backend/tests/unit/test_agent_run_idempotency.py`; `backend/tests/integration/test_agent_run_idempotency_postgres.py` | VERIFIED (SQLite unit + real PostgreSQL) |
+| Atomic run acceptance transaction | C-01, C-02, C-04 | One transaction writes `idempotency_records`, conversation/user message, `agent_runs`, initial `run.accepted` event, and `outbox_events`; outbox failure rolls back every row | PostgreSQL test forces outbox insert failure, verifies zero rows, then verifies single atomic acceptance; unique constraint `uq_idempotency_user_scope_key` and `jsonb` `response_reference` verified via `pg_constraint` / `information_schema` | VERIFIED (real PostgreSQL 18.7) |
+| Concurrent idempotency safety | C-02, C-04 | Unique-key race rolls back loser and replays committed winner or rejects changed fingerprint | Real PostgreSQL: 8 concurrent same-key calls -> 1 accepted, all run IDs equal, 1 row in each transaction table; same key with two payloads -> 1 accepted + 1 `IDEMPOTENCY_KEY_REUSED`; cross-user same key -> separate runs | VERIFIED (real PostgreSQL 18.7) |
+| Concurrent conversation sequencing | C-01, C-04 | Retry-safe sequence assignment with unique constraint backstop | Real PostgreSQL: 4 distinct keys against the same conversation -> 4 runs/messages/events/outbox/idempotency rows with sequence numbers `[1,2,3,4]` | VERIFIED (real PostgreSQL 18.7) |
+| Provider execution on retry | C-02, C-04 | Replayed accepted run does not enqueue execution or call provider again | Real PostgreSQL ASGI test: first `202` calls provider once, replay returns identical `202`/body with provider still called once, changed payload returns `409` without provider call | VERIFIED (real PostgreSQL 18.7) |
+| PostgreSQL migration baseline | C-01 | Alembic `upgrade head` -> identity sequence/jsonb/downgrade/upgrade; PG test URL converted to `postgresql+asyncpg` for async Alembic env | `HAMSAFAR_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:55432/postgres py -3.12 -m pytest tests/integration/test_migrations.py -q` -> `3 passed` | VERIFIED (real PostgreSQL 18.7, disposable local cluster) |
+
+**Test run evidence (2026-12-20):**
+
+- `HAMSAFAR_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:55432/postgres py -3.12 -m pytest tests/integration/test_agent_run_idempotency_postgres.py -q` -> `5 passed`.
+- `HAMSAFAR_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:55432/postgres py -3.12 -m pytest tests/integration/test_migrations.py -q` -> `3 passed`.
+
+This local disposable PostgreSQL run verifies dialect behavior and schema constraints; it does not resolve B-01 (production PostgreSQL DBaaS plan/TLS/PITR) and must not be reported as production infrastructure verification.
+
 ## Summary Statistics
 
 | Metric | Count |

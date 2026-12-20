@@ -75,3 +75,24 @@ B-01, B-02, B-03 (Infrastructure: C-11, C-12)
 | Invalid contract references (C-19, C-21) excluded | 2 (from conflicts) |
 | Blocker with F.10/F.12 coordination notes | 7 (B-06, B-07, B-09, B-10, B-11, B-12 plus B-01/B-03/F-04 disclaimers) |
 | Blocker explicitly NOT referencing non-existent Fase | B-07 (explicitly avoid "Fase 10") |
+
+## Verification Notes - Phase 2 Closure (2026-12-20)
+
+| Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
+|---|---|---|
+| B-01 - PostgreSQL DBaaS actual plan | Real PostgreSQL 18.7 was started as a disposable local trust-auth cluster on `127.0.0.1:55432`. Alembic migrations and real-PostgreSQL idempotency/concurrency tests passed (`test_migrations.py`: 3 passed; `test_agent_run_idempotency_postgres.py`: 5 passed). | Still BLOCKED for production: actual DBaaS endpoint, TLS, connection limits, credentials, backup/PITR, and RPO/RTO are not provided. Local trust-auth verification must not be represented as production readiness. |
+
+**Real-PostgreSQL test command evidence:**
+
+```text
+$env:HAMSAFAR_TEST_POSTGRES_URL='postgresql://postgres@127.0.0.1:55432/postgres'
+py -3.12 -m pytest tests/integration/test_migrations.py -q
+# 3 passed
+
+py -3.12 -m pytest tests/integration/test_agent_run_idempotency_postgres.py -q
+# 5 passed
+```
+
+The tests create and drop isolated databases and verify the migrated schema, `uq_idempotency_user_scope_key`, `jsonb` response reference, outbox-failure rollback, concurrent same-key acceptance, concurrent payload conflict, distinct-key conversation sequence allocation, cross-user isolation, API replay/conflict behavior, and provider-once execution on retries. The local cluster is disposable test infrastructure, not the production B-01 deployment.
+
+B-11 (recurrence model/timezone rules) remains BLOCKED pending explicit product/architecture direction unless a later phase records a new decision; no speculative recurrence semantics are claimed here.

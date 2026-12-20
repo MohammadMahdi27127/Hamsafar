@@ -113,7 +113,8 @@ def test_postgres_identity_jsonb_and_checks(tmp_path, monkeypatch):
     with admin.connect() as conn:
         conn.execute(text(f"CREATE DATABASE {db_name}"))
     url = base.set(database=db_name)
-    monkeypatch.setenv("ALEMBIC_DATABASE_URL", url.render_as_string(hide_password=False))
+    async_url = url.set(drivername="postgresql+asyncpg")
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", async_url.render_as_string(hide_password=False))
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
     try:

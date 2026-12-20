@@ -77,3 +77,11 @@
 ## Reference Coordination
 
 All decision IDs in this register use canonical numbering L-01 through L-17. References in other files (CONTRACT_TRACEABILITY.md, CONFLICTS_AND_BLOCKERS.md, IMPLEMENTATION_PLAN.md) use these canonical IDs. No decision ID reused in non-canonical contexts.
+
+## Implementation Notes - Phase 2 Closure (2026-12-20)
+
+| Decision | Implementation Evidence | Status Impact |
+|---|---|---|
+| P-02 (SQLAlchemy 2.x + Alembic) | Real PostgreSQL 18.7 verification ran Alembic `upgrade head` and exercised the migrated schema for atomic run acceptance, unique idempotency key race, outbox rollback, conversation sequence concurrency, and ASGI replay/conflict/provider-once behavior. PostgreSQL test setup now converts the configured sync test URL to `postgresql+asyncpg` for the async Alembic environment. | P-02 remains PROVISIONAL per register; dialect behavior is now evidenced on PostgreSQL 18.7 in addition to SQLite tests. |
+| B-01 (PostgreSQL DBaaS) | Local disposable trust-auth cluster on port 55432 was used for automated tests only. No production endpoint, TLS, connection limit, backup, or PITR configuration was provided or claimed. | B-01 remains BLOCKED; production DBaaS details are still required. |
+| Idempotent run acceptance | `POST /agent/runs` requires `Idempotency-Key` (legacy `client_message_id` accepted only when absent and matched when both supplied). The acceptance transaction covers idempotency record, conversation/message, run, initial run event, and outbox event. | Implementation follows canonical C-02/C-04 and the updated OpenAPI/DB contract; L-02/L-03 modular boundaries remain unchanged. |
