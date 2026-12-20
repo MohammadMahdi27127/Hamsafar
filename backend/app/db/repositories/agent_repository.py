@@ -15,15 +15,18 @@ No conversation ``version`` handling exists here (ARCH-CONFLICT-14 hold).
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFoundAppError
+from app.core.errors import ConflictAppError, NotFoundAppError
 from app.db.models.agent import (
     AgentRun,
     AgentRunEvent,
@@ -37,8 +40,13 @@ from app.db.models.agent import (
     _now,
     _uuid,
 )
+from app.db.models.outbox import OutboxEvent
+from app.db.models.planner import IdempotencyRecord
 
 SessionFactory = Callable[[], AsyncSession]
+
+RUN_IDEMPOTENCY_SCOPE = "agent.runs.create"
+_IDEMPOTENCY_TTL = timedelta(hours=24)
 
 
 def _uid(value) -> uuid.UUID:
@@ -179,6 +187,207 @@ class SqlAlchemyAgentRepository:
             await session.commit()
             await session.refresh(row)
             return _dict(row)
+
+    @staticmethod
+    def _run_request_hash(*, user_text: str, conversation_id: str | None,
+                          device_id: str | None, prompt_version: str | None) -> str:
+        payload = {
+            "conversation_id": str(_uid(conversation_id)) if conversation_id else None,
+            "device_id": str(_uid(device_id)) if device_id else None,
+            "message_text": user_text,
+            "prompt_version": prompt_version,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _replay_record(record: dict, request_hash: str) -> tuple[dict, bool]:
+        if record["request_hash"] != request_hash:
+            raise ConflictAppError(
+                "Idempotency key was reused with a different request.",
+                code="IDEMPOTENCY_KEY_REUSED",
+            )
+        reference = record.get("response_reference")
+        if record.get("status") == "completed" and isinstance(reference, dict):
+            return dict(reference), False
+        if record.get("expires_at") and record["expires_at"] > _now():
+            raise ConflictAppError(
+                "Request with this idempotency key is in progress.",
+                details=[{"field": "Idempotency-Key", "type": "processing"}],
+            )
+        raise RuntimeError("Expired or incomplete idempotency record cannot be replayed.")
+
+    @staticmethod
+    def _accepted_reference(*, run: dict, user_message_id: str) -> dict:
+        run_id = str(run["id"])
+        accepted_at = run.get("created_at")
+        return {
+            "id": run_id,
+            "run_id": run_id,
+            "user_id": str(run["user_id"]),
+            "conversation_id": str(run["conversation_id"]),
+            "device_id": str(run["device_id"]) if run.get("device_id") else None,
+            "status": "queued",
+            "prompt_version": run.get("prompt_version"),
+            "provider_name": run.get("provider_name"),
+            "model_name": run.get("model_name"),
+            "trigger_message_id": str(user_message_id),
+            "user_message_id": str(user_message_id),
+            "created_at": accepted_at.isoformat() if isinstance(accepted_at, datetime) else accepted_at,
+            "events_url": f"/api/v1/agent/runs/{run_id}/events",
+        }
+
+    async def _load_idempotency_record(self, *, user_id: str, operation_scope: str,
+                                       idempotency_key: str) -> dict | None:
+        async with self._factory() as session:
+            row = (await session.execute(
+                select(IdempotencyRecord).where(
+                    IdempotencyRecord.user_id == _uid(user_id),
+                    IdempotencyRecord.operation_scope == operation_scope,
+                    IdempotencyRecord.idempotency_key == idempotency_key,
+                )
+            )).scalars().first()
+            return _dict(row) if row is not None else None
+
+    async def accept_run(self, *, user_id: str, user_text: str,
+                         idempotency_key: str,
+                         operation_scope: str = RUN_IDEMPOTENCY_SCOPE,
+                         conversation_id: str | None = None,
+                         device_id: str | None = None,
+                         prompt_version: str | None = None,
+                         provider_name: str | None = None,
+                         model_name: str | None = None) -> tuple[dict, bool]:
+        """Atomically accept a user message/run with durable idempotency.
+
+        The idempotency record, conversation/message/run rows, initial
+        run.accepted event, and canonical outbox event share one transaction.
+        A unique-key race rolls back the loser and replays or rejects from the
+        committed winner. Returns ``(accepted_or_run, created)``.
+        """
+        uid = _uid(user_id)
+        request_hash = self._run_request_hash(
+            user_text=user_text, conversation_id=conversation_id,
+            device_id=device_id, prompt_version=prompt_version,
+        )
+        last_error: Exception | None = None
+        for attempt in range(8):
+            try:
+                async with self._factory() as session:
+                    try:
+                        existing = (await session.execute(
+                            select(IdempotencyRecord).where(
+                                IdempotencyRecord.user_id == uid,
+                                IdempotencyRecord.operation_scope == operation_scope,
+                                IdempotencyRecord.idempotency_key == idempotency_key,
+                            )
+                        )).scalars().first()
+                        if existing is not None:
+                            record = _dict(existing)
+                            if record["request_hash"] != request_hash:
+                                raise ConflictAppError(
+                                    "Idempotency key was reused with a different request.",
+                                    code="IDEMPOTENCY_KEY_REUSED",
+                                )
+                            reference = record.get("response_reference")
+                            if record.get("status") == "completed" and isinstance(reference, dict):
+                                return dict(reference), False
+                            if record["expires_at"] > _now():
+                                raise ConflictAppError(
+                                    "Request with this idempotency key is in progress.",
+                                    details=[{"field": "Idempotency-Key", "type": "processing"}],
+                                )
+                            await session.delete(existing)
+                            await session.flush()
+
+                        now = _now()
+                        idem_record = IdempotencyRecord(
+                            user_id=uid, operation_scope=operation_scope,
+                            idempotency_key=idempotency_key, request_hash=request_hash,
+                            status="processing", expires_at=now + _IDEMPOTENCY_TTL,
+                        )
+                        session.add(idem_record)
+                        await session.flush()
+
+                        cid = _uid(conversation_id) if conversation_id else _uuid()
+                        conversation = await session.get(Conversation, cid)
+                        if conversation is not None and str(conversation.user_id) != str(uid):
+                            raise NotFoundAppError("Conversation not found.")
+                        if conversation is None:
+                            conversation = Conversation(
+                                id=cid, user_id=uid,
+                                device_id=_uid(device_id) if device_id else None,
+                            )
+                            session.add(conversation)
+                            await session.flush()
+
+                        seq = (await session.execute(
+                            select(func.max(ConversationMessage.sequence_no)).where(
+                                ConversationMessage.conversation_id == conversation.id)
+                        )).scalar_one_or_none() or 0
+                        message = ConversationMessage(
+                            user_id=uid, conversation_id=conversation.id,
+                            sequence_no=int(seq) + 1, role="user", content=user_text,
+                            content_type="structured",
+                            structured_content={"client_message_id": idempotency_key},
+                        )
+                        session.add(message)
+                        conversation.last_message_at = now
+                        await session.flush()
+
+                        run = AgentRun(
+                            user_id=uid, conversation_id=conversation.id,
+                            trigger_message_id=message.id,
+                            device_id=_uid(device_id) if device_id else None,
+                            status="queued", prompt_version=prompt_version,
+                            provider_name=provider_name, model_name=model_name,
+                        )
+                        session.add(run)
+                        await session.flush()
+
+                        session.add(AgentRunEvent(
+                            user_id=uid, run_id=run.id, sequence_no=1,
+                            event_type="run.accepted", payload={"status": "queued"},
+                        ))
+                        session.add(OutboxEvent(
+                            user_id=uid, aggregate_type="agent_run", aggregate_id=run.id,
+                            event_type="run.accepted",
+                            payload={
+                                "run_id": str(run.id),
+                                "conversation_id": str(conversation.id),
+                                "user_message_id": str(message.id),
+                                "status": "queued",
+                                "event_type": "run.accepted",
+                            },
+                            status="pending", attempts=0,
+                        ))
+                        run_dict = _dict(run)
+                        accepted = self._accepted_reference(
+                            run=run_dict, user_message_id=str(message.id))
+                        await session.flush()
+                        idem_record.status = "completed"
+                        idem_record.response_reference = accepted
+                        await session.commit()
+                        return accepted, True
+                    except Exception:
+                        await session.rollback()
+                        raise
+            except IntegrityError as exc:
+                last_error = exc
+                record = await self._load_idempotency_record(
+                    user_id=user_id, operation_scope=operation_scope,
+                    idempotency_key=idempotency_key,
+                )
+                if record is not None:
+                    return self._replay_record(record, request_hash)
+                await asyncio.sleep(0.01 * (attempt + 1))
+            except OperationalError as exc:
+                last_error = exc
+                if "locked" not in str(exc).lower() or attempt == 7:
+                    raise
+                await asyncio.sleep(0.01 * (attempt + 1))
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("accept_run: idempotency contention")
 
     async def get_run(self, run_id: str, *, user_id: str | None = None) -> dict | None:
         async with self._factory() as session:

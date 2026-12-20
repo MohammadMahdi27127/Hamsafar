@@ -134,9 +134,15 @@ paths:
   /agent/runs:
     post:
       tags: [Agent]
-      x-idempotency: REQUIRED Idempotency-Key; client_message_id dedupes user message
-      x-transaction: user message + run + outbox in one transaction
+      x-idempotency: REQUIRED Idempotency-Key header, scoped per authenticated user and operation; legacy client_message_id remains accepted when the header is absent and must match when both are supplied
+      x-transaction: user message + agent_runs row + idempotency_records row + agent_run_events run.accepted + outbox_events run.accepted in one transaction
       summary: Submit user message and start run (202; AI processing async)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 160 }
+          description: Canonical idempotency key for the logical run request. Replaying the same user + key + request fingerprint returns the original accepted result without a new run or provider call; same key with a different fingerprint returns 409 IDEMPOTENCY_KEY_REUSED. For compatibility, server also accepts legacy body client_message_id when this header is omitted; supplying both requires equality (mismatch 422) and supplying neither is 422.
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RunCreateRequest' } } } }
       responses:
         '202': { description: Run accepted, content: { application/json: { schema: { $ref: '#/components/schemas/RunAccepted' } } } }
@@ -652,10 +658,15 @@ components:
       properties: { items: { type: array, items: { $ref: '#/components/schemas/Message' } }, next_cursor: { type: ["string", "null"] } }
     RunCreateRequest:
       type: object
-      required: [client_message_id, message]
+      required: [message]
       properties:
         conversation_id: { type: ["string", "null"], format: uuid }
-        client_message_id: { $ref: '#/components/schemas/Uuid' }
+        client_message_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+          deprecated: true
+          description: Legacy alias for the Idempotency-Key header; accepted when the header is omitted, must match when both are supplied.
         message:
           type: object
           required: [type, text]

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import timedelta
 
 from app.agent.confirmation_service import ConfirmationManager
@@ -82,38 +83,27 @@ class CentralAgent:
         self._cancel_events: dict[str, asyncio.Event] = {}
 
     # -- creation ------------------------------------------------------------
+    async def accept_run(self, *, user_id: str, user_text: str, device_id: str | None = None,
+                         conversation_id: str | None = None, client_message_id: str | None = None,
+                         idempotency_key: str | None = None,
+                         prompt_version: str | None = None) -> tuple[dict, bool]:
+        """Durably accept a run or replay the original accepted response."""
+        await self._repo.ensure_user(user_id)
+        key = idempotency_key or client_message_id or str(uuid.uuid4())
+        return await self._repo.accept_run(
+            user_id=user_id, user_text=user_text, idempotency_key=key,
+            conversation_id=conversation_id, device_id=device_id,
+            prompt_version=prompt_version, provider_name=self._gateway.provider_name)
+
     async def start_run(self, *, user_id: str, user_text: str, device_id: str | None = None,
                         conversation_id: str | None = None, client_message_id: str | None = None,
+                        idempotency_key: str | None = None,
                         prompt_version: str | None = None) -> dict:
-        await self._repo.ensure_user(user_id)
-        if client_message_id:
-            existing = await self._repo.get_run_by_client_key(
-                user_id=user_id, client_message_id=client_message_id)
-            if existing is not None:
-                trigger_id = str(existing.get("trigger_message_id") or "")
-                trigger = (await self._repo.get_message(user_id=user_id, message_id=trigger_id)
-                           if trigger_id else None)
-                if trigger is not None:
-                    same_conversation = conversation_id is None or str(existing["conversation_id"]) == str(conversation_id)
-                    same_prompt = prompt_version is None or existing.get("prompt_version") == prompt_version
-                    if trigger.get("content") != user_text or not same_conversation or not same_prompt:
-                        raise ConflictAppError(
-                            "Idempotency key was reused with a different request.",
-                            code="IDEMPOTENCY_KEY_REUSED")
-                return existing  # idempotent replay: same client key, same payload
-        conversation = await self._conversations.ensure_conversation(
-            user_id=user_id, conversation_id=conversation_id, device_id=device_id)
-        structured = {"client_message_id": client_message_id} if client_message_id else None
-        trigger = await self._conversations.append_message(
-            user_id=user_id, conversation_id=conversation["id"], role="user",
-            content=user_text, structured_content=structured)
-        run = await self._repo.create_run(
-            user_id=user_id, conversation_id=conversation["id"],
-            trigger_message_id=trigger["id"], device_id=device_id,
-            prompt_version=prompt_version, provider_name=self._gateway.provider_name)
-        await self._emit(run, "run.accepted", {"status": run["status"]})
-        await self._repo.cas_run_status(run["id"], expected={"queued"}, new_status="queued")  # touch updated_at
-        return await self._must_get_run(run["id"], user_id)
+        run, _ = await self.accept_run(
+            user_id=user_id, user_text=user_text, device_id=device_id,
+            conversation_id=conversation_id, client_message_id=client_message_id,
+            idempotency_key=idempotency_key, prompt_version=prompt_version)
+        return run
 
     # -- main drive loop -------------------------------------------------------
     async def execute(self, run_id: str, *, user_id: str,

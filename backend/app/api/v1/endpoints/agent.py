@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.agent.run_state import is_terminal
 from app.agent.tool_registry import ToolResultEnvelope
 from app.api.v1.deps import get_agent_components
-from app.core.errors import AppError, NotFoundAppError
+from app.core.errors import AppError, NotFoundAppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 
 logger = logging.getLogger(__name__)
@@ -122,17 +122,52 @@ def _sse_frame(event: dict) -> str:
     )
 
 
+def _resolve_idempotency_key(header_value: str | None, body_value: str | None) -> str:
+    """Resolve canonical header and legacy body keys without echo in errors."""
+    header = header_value.strip() if header_value is not None else None
+    body = body_value.strip() if body_value is not None else None
+    if header_value is not None and not header:
+        raise ValidationAppError(
+            "Idempotency-Key must not be blank.",
+            details=[{"field": "Idempotency-Key", "type": "blank"}],
+        )
+    if body_value is not None and not body:
+        raise ValidationAppError(
+            "client_message_id must not be blank.",
+            details=[{"field": "client_message_id", "type": "blank"}],
+        )
+    if header is not None and body is not None and header != body:
+        raise ValidationAppError(
+            "Idempotency-Key and client_message_id must match when both are supplied.",
+            details=[{"field": "Idempotency-Key", "type": "mismatch"}],
+        )
+    key = header if header is not None else body
+    if key is None:
+        raise ValidationAppError(
+            "Idempotency-Key header is required (or legacy client_message_id).",
+            details=[{"field": "Idempotency-Key", "type": "missing"}],
+        )
+    if len(key) > 160:
+        raise ValidationAppError(
+            "Idempotency key must be at most 160 characters.",
+            details=[{"field": "Idempotency-Key", "type": "max_length"}],
+        )
+    return key
+
+
 @router.post("/runs", status_code=202)
 async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
+                     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
                      identity=Depends(require_authenticated_identity),
                      components=Depends(get_agent_components)):
     orchestrator = components["orchestrator"]
     user_id = _user_id(identity)
-    run = await orchestrator.start_run(
+    idempotency_key = _resolve_idempotency_key(idempotency_key_header, body.client_message_id)
+    run, created = await orchestrator.accept_run(
         user_id=user_id, user_text=body.message_text,
         device_id=_device_id(identity) or (str(body.device_id) if body.device_id else None),
         conversation_id=str(body.conversation_id) if body.conversation_id else None,
-        client_message_id=body.client_message_id,
+        idempotency_key=idempotency_key,
         prompt_version=body.prompt_version)
     permissions = _permissions(identity)
 
@@ -142,7 +177,8 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
         except Exception:  # background failures must not kill the request cycle
             logger.exception("agent_run_background_failed run=%s", run["id"])
 
-    background_tasks.add_task(_execute)
+    if created:
+        background_tasks.add_task(_execute)
     accepted = {k: _jsonable(run.get(k)) for k in ("id", "user_id", "conversation_id", "device_id", "status", "created_at")}
     accepted.update({
         "run_id": accepted["id"],

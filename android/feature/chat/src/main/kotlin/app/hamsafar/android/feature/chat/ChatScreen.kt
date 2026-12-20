@@ -226,6 +226,7 @@ fun ChatScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val snackbarState   = remember { SnackbarHostState() }
     var sendJob by remember { mutableStateOf<Job?>(null) }
+    var lastRequestClientMessageId by remember { mutableStateOf<String?>(null) }
     var scrollSignal by remember { mutableIntStateOf(0) }
     var conversationId by remember { mutableStateOf(initialConversationId) }
     var isLoadingHistory by remember { mutableStateOf(initialConversationId != null) }
@@ -376,7 +377,12 @@ fun ChatScreen(
     }
 
     // ── Streaming logic ────────────────────────────────────────────────────────
-    suspend fun doStream(history: List<ChatProviderMessage>, assistantId: String, conversationId: String?) {
+    suspend fun doStream(
+        history: List<ChatProviderMessage>,
+        assistantId: String,
+        conversationId: String?,
+        clientMessageId: String? = null,
+    ) {
         val repo = chatRepository ?: return
         var failMsg: String? = null
         val buffer = ChatStreamBuffer()
@@ -393,7 +399,7 @@ fun ChatScreen(
                     }
                 }
                 try {
-                    repo.streamConversation(history, conversationId).collect { event ->
+                    repo.streamConversation(history, conversationId, clientMessageId).collect { event ->
                         when (event) {
                             is ChatRepository.Event.Delta -> buffer.append(event.text)
                             ChatRepository.Event.Done -> Unit
@@ -453,6 +459,7 @@ fun ChatScreen(
         val conversationStore = conversationRepository
         val outgoingAttachments = if (includeAttachments) state.attachments else emptyList()
         val uid = presetUserId ?: UUID.randomUUID().toString()
+        lastRequestClientMessageId = uid
         val now = presetTimestamp ?: System.currentTimeMillis()
         val isNewConversation = conversationId == null
         val cid = conversationId ?: UUID.randomUUID().toString()
@@ -504,11 +511,15 @@ fun ChatScreen(
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
         onSent?.invoke(aid)
-        sendJob = scope.launch { doStream(history, aid, cid) }
+        sendJob = scope.launch { doStream(history, aid, cid, uid) }
         return aid
     }
 
-    fun startSend(isRetry: Boolean = false) {
+    fun lastStableRetryClientMessageId(): String? =
+        lastRequestClientMessageId
+            ?: (state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User)?.id
+
+    fun startSend(isRetry: Boolean = false, clientMessageId: String? = null) {
         if (state.isSending) return
         if (!isRetry) {
             sendUserText(state.inputText, includeAttachments = true)
@@ -522,10 +533,12 @@ fun ChatScreen(
         }
         if (history.none { it.role == ChatRole.USER }) return
         keyboardController?.hide()
+        val requestKey = clientMessageId ?: UUID.randomUUID().toString()
+        lastRequestClientMessageId = requestKey
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state.copy(isSending = true, errorMessage = null), aid, System.currentTimeMillis())
         scrollSignal++
-        sendJob = scope.launch { doStream(history, aid, conversationId) }
+        sendJob = scope.launch { doStream(history, aid, conversationId, requestKey) }
     }
 
     fun submitQuestionAnswer(
@@ -983,7 +996,9 @@ fun ChatScreen(
                 ) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(state.errorMessage.orEmpty(), Modifier.weight(1f), color = MaterialTheme.colorScheme.onErrorContainer, fontSize = 13.sp)
-                        if (chatRepository != null) TextButton(onClick = { startSend(true) }) { Text("تلاش دوباره") }
+                        if (chatRepository != null) TextButton(onClick = {
+                            startSend(true, clientMessageId = lastStableRetryClientMessageId())
+                        }) { Text("تلاش دوباره") }
                     }
                 }
             }

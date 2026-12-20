@@ -177,6 +177,35 @@ class ChatRepositoryTest {
     }
 
     @Test
+    fun `streamConversation forwards a stable client message id`() = runBlocking {
+        val seen = mutableListOf<String?>()
+        val provider = FakeProvider(
+            streamFactory = { request ->
+                seen += request.clientMessageId
+                flowOf(ChatStreamEvent.Done)
+            },
+        )
+        val repository = ChatRepository(provider)
+        repository.streamConversation(userMessages, "conv-1", "message-1").toList()
+        repository.streamConversation(userMessages, "conv-1", "message-1").toList()
+        assertEquals(listOf("message-1", "message-1"), seen)
+    }
+
+    @Test
+    fun `streamConversation generates a client message id when none is supplied`() = runBlocking {
+        val seen = mutableListOf<String?>()
+        val provider = FakeProvider(
+            streamFactory = { request ->
+                seen += request.clientMessageId
+                flowOf(ChatStreamEvent.Done)
+            },
+        )
+        ChatRepository(provider).streamConversation(userMessages).toList()
+        assertEquals(1, seen.size)
+        assertTrue(!seen.single().isNullOrBlank())
+    }
+
+    @Test
     fun `toProviderMessages maps roles and drops blank assistant placeholders`() {
         val messages = listOf(
             ChatMessage.System("sys", 1L),

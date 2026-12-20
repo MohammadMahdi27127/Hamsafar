@@ -35,6 +35,7 @@ class ChatRepository(
     fun streamConversation(
         messages: List<ChatProviderMessage>,
         conversationId: String? = null,
+        clientMessageId: String? = null,
     ): Flow<Event> = flow {
         if (messages.none { it.role == ChatRole.USER }) {
             emit(Event.Failed("No user message to send.", retryable = false))
@@ -43,7 +44,7 @@ class ChatRepository(
         val request = ChatCompletionRequest(
             messages = messages,
             conversationId = conversationId,
-            clientMessageId = UUID.randomUUID().toString(),
+            clientMessageId = clientMessageId ?: UUID.randomUUID().toString(),
         )
         var sawDelta = false
         provider.stream(request).collect { event ->

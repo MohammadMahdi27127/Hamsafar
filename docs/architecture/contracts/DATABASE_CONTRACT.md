@@ -57,7 +57,7 @@ Scanner/storage/sync/ops: `scanner_reports`, `scanner_findings`, `storage_quotas
 
 ## 6. Transaction boundaries (atomic units)
 
-1. Create run: user message + `agent_runs` row + outbox event, one transaction; responds `202`.
+1. Create run: user message + `agent_runs` row + user-scoped `idempotency_records` row + `run.accepted` event/outbox row, one transaction; replay returns the recorded accepted response; responds `202`.
 2. Approve proposal: create Task(s) + Reminder(s) + mark proposal approved, one transaction; any failure rolls back all (ARCH-CONFLICT-04).
 3. Idempotency record + domain mutation + response reference, one transaction (key locked before execution).
 4. Sync push: apply operation + write `sync_changes` + bump `version` + record `sync_operations` status, one transaction per operation (batch may partially succeed per-operation).

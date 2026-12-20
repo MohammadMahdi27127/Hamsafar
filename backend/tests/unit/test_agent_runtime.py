@@ -607,7 +607,11 @@ def test_api_run_events_sse(tmp_path):
     app.dependency_overrides[require_authenticated_identity] = identity
     try:
         with TestClient(app) as client:
-            created = client.post("/api/v1/agent/runs", json={"message": "hello api"})
+            created = client.post(
+                "/api/v1/agent/runs",
+                json={"message": "hello api"},
+                headers={"Idempotency-Key": "sse-run-1"},
+            )
             assert created.status_code == 202, created.text
             run_id = created.json()["id"]
             fetched = client.get(f"/api/v1/agent/runs/{run_id}")

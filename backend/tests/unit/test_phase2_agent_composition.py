@@ -112,6 +112,7 @@ def test_lifespan_composes_agent_and_conversation_api(tmp_path, monkeypatch):
             foreign_run = client.post("/api/v1/agent/runs", json={
                 "message": "steal",
                 "conversation_id": conversation_id,
+                "client_message_id": str(uuid.uuid4()),
             })
             assert foreign_run.status_code == 404
     finally:
@@ -217,7 +218,11 @@ def test_agent_run_rejects_blank_messages(message, tmp_path):
     app.dependency_overrides[require_authenticated_identity] = lambda: {"user_id": str(uuid.uuid4())}
     try:
         with TestClient(app) as client:
-            response = client.post("/api/v1/agent/runs", json={"message": message})
+            response = client.post(
+                "/api/v1/agent/runs",
+                json={"message": message},
+                headers={"Idempotency-Key": str(uuid.uuid4())},
+            )
             assert response.status_code == 422
     finally:
         asyncio.run(engine.dispose())
