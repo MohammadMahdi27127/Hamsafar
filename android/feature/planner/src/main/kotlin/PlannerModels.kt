@@ -141,6 +141,35 @@ data class PlanningProposal(
 )
 
 /** A server-reported sync conflict awaiting a user decision (never auto-overwritten). */
+data class RecurrenceException(
+    val occurrenceId: String,
+    val startsAtEpochMs: Long,
+    val action: String,
+    val newStartAtEpochMs: Long? = null,
+    val newDueAtEpochMs: Long? = null,
+)
+
+data class RecurrenceRule(
+    val id: String,
+    val taskId: String,
+    val rrule: String,
+    val timezone: String,
+    val startsAtEpochMs: Long,
+    val endsAtEpochMs: Long? = null,
+    val exceptions: List<RecurrenceException> = emptyList(),
+    val version: Long = 1L,
+)
+
+data class RecurrenceOccurrence(
+    val occurrenceId: String,
+    val taskId: String,
+    val startsAtEpochMs: Long,
+    val endsAtEpochMs: Long,
+    val timezone: String,
+    val status: String,
+    val allDay: Boolean = false,
+)
+
 data class PlannerConflict(
     val id: String,
     val entityType: String,

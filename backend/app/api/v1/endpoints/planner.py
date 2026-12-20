@@ -234,6 +234,62 @@ async def delete_reminder(reminder_id: str, expected_version: int = Query(...),
     return Response(status_code=204)
 
 
+# -- recurrence --------------------------------------------------------------
+
+@router.post("/tasks/{task_id}/recurrence", status_code=201)
+async def create_recurrence(task_id: str, body: dict = Body(...),
+                            idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+                            identity=Depends(require_authenticated_identity),
+                            service=Depends(get_planner_service)):
+    key = _require_key(idempotency_key)
+    user_id = _user_id(identity)
+
+    async def producer(session):
+        return 201, await service.create_recurrence(user_id, task_id, body)
+
+    _, result = await service.run_idempotent(
+        user_id, scope=f"planner.recurrence.create:{task_id}", key=key,
+        request_obj=body, producer=producer)
+    return result
+
+
+@router.get("/tasks/{task_id}/recurrence")
+async def get_recurrence(task_id: str,
+                         identity=Depends(require_authenticated_identity),
+                         service=Depends(get_planner_service)):
+    return await service.get_recurrence(_user_id(identity), task_id)
+
+
+@router.patch("/tasks/{task_id}/recurrence")
+async def update_recurrence(task_id: str, body: dict = Body(...),
+                            identity=Depends(require_authenticated_identity),
+                            service=Depends(get_planner_service)):
+    expected = _expected_version(body)
+    return await service.update_recurrence(
+        _user_id(identity), task_id, body, expected_version=expected)
+
+
+@router.delete("/tasks/{task_id}/recurrence", status_code=204)
+async def delete_recurrence(task_id: str, expected_version: int = Query(...),
+                            identity=Depends(require_authenticated_identity),
+                            service=Depends(get_planner_service)):
+    await service.delete_recurrence(_user_id(identity), task_id,
+                                    expected_version=expected_version)
+    return Response(status_code=204)
+
+
+@router.get("/tasks/{task_id}/recurrence/occurrences")
+async def recurrence_occurrences(task_id: str,
+                                 from_: datetime = Query(alias="from"),
+                                 to: datetime = Query(...),
+                                 include_cancelled: bool = Query(default=True),
+                                 identity=Depends(require_authenticated_identity),
+                                 service=Depends(get_planner_service)):
+    return await service.occurrences(
+        _user_id(identity), task_id, from_, to,
+        include_cancelled=include_cancelled)
+
+
 # -- read models ---------------------------------------------------------------
 
 @router.get("/agenda")

@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.compose)
 }
 
 android {
@@ -29,5 +30,12 @@ dependencies {
     // Dispatchers/Mutex in the Room/in-memory stores. Test-only junit for
     // the JVM repository/wire-time tests.
     implementation(libs.kotlinx.coroutines.android)
+    // Compose UI
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    // Design system tokens and theming
+    implementation(project(":core:designsystem"))
     testImplementation(libs.junit)
 }

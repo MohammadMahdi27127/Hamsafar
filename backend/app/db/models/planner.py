@@ -4,9 +4,9 @@ Canonical §47/DATA_DICTIONARY shapes:
 planning_proposals, planning_proposal_items, tasks, task_reminders,
 sync_operations, sync_changes, sync_conflicts, idempotency_records.
 
-task_recurrence_rules is intentionally NOT modelled here: recurrence
-expansion/DST generation is TBD (B-11); proposal payloads remain opaque
-JSON so a future rule column needs no contract change.
+task_recurrence_rules is modelled in task_recurrence_rules.py; its
+RFC 5545 subset validation and wall-clock expansion live in
+domains/planner/recurrence.py (B-11 safe documented defaults).
 
 Schema is owned by Alembic (migrations/versions/0001_initial_schema.py
 is the baseline for ALL models incl. Phase 4 agent tables, which had

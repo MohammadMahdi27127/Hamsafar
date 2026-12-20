@@ -1,14 +1,14 @@
-"""Planner domain service (Phase 5 MVP).
+﻿"""Planner domain service (Phase 5 MVP).
 
-One capability of the Central Agent — never a second agent. Owns:
-proposal lifecycle (draft/pending_approval → approved/rejected/
+One capability of the Central Agent â€” never a second agent. Owns:
+proposal lifecycle (draft/pending_approval â†’ approved/rejected/
 expired/cancelled), the atomic approval transaction (proposal CAS +
 Task/Reminder materialization + sync_changes in ONE transaction),
 Task/Reminder CRUD with version-checked mutations, and the generic
 idempotency-record wrapper for header-keyed POSTs.
 
 Holds respected: ARCH-CONFLICT-12 (clarification continuation is not
-invented — ``needs_clarification`` items simply block approval until
+invented â€” ``needs_clarification`` items simply block approval until
 the user revises) and ARCH-CONFLICT-14 (no conversation version).
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ from app.core.errors import (
     PreconditionFailedError,
     ValidationAppError,
 )
+from app.db.models.task_recurrence_rules import TaskRecurrenceRule
 from app.db.models.planner import (
     IdempotencyRecord,
     PlanningProposal,
@@ -40,6 +41,9 @@ from app.db.models.planner import (
 from app.domains.planner import repository as repo
 from app.domains.planner.payloads import PAYLOAD_SCHEMA_VERSION, validate_item_payload
 from app.domains.planner.timeutil import require_timezone, to_wire
+from app.domains.planner.recurrence import (
+    expand_rule, normalize_exceptions, normalize_rule_data, parse_rrule, rule_wire,
+)
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
@@ -766,6 +770,224 @@ class PlannerService:
             await session.commit()
             return None
 
+    # -- recurrence ----------------------------------------------------------
+
+    async def _recurrence_or_404(self, session, user_id, task_id) -> TaskRecurrenceRule:
+        result = await session.execute(select(TaskRecurrenceRule).where(
+            TaskRecurrenceRule.user_id == _uid(user_id),
+            TaskRecurrenceRule.task_id == _uid(task_id),
+        ).execution_options(populate_existing=True))
+        rule = result.scalar_one_or_none()
+        if rule is None:
+            raise NotFoundAppError("Recurrence rule not found.")
+        return rule
+
+    def _recurrence_wire(self, rule: TaskRecurrenceRule) -> dict:
+        parsed = parse_rrule(rule.rrule, rule.timezone)
+        return {
+            "id": str(rule.id), "task_id": str(rule.task_id),
+            "rrule": parsed.canonical, "timezone": rule.timezone,
+            "starts_at": to_wire(rule.starts_at), "ends_at": to_wire(rule.ends_at),
+            "exceptions": list(rule.exceptions or []),
+            "version": int(getattr(rule, "version", 1) or 1),
+            "created_at": to_wire(rule.created_at), "updated_at": to_wire(rule.updated_at),
+        }
+
+    async def create_recurrence(self, user_id, task_id, data: dict) -> dict:
+        async with self._factory() as session:
+            task = await repo.get_task(session, user_id, task_id)
+            if task is None:
+                raise NotFoundAppError("Task not found.")
+            if task.status in ("cancelled", "archived"):
+                raise ConflictAppError("Cannot add recurrence to a cancelled/archived task.")
+            existing = (await session.execute(select(TaskRecurrenceRule).where(
+                TaskRecurrenceRule.user_id == _uid(user_id),
+                TaskRecurrenceRule.task_id == _uid(task_id)))).scalar_one_or_none()
+            if existing is not None:
+                raise ConflictAppError("Task already has a recurrence rule.",
+                                       code="RECURRENCE_ALREADY_EXISTS")
+            timezone_name = require_timezone(data.get("timezone") or task.timezone)
+            if data.get("starts_at") is None:
+                data = {**data, "starts_at": task.start_at or task.due_at}
+            normalized = normalize_rule_data(data, timezone_name)
+            rule_id = uuid.uuid4()
+            rule = TaskRecurrenceRule(
+                id=rule_id, user_id=_uid(user_id), task_id=_uid(task_id),
+                rrule=normalized["rrule"], timezone=timezone_name,
+                starts_at=normalized["starts_at"], ends_at=normalized["ends_at"],
+                exceptions=normalize_exceptions(rule_id, data.get("exceptions"), timezone_name),
+                version=1)
+            session.add(rule)
+            await session.flush()
+            body = self._recurrence_wire(rule)
+            await repo.append_change(session, user_id=user_id,
+                                     entity_type="task_recurrence_rule", entity_id=rule.id,
+                                     entity_version=rule.version, operation="upsert", payload=body)
+            await session.commit()
+            return body
+
+    async def get_recurrence(self, user_id, task_id) -> dict:
+        async with self._factory() as session:
+            task = await repo.get_task(session, user_id, task_id)
+            if task is None:
+                raise NotFoundAppError("Task not found.")
+            rule = await self._recurrence_or_404(session, user_id, task_id)
+            return self._recurrence_wire(rule)
+
+    async def update_recurrence(self, user_id, task_id, data: dict, *,
+                                expected_version: int) -> dict:
+        expected_version = _require_version(expected_version)
+        async with self._factory() as session:
+            task = await repo.get_task(session, user_id, task_id)
+            if task is None:
+                raise NotFoundAppError("Task not found.")
+            rule = await self._recurrence_or_404(session, user_id, task_id)
+            timezone_name = require_timezone(data.get("timezone", rule.timezone))
+            merged = {
+                "rrule": data.get("rrule", rule.rrule),
+                "starts_at": data.get("starts_at", rule.starts_at),
+                "ends_at": data.get("ends_at", rule.ends_at),
+            }
+            normalized = normalize_rule_data(merged, timezone_name)
+            exceptions = (normalize_exceptions(rule.id, data["exceptions"], timezone_name)
+                          if "exceptions" in data else list(rule.exceptions or []))
+            fields = {
+                "rrule": normalized["rrule"], "timezone": timezone_name,
+                "starts_at": normalized["starts_at"], "ends_at": normalized["ends_at"],
+                "exceptions": exceptions, "updated_at": _now(),
+            }
+            won = await repo.cas_entity_version(
+                session, TaskRecurrenceRule, user_id=user_id, entity_id=rule.id,
+                expected_version=expected_version, fields=fields)
+            if not won:
+                raise PreconditionFailedError("Recurrence version mismatch.",
+                                              details=[{"field": "expected_version", "type": "stale"}])
+            await session.refresh(rule)
+            body = self._recurrence_wire(rule)
+            await repo.append_change(session, user_id=user_id,
+                                     entity_type="task_recurrence_rule", entity_id=rule.id,
+                                     entity_version=rule.version, operation="upsert", payload=body)
+            await session.commit()
+            return body
+
+    async def delete_recurrence(self, user_id, task_id, *, expected_version: int) -> None:
+        expected_version = _require_version(expected_version)
+        async with self._factory() as session:
+            task = await repo.get_task(session, user_id, task_id)
+            if task is None:
+                raise NotFoundAppError("Task not found.")
+            rule = await self._recurrence_or_404(session, user_id, task_id)
+            if int(getattr(rule, "version", 1) or 1) != expected_version:
+                raise PreconditionFailedError("Recurrence version mismatch.",
+                                              details=[{"field": "expected_version", "type": "stale"}])
+            await session.delete(rule)
+            await repo.append_change(session, user_id=user_id,
+                                     entity_type="task_recurrence_rule", entity_id=rule.id,
+                                     entity_version=expected_version + 1,
+                                     operation="delete", payload=None)
+            await session.commit()
+            return None
+
+    def _expand_for_task(self, task: Task, rule: TaskRecurrenceRule,
+                         from_dt: datetime, to_dt: datetime, *,
+                         include_cancelled: bool = True) -> list[dict]:
+        duration = timedelta(0)
+        if task.start_at is not None and task.due_at is not None:
+            duration = max(timedelta(0), _aware_utc(task.due_at) - _aware_utc(task.start_at))
+        parsed = parse_rrule(rule.rrule, rule.timezone)
+        return expand_rule(
+            rule.id, task.id, parsed, rule.timezone, rule.starts_at, rule.ends_at,
+            list(rule.exceptions or []), from_dt, to_dt, duration=duration,
+            all_day=bool(task.all_day), include_cancelled=include_cancelled)
+
+    async def occurrences(self, user_id, task_id, from_dt: datetime, to_dt: datetime,
+                          *, include_cancelled: bool = True) -> dict:
+        from_dt = _parse_dt(from_dt)
+        to_dt = _parse_dt(to_dt)
+        if to_dt <= from_dt:
+            raise ValidationAppError("Window end must be after start.",
+                                     details=[{"field": "to", "type": "before_from"}])
+        if to_dt - from_dt > timedelta(days=3660):
+            raise ValidationAppError("Occurrence window is limited to 3660 days.",
+                                     details=[{"field": "to", "type": "range_too_large"}])
+        async with self._factory() as session:
+            task = await repo.get_task(session, user_id, task_id)
+            if task is None:
+                raise NotFoundAppError("Task not found.")
+            rule = await self._recurrence_or_404(session, user_id, task_id)
+            items = self._expand_for_task(task, rule, from_dt, to_dt,
+                                          include_cancelled=include_cancelled)
+            return {"task_id": str(task.id), "rule": self._recurrence_wire(rule),
+                    "from": to_wire(from_dt), "to": to_wire(to_dt), "items": items}
+
+    # -- read models for the Central Agent -----------------------------------
+
+    async def list_proposals(self, user_id, *, status: str | None = None,
+                             limit: int = 50) -> dict:
+        limit = max(1, min(int(limit or 50), 100))
+        async with self._factory() as session:
+            stmt = select(PlanningProposal).where(PlanningProposal.user_id == _uid(user_id))
+            if status:
+                stmt = stmt.where(PlanningProposal.status == status)
+            rows = list((await session.execute(
+                stmt.order_by(PlanningProposal.created_at.desc()).limit(limit))).scalars().all())
+            items = []
+            for proposal in rows:
+                await self._lazy_expire(session, proposal)
+                items.append(await self._proposal_result(session, user_id, proposal))
+            await session.commit()
+            return {"items": items, "count": len(items)}
+
+    async def availability(self, user_id, from_dt: datetime, to_dt: datetime) -> dict:
+        from_dt = _parse_dt(from_dt)
+        to_dt = _parse_dt(to_dt)
+        if to_dt <= from_dt:
+            raise ValidationAppError("Window end must be after start.",
+                                     details=[{"field": "to", "type": "before_from"}])
+        if to_dt - from_dt > timedelta(days=62):
+            raise ValidationAppError("Availability window is limited to 62 days.",
+                                     details=[{"field": "to", "type": "range_too_large"}])
+        agenda = await self.agenda(user_id, from_dt, to_dt)
+        busy: list[tuple[datetime, datetime]] = []
+        for task in agenda["tasks"]:
+            start = _parse(task.get("start_at") or task.get("due_at"))
+            end = _parse(task.get("due_at") or task.get("start_at"))
+            if start < to_dt and end > from_dt:
+                busy.append((max(start, from_dt), min(end, to_dt)))
+        for occ in agenda.get("occurrences", []):
+            if occ["status"] == "cancelled":
+                continue
+            start = _parse(occ["starts_at"])
+            end = _parse(occ["ends_at"])
+            if start < to_dt and end > from_dt:
+                busy.append((max(start, from_dt), min(end, to_dt)))
+        for reminder in agenda["reminders"]:
+            at = _parse(reminder["remind_at"])
+            if from_dt <= at < to_dt:
+                busy.append((at, min(at + timedelta(minutes=15), to_dt)))
+        busy.sort()
+        merged: list[list[datetime]] = []
+        for start, end in busy:
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        free: list[dict] = []
+        cursor = from_dt
+        for start, end in merged:
+            if start > cursor:
+                free.append({"from": to_wire(cursor), "to": to_wire(start)})
+            cursor = max(cursor, end)
+        if cursor < to_dt:
+            free.append({"from": to_wire(cursor), "to": to_wire(to_dt)})
+        return {
+            "from": to_wire(from_dt), "to": to_wire(to_dt),
+            "busy": [{"from": to_wire(s), "to": to_wire(e)} for s, e in merged],
+            "free": free,
+        }
+
     # -- agenda / suggestions -------------------------------------------------
 
     async def agenda(self, user_id, from_dt: datetime, to_dt: datetime) -> dict:
@@ -790,8 +1012,20 @@ class PlannerService:
                     TaskReminder.remind_at >= from_dt, TaskReminder.remind_at <= to_dt,
                     TaskReminder.status.in_(("scheduled", "delivered")),
                 ).order_by(TaskReminder.remind_at))).scalars().all())
+            rule_rows = list((await session.execute(
+                select(TaskRecurrenceRule).where(
+                    TaskRecurrenceRule.user_id == _uid(user_id),
+                ).order_by(TaskRecurrenceRule.created_at))).scalars().all())
+            occurrences: list[dict] = []
+            for rule in rule_rows:
+                task = await repo.get_task(session, user_id, rule.task_id)
+                if task is None or task.status in ("cancelled", "archived"):
+                    continue
+                occurrences.extend(self._expand_for_task(task, rule, from_dt, to_dt))
+            occurrences.sort(key=lambda o: (o["starts_at"], o["occurrence_id"]))
             return {"tasks": [task_wire(t) for t in task_rows],
-                    "reminders": [reminder_wire(r) for r in reminder_rows]}
+                    "reminders": [reminder_wire(r) for r in reminder_rows],
+                    "occurrences": occurrences}
 
     async def suggestions(self, user_id) -> dict:
         """PROVISIONAL read model (OPENAPI x-status): pending proposals
@@ -844,3 +1078,4 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
         return _parse_dt(datetime.fromisoformat(created_text)), uuid.UUID(id_text)
     except Exception:
         raise ValidationAppError("Invalid cursor.", details=[{"field": "cursor", "type": "malformed"}])
+

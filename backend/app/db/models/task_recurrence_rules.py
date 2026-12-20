@@ -10,6 +10,7 @@ from typing import Optional
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
@@ -52,6 +53,7 @@ class TaskRecurrenceRule(Base):
     task_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     rrule: Mapped[str] = mapped_column(String(500), nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1, server_default=sa.text("1"))
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     exceptions: Mapped[list] = mapped_column(
@@ -64,7 +66,7 @@ class TaskRecurrenceRule(Base):
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
+        DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)"), onupdate=lambda: datetime.now(timezone.utc)
     )
 
 __all__ = ["TaskRecurrenceRule"]

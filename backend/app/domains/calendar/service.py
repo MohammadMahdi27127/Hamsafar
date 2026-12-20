@@ -1,6 +1,6 @@
-"""Google Calendar service (Phase 6): OAuth, token custody, two-way sync.
+﻿"""Google Calendar service (Phase 6): OAuth, token custody, two-way sync.
 
-Mandatory rules implemented here (Phase 6 brief + canonical §40
+Mandatory rules implemented here (Phase 6 brief + canonical Â§40
 transaction boundaries):
 
 - Connecting never by itself grants write: the initial authorize URL
@@ -11,7 +11,7 @@ transaction boundaries):
 - Google API calls happen OUTSIDE database transactions. Every sync
   phase is: short DB read/claim transaction -> provider calls ->
   short DB write transaction with the idempotent result (canonical
-  "Calendar sync" row, architecture §40).
+  "Calendar sync" row, architecture Â§40).
 - An unapproved Proposal is never touched: only persisted Tasks
   (which exist only after approval or manual creation) are pushed,
   and tombstoned/completed/cancelled tasks are never pushed.
@@ -28,7 +28,7 @@ transaction boundaries):
 
 Provider configuration (client id/secret/redirect URI) is
 environment-only (B-06); without it every entry point fails closed
-with 503 — no fake connection is ever created.
+with 503 â€” no fake connection is ever created.
 """
 from __future__ import annotations
 
@@ -53,6 +53,8 @@ from app.core.errors import (
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.models.calendar import CalendarConnection, CalendarSyncRecord, CalendarSyncState
 from app.db.models.planner import IdempotencyRecord, Task
+from app.db.models.task_recurrence_rules import TaskRecurrenceRule
+from app.domains.planner.recurrence import parse_rrule
 from app.domains.calendar import repository as repo
 from app.domains.planner.repository import append_change, get_task
 from app.domains.planner.timeutil import require_timezone
@@ -145,7 +147,7 @@ def _event_fields(event: dict) -> dict | None:
     }
 
 
-def _event_body(task: Task) -> dict:
+def _event_body(task: Task, rrule: str | None = None) -> dict:
     start_at = task.start_at or task.due_at
     due_at = task.due_at or task.start_at
     body: dict = {
@@ -163,6 +165,8 @@ def _event_body(task: Task) -> dict:
     else:
         body["start"] = {"dateTime": start_at.isoformat(), "timeZone": task.timezone}
         body["end"] = {"dateTime": due_at.isoformat(), "timeZone": task.timezone}
+    if rrule:
+        body["recurrence"] = [f"RRULE:{rrule.removeprefix('RRULE:')}"]
     return body
 
 
@@ -250,7 +254,7 @@ class CalendarService:
     def _decode_state(self, user_id, state: str) -> dict:
         """AES-GCM integrity is the signature: any tampering, expiry, or
         user mismatch fails closed. (Stateless by design: Google codes
-        are single-use, and replays cannot create a second connection —
+        are single-use, and replays cannot create a second connection â€”
         complete_oauth upserts by provider account.)"""
         try:
             raw = base64.urlsafe_b64decode(state + "=" * (-len(state) % 4))
@@ -320,7 +324,7 @@ class CalendarService:
     async def enable_write(self, user_id, connection_id) -> dict:
         """Explicit user opt-in: issues a reauthorization URL asking for
         the write scope. ``write_enabled`` flips only when Google grants
-        it in the callback — starting the flow grants nothing."""
+        it in the callback â€” starting the flow grants nothing."""
         async with self._factory() as session:
             conn = await repo.get_connection(session, user_id, connection_id)
             if conn is None:
@@ -631,6 +635,45 @@ class CalendarService:
             state.last_error_code = None
             await session.commit()
 
+    async def _apply_inbound_recurrence(self, session, user_id, task, event,
+                                        record, summary: dict) -> None:
+        raw_list = event.get("recurrence") or []
+        if not isinstance(raw_list, list) or not raw_list:
+            return
+        raw = next((str(r) for r in raw_list if str(r).upper().startswith(("RRULE:", "FREQ="))), None)
+        if raw is None:
+            return
+        try:
+            parsed = parse_rrule(raw, task.timezone)
+        except ValidationAppError:
+            record.error_code = "unsupported_recurrence"
+            summary["recurrence_unsupported"] = summary.get("recurrence_unsupported", 0) + 1
+            return
+        existing = (await session.execute(select(TaskRecurrenceRule).where(
+            TaskRecurrenceRule.user_id == _uid(user_id),
+            TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
+        if existing is not None:
+            try:
+                existing_parsed = parse_rrule(existing.rrule, existing.timezone)
+            except ValidationAppError:
+                existing_parsed = None
+            if existing_parsed is None or existing_parsed.canonical != parsed.canonical:
+                record.error_code = "recurrence_conflict"
+                summary["recurrence_conflicts"] = summary.get("recurrence_conflicts", 0) + 1
+            return
+        starts_at = task.start_at or task.due_at
+        if starts_at is None:
+            record.error_code = "unsupported_recurrence"
+            summary["recurrence_unsupported"] = summary.get("recurrence_unsupported", 0) + 1
+            return
+        rule = TaskRecurrenceRule(
+            user_id=_uid(user_id), task_id=task.id, rrule=parsed.canonical,
+            timezone=task.timezone, starts_at=starts_at, ends_at=None,
+            exceptions=[], version=1)
+        session.add(rule)
+        await session.flush()
+        summary["recurrence_created"] = summary.get("recurrence_created", 0) + 1
+
     async def _apply_inbound_event(self, session, user_id, conn, calendar_id,
                                    event: dict, summary: dict) -> None:
         remote_id = event.get("id")
@@ -690,6 +733,8 @@ class CalendarService:
                 record.direction = "from_google"
                 record.error_code = None
                 record.last_synced_at = _now()
+            await self._apply_inbound_recurrence(
+                session, user_id, task, event, record, summary)
             summary["inbound_created"] += 1
             return
 
@@ -736,17 +781,19 @@ class CalendarService:
                 record.direction = "bidirectional"
             record.error_code = None
             record.last_synced_at = _now()
+        await self._apply_inbound_recurrence(session, user_id, task, event, record, summary)
         summary["inbound_updated"] += 1
 
     # -- outbound sync ----------------------------------------------------------------
     async def _push_one(self, access: str, calendar_id: str, task: Task,
-                        record: CalendarSyncRecord | None) -> tuple[str, str | None]:
+                        record: CalendarSyncRecord | None,
+                        rrule: str | None = None) -> tuple[str, str | None]:
         """Provider calls for one task (outside any transaction).
         Returns (remote_event_id, new_etag). Duplicate-safe: before a
         create, an existing event carrying our task id in its private
         extended properties is adopted instead of duplicated."""
         client = self._client()
-        body = _event_body(task)
+        body = _event_body(task, rrule)
         if record is not None and record.remote_event_id:
             updated = await client.update_event(
                 access_token=access, calendar_id=calendar_id,
@@ -912,8 +959,12 @@ class CalendarService:
                         and record.local_version_at_sync == task.version):
                     summary["skipped_unchanged"] += 1
                     continue
-                work.append((task.id, task.start_at is None and task.due_at is None))
-        for task_id, unschedulable in work:
+                recurrence = (await session.execute(select(TaskRecurrenceRule).where(
+                    TaskRecurrenceRule.user_id == _uid(user_id),
+                    TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
+                work.append((task.id, task.start_at is None and task.due_at is None,
+                             recurrence.rrule if recurrence is not None else None))
+        for task_id, unschedulable, rrule in work:
             if unschedulable:
                 async with self._factory() as session:
                     record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
@@ -958,7 +1009,7 @@ class CalendarService:
             try:
                 remote_id, new_etag = await self._push_one(
                     access, calendar_id, task_snapshot,
-                    _RecordShim(remote_id=record_remote, etag=record_etag))
+                    _RecordShim(remote_id=record_remote, etag=record_etag), rrule=rrule)
             except GoogleApiError as exc:
                 async with self._factory() as session:
                     record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
@@ -1075,6 +1126,10 @@ class CalendarService:
                 if task is None:
                     raise NotFoundAppError("Linked task not found.")
                 task_snapshot = _task_ns(task)
+                rule = (await session.execute(select(TaskRecurrenceRule).where(
+                    TaskRecurrenceRule.user_id == _uid(user_id),
+                    TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
+                rrule = rule.rrule if rule is not None else None
             if remote_id:
                 # keep_local is an explicit user decision to win: push
                 # against the CURRENT remote ETag, not the stale one
@@ -1083,7 +1138,7 @@ class CalendarService:
                 etag = fresh.get("etag") or etag
             new_remote, new_etag = await self._push_one(
                 access, calendar_id, task_snapshot,
-                _RecordShim(remote_id=remote_id, etag=etag))
+                _RecordShim(remote_id=remote_id, etag=etag), rrule=rrule)
             async with self._factory() as session:
                 record = await repo.get_record(session, user_id, connection_id, rec_id)
                 record.remote_event_id = new_remote
@@ -1135,3 +1190,4 @@ class _RecordShim:
     def __init__(self, *, remote_id: str | None, etag: str | None):
         self.remote_event_id = remote_id
         self.provider_version = etag
+
