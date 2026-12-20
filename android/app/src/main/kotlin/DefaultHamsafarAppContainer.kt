@@ -13,8 +13,16 @@ import app.hamsafar.android.core.database.MIGRATION_6_7_CALENDAR_EVENTS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.ArvanChatCompletionProvider
 import app.hamsafar.android.core.network.ArvanDirectConfig
+import app.hamsafar.android.core.network.AuthenticatedApiTransport
 import app.hamsafar.android.core.network.ChatCompletionProvider
+import app.hamsafar.android.core.network.HamsafarApiTransport
+import app.hamsafar.android.core.network.OkHttpHamsafarApiTransport
+import app.hamsafar.android.core.network.SessionManager
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
+import app.hamsafar.android.core.security.DeviceIdentityStore
+import app.hamsafar.android.core.security.KeystoreSecureTokenStore
+import app.hamsafar.android.core.security.SecureTokenStore
+import app.hamsafar.android.core.security.SharedPreferencesDeviceIdentityStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
@@ -47,17 +55,45 @@ import java.time.Instant
  * - [RoomScannerLocalStore] per account key — the production store.
  *   The application never uses `InMemoryScannerLocalStore`.
  * - Android framework collectors assembled per [ScannerCollectors].
- * - Transport/device identity are deliberately not fabricated: no
- *   backend base URL or device registration exists in the app yet
- *   (B-12/B-06 pending), so sync stays deferred (results remain in
- *   the durable Room outbox) until identity/config land. Scans
- *   themselves are fully operational offline.
+ * - Backend base URL comes from BuildConfig (local.properties) and is
+ *   never hardcoded here. When configured, [OkHttpHamsafarApiTransport]
+ *   is wrapped by [AuthenticatedApiTransport], which attaches the Bearer
+ *   token and performs the single-flight 401 refresh. The server device
+ *   id is supplied by the registered session; without a backend/session
+ *   the transport is null and features keep working locally with remote
+ *   operations reported as unavailable (nothing is sent unauthenticated).
+ * - Token material lives only in the Keystore-backed [SecureTokenStore];
+ *   installation/device ids live in [DeviceIdentityStore].
  */
 class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     private val appContext: Context = context.applicationContext
 
     override val clock: HamsafarClock = HamsafarClock { System.currentTimeMillis() }
+
+    private val backendBaseUrl: String = BuildConfig.BACKEND_BASE_URL.trim().trimEnd('/')
+
+    private val baseApiTransport: HamsafarApiTransport? =
+        if (backendBaseUrl.isBlank()) null else OkHttpHamsafarApiTransport(backendBaseUrl)
+
+    val secureTokenStore: SecureTokenStore = KeystoreSecureTokenStore(appContext)
+
+    val deviceIdentityStore: DeviceIdentityStore =
+        SharedPreferencesDeviceIdentityStore(appContext)
+
+    val sessionManager: SessionManager? = baseApiTransport?.let { transport ->
+        SessionManager(
+            baseTransport = transport,
+            tokenStore = secureTokenStore,
+            deviceIdentityStore = deviceIdentityStore,
+            devAuthEnabled = BuildConfig.BACKEND_DEV_AUTH_ENABLED,
+        )
+    }
+
+    /** Authenticated transport for feature repositories; null when no backend is configured. */
+    val apiTransport: HamsafarApiTransport? = sessionManager?.let { session ->
+        AuthenticatedApiTransport(baseApiTransport!!, session)
+    }
 
     /** Lazily built once; Room opens the file on first query. */
     val database: HamsafarDatabase by lazy {
@@ -91,8 +127,8 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             )
         },
         storeFactory = scannerStoreFactory,
-        transport = null,
-        deviceIdProvider = { null },
+        transport = apiTransport,
+        deviceIdProvider = { deviceIdentityStore.serverDeviceId() },
         clockIso = { Instant.now().toString() },
         clock = clock,
     )
@@ -100,22 +136,23 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     override val scannerController: ScannerController =
         ScannerController(scannerStoreFactory(scannerOwnerKey))
 
-    // Planner (Phase 2 integration): same production Room database, real
-    // Room store. Transport is null until B-12 (auth strategy + device
-    // registration) lands — per Phase 1 the repository then keeps local
-    // task operations fully usable and reports remote_unavailable for
-    // sync/proposal operations instead of pretending success. The
-    // deviceId below is only a local correlation stamp inside outbox
-    // rows (never transmitted while transport is null); it MUST be
-    // replaced with the registered device id when B-12 is implemented.
+    // Planner: same production Room database, real Room store. The
+    // authenticated transport is wired when a backend/session exists; the
+    // provider yields the server-registered device id once available and
+    // falls back to a local-only outbox stamp otherwise (never sent without
+    // an authenticated session).
     override val plannerStore: PlannerLocalStore = RoomPlannerLocalStore(database, clock)
+
+    private fun plannerDeviceId(): DeviceId =
+        DeviceId(deviceIdentityStore.serverDeviceId() ?: LOCAL_DEVICE_STAMP)
 
     override val plannerRepository: PlannerRepository = PlannerRepository(
         store = plannerStore,
-        transport = null,
+        transport = apiTransport,
         clock = clock,
-        deviceId = DeviceId(LOCAL_DEVICE_STAMP),
+        deviceId = plannerDeviceId(),
         idFactory = { java.util.UUID.randomUUID().toString() },
+        deviceIdProvider = { plannerDeviceId() },
     )
 
     override val plannerController: PlannerController =

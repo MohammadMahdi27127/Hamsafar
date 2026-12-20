@@ -47,6 +47,7 @@ class PlannerRepository(
     private val clock: HamsafarClock,
     private val deviceId: DeviceId,
     private val idFactory: () -> String = { UUID.randomUUID().toString() },
+    private val deviceIdProvider: () -> DeviceId = { deviceId },
 ) {
     private fun remoteUnavailable(action: String): AppError = AppError(
         code = "remote_unavailable",
@@ -65,7 +66,7 @@ class PlannerRepository(
     suspend fun createTask(draft: PlannerTask): AppResult<PlannerTask> {
         val operation = SyncOutboxOperation(
             operationId = idFactory(),
-            deviceId = deviceId,
+            deviceId = deviceIdProvider(),
             entityType = "task",
             entityId = draft.id,
             operation = "create",
@@ -91,14 +92,14 @@ class PlannerRepository(
                 null
             } else {
                 SyncOutboxOperation(
-                    operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                    operationId = idFactory(), deviceId = deviceIdProvider(), entityType = "task",
                     entityId = updated.id, operation = "create", baseVersion = null,
                     payload = taskWirePayload(updated),
                 )
             }
         } else {
             SyncOutboxOperation(
-                operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                operationId = idFactory(), deviceId = deviceIdProvider(), entityType = "task",
                 entityId = updated.id, operation = "update", baseVersion = existing.version,
                 payload = taskWirePayload(updated),
             )
@@ -133,7 +134,7 @@ class PlannerRepository(
             null
         } else {
             SyncOutboxOperation(
-                operationId = idFactory(), deviceId = deviceId, entityType = "task",
+                operationId = idFactory(), deviceId = deviceIdProvider(), entityType = "task",
                 entityId = taskId, operation = "delete", baseVersion = existing.version,
                 payload = emptyMap(),
             )
@@ -281,7 +282,7 @@ class PlannerRepository(
             AppError(code = "conflict_local_missing", message = "Local entity missing for force-push."),
         )
         val operation = SyncOutboxOperation(
-            operationId = idFactory(), deviceId = deviceId,
+            operationId = idFactory(), deviceId = deviceIdProvider(),
             entityType = conflict.entityType, entityId = conflict.entityId,
             operation = "update", baseVersion = conflict.serverVersion,
             payload = taskWirePayload(local),

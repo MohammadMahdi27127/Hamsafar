@@ -1,21 +1,22 @@
-"""Security foundation boundaries (no authentication flow implemented).
+"""Security boundary: server-derived authentication identity.
 
-Separation enforced by design (Architecture §4/§14):
-- Authentication (who the user is) — NOT implemented: the final token
-  strategy (JWT vs opaque, rotation, expiry) is unresolved (B-12). The
-  dependency below therefore FAILS CLOSED with 401 instead of trusting
-  any client-supplied value.
-- Authorization/ownership — must derive identity from a valid server-side
-  session in the identity phase, never from a client `user_id` field.
-- Policy enforcement — deterministic Policy Engine, independent of model
-  output (§62); not implemented in this foundation task.
-
-Secrets handling: read from environment only (Settings), never logged,
-never returned in error responses.
+- Authentication: Bearer access token only (never query string, never a
+  client-supplied ``user_id``). The token is validated by the identity
+  service against the server-side session (status/expiry/device) on every
+  request, so revocation is immediate.
+- Policy: provisional token policy (B-12 still BLOCKED) — see
+  ``app/domains/identity/tokens.py``. Missing/invalid credentials always
+  fail closed with the shared 401 error envelope.
+- Authorization/ownership stays in the domain services/repositories,
+  scoped by the authenticated ``user_id``.
+- Secrets are read from environment configuration only and never logged.
 """
+from __future__ import annotations
+
 from fastapi import Request
 
 from app.core.errors import UnauthenticatedError
+from app.domains.identity.provider import get_identity_service
 
 
 def reject_client_supplied_identity(payload_user_id: object = None) -> None:
@@ -25,9 +26,13 @@ def reject_client_supplied_identity(payload_user_id: object = None) -> None:
 
 
 async def require_authenticated_identity(request: Request):
-    """Fail-closed authentication boundary placeholder.
-
-    Replace in the Identity phase (C-10) once the token strategy is
-    approved. Until then every caller receives a safe 401 envelope.
-    """
-    raise UnauthenticatedError()
+    """Resolve the authenticated identity from a valid Bearer access token."""
+    header = request.headers.get("Authorization")
+    if not header:
+        raise UnauthenticatedError("Authentication required.")
+    scheme, _, token = header.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        raise UnauthenticatedError("Bearer access token required.")
+    service = get_identity_service(request)
+    return await service.authenticate_access_token(token)

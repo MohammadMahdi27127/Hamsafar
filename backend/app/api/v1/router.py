@@ -1,17 +1,22 @@
 """Versioned router aggregation.
 
-Phase 4 mounts the Agent Runtime router (C-02 paths). Planner, scanner,
-calendar, memory, storage and auth routers arrive in their own phases.
+Mounts the Phase 1 authentication/session + device registration routers,
+plus Agent, Planner, Scanner, Sync and Calendar routers. Memory, storage
+and other domains arrive in their own phases.
 """
 from fastapi import APIRouter
 
 from app.api.v1.endpoints.agent import router as agent_router
+from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.calendar import router as calendar_router
+from app.api.v1.endpoints.devices import router as devices_router
 from app.api.v1.endpoints.planner import router as planner_router
 from app.api.v1.endpoints.scanner import router as scanner_router
 from app.api.v1.endpoints.sync import router as sync_router
 
 api_v1_router = APIRouter()
+api_v1_router.include_router(auth_router)
+api_v1_router.include_router(devices_router)
 api_v1_router.include_router(agent_router)
 api_v1_router.include_router(planner_router)
 api_v1_router.include_router(scanner_router)

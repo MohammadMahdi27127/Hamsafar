@@ -41,11 +41,20 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
             except DatabaseNotConfiguredError:
                 runtime = None
         app.state.db_runtime = runtime
+        identity_service = None
         if runtime is None:
             logger.warning("database_not_configured readiness_will_report_503")
+        else:
+            from app.domains.identity.service import IdentityService
+
+            identity_service = IdentityService(runtime.session_factory, settings)
+            if settings.auth_key_ephemeral:
+                logger.warning("auth_signing_key_ephemeral process_local_tokens")
+        app.state.identity_service = identity_service
         try:
             yield
         finally:
+            app.state.identity_service = None
             if runtime is not None and db_runtime is None:
                 await runtime.dispose()
             app.state.db_runtime = None
@@ -56,6 +65,7 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
     app.include_router(api_v1_router, prefix="/api/v1")
     app.state.settings = settings
     app.state.db_runtime = db_runtime
+    app.state.identity_service = None
     # Phase 4 Central Agent bundle; None -> agent endpoints answer safe 503
     # (after the fail-closed identity dependency). Wired via DI in tests /
     # deployment composition, never constructed implicitly here.

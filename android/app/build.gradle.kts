@@ -39,6 +39,16 @@ val directAiDebugEnabled: Boolean =
     directAiEnabledProp && directAiConfigured &&
         directAiBaseUrl.isNotBlank() && directAiModel.isNotBlank()
 
+// Backend API base URL (non-secret deployment configuration, e.g.
+// http://10.0.2.2:8000 for the Android emulator). Empty means no backend
+// transport is constructed; nothing is hardcoded. Development session
+// bootstrap is debug-only; release builds always keep it disabled.
+val backendBaseUrl: String =
+    directAiProps.getProperty("hamsafarBackendBaseUrl")?.trim().orEmpty()
+val backendDevAuthEnabledProp: Boolean =
+    directAiProps.getProperty("hamsafarDevAuthEnabled")?.trim()
+        ?.toBooleanStrictOrNull() ?: false
+
 android {
     namespace = "app.hamsafar.android"
     compileSdk = 35
@@ -54,6 +64,8 @@ android {
         buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
         buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
         buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
+        buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(""))
+        buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
     }
 
     buildTypes {
@@ -76,6 +88,12 @@ android {
                 "DIRECT_AI_MODEL",
                 quotedBuildConfigString(if (directAiDebugEnabled) directAiModel else ""),
             )
+            buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
+            buildConfigField(
+                "boolean",
+                "BACKEND_DEV_AUTH_ENABLED",
+                backendDevAuthEnabledProp.toString(),
+            )
         }
         release {
             // Release never carries direct-provider mode or key material.
@@ -83,6 +101,8 @@ android {
             buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
             buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
             buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
+            buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
+            buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
         }
     }
 
@@ -103,6 +123,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:model"))
     implementation(project(":core:network"))
+    implementation(project(":core:security"))
     implementation(project(":core:database"))
     implementation(project(":core:designsystem"))
     implementation(project(":feature:scanner"))

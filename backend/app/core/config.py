@@ -10,7 +10,9 @@ Fail-safe rule: a missing DATABASE_URL is a valid *local scaffold* state
 (health/live works, readiness reports 503), but in a `production`
 environment startup fails fast instead of serving traffic without a DB.
 """
+import base64
 import os
+import secrets
 from dataclasses import dataclass, field
 
 ALLOWED_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -34,6 +36,20 @@ class Settings:
     database_url: str | None = field(default_factory=lambda: _env("DATABASE_URL"))
     database_echo: bool = field(default_factory=lambda: (_env("DATABASE_ECHO", "false") or "false").lower() in {"1", "true", "yes"})
     db_health_timeout_seconds: float = field(default_factory=lambda: float(_env("HAMSAFAR_DB_HEALTH_TIMEOUT_SECONDS", "5") or "5"))
+    # Provisional identity policy (B-12 remains BLOCKED until threat
+    # modeling): signed short-lived access tokens + opaque rotating refresh
+    # tokens hashed at rest. The signing key is a base64 32-byte server
+    # secret; in a production environment it is mandatory. Local/test
+    # environments without it get an ephemeral per-process key (tokens do
+    # not survive a restart).
+    auth_signing_key: str | None = field(default_factory=lambda: _env("HAMSAFAR_AUTH_SIGNING_KEY"), repr=False)
+    auth_key_ephemeral: bool = False
+    access_token_ttl_seconds: int = field(default_factory=lambda: int(_env("HAMSAFAR_ACCESS_TOKEN_TTL_SECONDS", "900") or "900"))
+    session_ttl_seconds: int = field(default_factory=lambda: int(_env("HAMSAFAR_SESSION_TTL_SECONDS", "2592000") or "2592000"))
+    # Development-only session bootstrap; refused when HAMSAFAR_ENV=production.
+    dev_auth_enabled: bool = field(
+        default_factory=lambda: (_env("HAMSAFAR_DEV_AUTH_ENABLED", "false") or "false").lower() in {"1", "true", "yes"}
+    )
     # AI provider (Arvan Cloud AI, OpenAI-compatible Chat Completions).
     # Values come only from the server environment (AI_BASE_URL / AI_API_KEY /
     # AI_MODEL per architecture §6); the key stays server-side only and is
@@ -67,10 +83,33 @@ class Settings:
             object.__setattr__(self, "google_client_secret", _env("GOOGLE_CLIENT_SECRET"))
         if self.token_kek is None:
             object.__setattr__(self, "token_kek", _env("HAMSAFAR_TOKEN_KEK"))
+        if self.auth_signing_key is None and self.environment != "production":
+            object.__setattr__(
+                self,
+                "auth_signing_key",
+                base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
+            )
+            object.__setattr__(self, "auth_key_ephemeral", True)
 
     @property
     def database_configured(self) -> bool:
         return bool(self.database_url)
+
+    @property
+    def auth_configured(self) -> bool:
+        return bool(self.auth_signing_key)
+
+    @property
+    def auth_signing_key_bytes(self) -> bytes:
+        if not self.auth_signing_key:
+            raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY is not configured.")
+        try:
+            raw = base64.b64decode(self.auth_signing_key, validate=True)
+        except Exception as exc:  # noqa: BLE001 - config validation boundary
+            raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must be base64.") from exc
+        if len(raw) != 32:
+            raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must decode to exactly 32 bytes.")
+        return raw
 
     @property
     def ai_configured(self) -> bool:
@@ -97,13 +136,32 @@ class Settings:
                 "(real PostgreSQL endpoint/credentials are deployment configuration, F.12/B-01)."
             )
         if self.token_kek:
-            import base64 as _b64
             try:
-                raw = _b64.b64decode(self.token_kek, validate=True)
+                raw = base64.b64decode(self.token_kek, validate=True)
             except Exception as exc:  # noqa: BLE001 - config validation boundary
                 raise ConfigurationError("HAMSAFAR_TOKEN_KEK must be base64.") from exc
             if len(raw) != 32:
                 raise ConfigurationError("HAMSAFAR_TOKEN_KEK must decode to exactly 32 bytes.")
+        if self.access_token_ttl_seconds <= 0 or self.session_ttl_seconds <= 0:
+            raise ConfigurationError("Token/session TTLs must be positive integers.")
+        if self.access_token_ttl_seconds >= self.session_ttl_seconds:
+            raise ConfigurationError("Access token TTL must be shorter than the session TTL.")
+        if self.environment == "production" and self.dev_auth_enabled:
+            raise ConfigurationError(
+                "HAMSAFAR_DEV_AUTH_ENABLED is forbidden when HAMSAFAR_ENV=production."
+            )
+        if self.environment == "production" and not self.auth_signing_key:
+            raise ConfigurationError(
+                "HAMSAFAR_AUTH_SIGNING_KEY is required when HAMSAFAR_ENV=production "
+                "(base64 of exactly 32 bytes; see backend/.env.example)."
+            )
+        if self.auth_signing_key:
+            try:
+                auth_raw = base64.b64decode(self.auth_signing_key, validate=True)
+            except Exception as exc:  # noqa: BLE001 - config validation boundary
+                raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must be base64.") from exc
+            if len(auth_raw) != 32:
+                raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must decode to exactly 32 bytes.")
         if self.environment == "production" and self.google_configured and not self.token_kek:
             raise ConfigurationError(
                 "HAMSAFAR_TOKEN_KEK is required when Google Calendar is configured in production."
@@ -121,4 +179,8 @@ REQUIRED_ENVIRONMENT_VARIABLES = {
     "AI_TIMEOUT_SECONDS": "Provider request timeout, minimum 60 (default 60).",
     "AI_MAX_RETRIES": "Bounded retries for 429/5xx/network failures (default 2).",
     "AI_NATIVE_TOOL_CALLING_ENABLED": "false until Arvan tool calling is verified (default false).",
+    "HAMSAFAR_AUTH_SIGNING_KEY": "SECRET: base64 32-byte HMAC key for access tokens (required in production; provisional B-12).",
+    "HAMSAFAR_ACCESS_TOKEN_TTL_SECONDS": "Provisional access token lifetime (default 900; final value TBD-B12).",
+    "HAMSAFAR_SESSION_TTL_SECONDS": "Provisional session lifetime (default 2592000 / 30 days; final value TBD-B12).",
+    "HAMSAFAR_DEV_AUTH_ENABLED": "Development-only session bootstrap; must be false/absent in production.",
 }

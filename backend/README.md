@@ -18,9 +18,10 @@ app/
                      security.py (fail-closed identity boundary)
   api/
     deps.py          get_settings, get_db_session (transactional)
-    v1/router.py     /api/v1 mount (domain routers land with contracts C-02)
-  db/                base.py (DeclarativeBase, no models yet) ·
-                     session.py (async engine/session_scope/ping)
+    v1/router.py     /api/v1 mount (auth/devices + existing domain routers)
+  db/                base.py (DeclarativeBase) · models/ (SQLAlchemy ORM
+                     aligned to Alembic 0005) · session.py (async engine/
+                     session_scope/ping)
   domains/           identity · conversation · planner (Phase 5: proposals,
                      tasks, reminders, sync) · calendar (Phase 6: Google
                      OAuth + two-way sync) · memory ·
@@ -38,8 +39,22 @@ Copy `.env.example` to `.env` locally (never commit it). Variables:
 `DATABASE_ECHO`, `HAMSAFAR_DB_HEALTH_TIMEOUT_SECONDS`.
 `DATABASE_URL` is optional locally (readiness → 503 `database_not_configured`)
 and **required when `HAMSAFAR_ENV=production`** (startup fails fast otherwise).
-The PostgreSQL async driver and real endpoint are BLOCKED/TBD (F.12/B-01) —
-no endpoint or credential is hard-coded anywhere.
+The PostgreSQL async driver (`postgresql+asyncpg://`) is validated against
+PostgreSQL 18 in the test environment; the production endpoint is deployment
+configuration (F.12/B-01) and no endpoint or credential is hard-coded anywhere.
+
+Identity (PROVISIONAL pending B-12): `HAMSAFAR_AUTH_SIGNING_KEY` (base64 of
+exactly 32 bytes; required in production, ephemeral per-process key otherwise),
+`HAMSAFAR_ACCESS_TOKEN_TTL_SECONDS` (900), `HAMSAFAR_SESSION_TTL_SECONDS`
+(2592000) and `HAMSAFAR_DEV_AUTH_ENABLED` (default false; forbidden in
+production). Auth surface under `/api/v1`:
+`POST /auth/dev/session` (dev-only bootstrap, 404 when disabled),
+`POST /auth/token/refresh`, `POST /auth/logout`, `POST /auth/logout-all`,
+`GET /auth/sessions`, `DELETE /auth/sessions/{session_id}`,
+`POST /devices/register`. Access tokens are signed short-lived tokens
+validated against the server session on each request; refresh tokens are
+opaque, rotated, stored only as SHA-256 hashes, with reuse detection revoking
+the token family. This is a provisional strategy, not the final B-12 policy.
 
 ## Run (local, no database needed for liveness)
 
@@ -57,8 +72,9 @@ python -m pytest -q                      # foundation unit tests (fake DB, no se
 - Errors: one envelope `error.{code,message,details,retryable,request_id}`;
   validation errors expose field/type only, never submitted values.
 - Identity: a client-supplied `user_id` is never trusted
-  (`core/security.require_authenticated_identity` fails closed until the
-  token strategy is approved, B-12/C-10).
+  (`core/security.require_authenticated_identity` resolves a Bearer token
+  through the identity service and fails closed; provisional policy pending
+  B-12/C-10).
 - DB: `session_scope` commits on success / rolls back on error; engine
   creation opens no connection; nothing connects at import time.
 - Migrations: Alembic baseline `0001_initial_schema` (Phase 4 agent +

@@ -1,10 +1,10 @@
 package app.hamsafar.android.core.security
 
 /**
- * Token-vault boundary. Implementations must use Android Keystore-backed
- * storage (Appendix D) — never DataStore, plain files, logs, or hardcoded
- * values. No implementation in Foundation; token strategy itself is
- * unresolved (B-12), so callers must not assume a token format.
+ * Token-vault boundary. Production uses Android Keystore-backed storage
+ * ([KeystoreSecureTokenStore]) — never DataStore, plain files, logs, or
+ * hardcoded values. Tokens are treated as opaque strings; the final token
+ * policy remains a backend security decision (B-12).
  */
 interface SecureTokenStore {
     suspend fun loadAccessToken(): String?

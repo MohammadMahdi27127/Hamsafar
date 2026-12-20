@@ -1,2 +1,6 @@
 # Copy to local.properties on the dev machine only (git-ignored). Do not commit real paths/secrets.
 # sdk.dir=<Android SDK path>
+# Backend API base URL for the Android transport (non-secret), e.g. http://10.0.2.2:8000
+# hamsafarBackendBaseUrl=
+# Development-only session bootstrap (debug builds only; release always disables it)
+# hamsafarDevAuthEnabled=true

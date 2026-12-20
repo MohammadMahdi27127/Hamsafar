@@ -3,6 +3,7 @@ from fastapi import Request
 
 from app.api.deps import get_db_session, get_settings
 from app.core.errors import DependencyUnavailableError
+from app.domains.identity.provider import get_identity_service
 
 
 def get_agent_components(request: Request) -> dict:
@@ -87,6 +88,6 @@ def get_scanner_service(request: Request):
     return _service_from_state(request, "scanner_service", ScannerService)
 
 
-__all__ = ["get_settings", "get_db_session", "get_agent_components",
-           "get_planner_service", "get_sync_service", "get_calendar_service",
-           "get_scanner_service"]
+__all__ = ["get_settings", "get_db_session", "get_identity_service",
+           "get_agent_components", "get_planner_service", "get_sync_service",
+           "get_calendar_service", "get_scanner_service"]
