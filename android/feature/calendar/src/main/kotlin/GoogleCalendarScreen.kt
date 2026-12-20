@@ -7,34 +7,33 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import app.hamsafar.android.feature.calendar.CalendarRepository
-import app.hamsafar.android.feature.calendar.CalendarConnection
-import app.hamsafar.android.feature.calendar.CalendarConnectionStatus
-import app.hamsafar.android.feature.calendar.GoogleCalendarOption
-import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.common.AppResult
 import android.content.Intent
 import android.net.Uri
-import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.activityResult
 import androidx.activity.ui.setContent
-import androidx.compose.ui.unit.dp
 
 @Composable
 fun GoogleCalendarScreen(
+    repository: CalendarRepository,
     onBack: () -> Unit = {},
 ) {
     val context = LocalContext.current
-    val repo = remember { CalendarRepository(transport = null) } // transport injected in real app
 
-    var connectionId by remember { mutableStateOf<String?>(null) }
+    var connection by remember { mutableStateOf<CalendarConnection?>(null) }
+    var calendars by remember { mutableStateOf<List<GoogleCalendarOption>>(emptyList()) }
     var selectedCalendar by remember { mutableStateOf<GoogleCalendarOption?>(null) }
-    var connectionStatus by remember { mutableStateOf<CalendarConnectionStatus?>(null) }
     var authUrl by remember { mutableStateOf<String?>(null) }
-    var codeBy remember { mutableStateOf<String?>(null) }
-    var stateBy remember { mutableStateOf<String?>(null) }
-    var outcomeBy remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var outcome by remember { mutableStateOf<String?>(null) }
+
+    // Load connection status when screen is shown
+    if (repository != null) {
+        // No side-effect here; loading triggered by user action
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -53,49 +52,110 @@ fun GoogleCalendarScreen(
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
 
-                when (connectionStatus) {
-                    null -> Text("No connection status")
-                    is CalendarConnectionStatus.CONNECTED -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("Connected to: ${connectionId ?: "unknown"}")
+                // Connection status
+                connection?.let { conn ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.Start,
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (conn.status == CalendarConnectionStatus.CONNECTED) "Connected to Google Calendar"
+                            else if (conn.status == CalendarConnectionStatus.EXPIRED) "Connection expired"
+                            else "Connection status: ${conn.status.wire}",
+                            style = MaterialTheme.typography.body2,
+                        )
 
-                            // List calendars button
-                            OutlinedButton(
-                                onClick = {
-                                    val result = repo.listCalendars(connectionId!!).await()
-                                    when (result) {
-                                        is AppResult.Success -> {
-                                            val calendars = result.value
-                                            // Simple scrollable list placeholder
-                                            LazyColumn(
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentPadding = PaddingValues(8.dp),
-                                                items(calendars) { calendar ->
-                                                    CalendarOptionItem(
-                                                        calendar = calendar,
-                                                        onSelect = {
-                                                            selectedCalendar = calendar
-                                                        }
-                                                    )
-                                                }
-                                            )
+                        if (conn.calendarId != null) {
+                            Text(
+                                text = "Selected calendar: ${conn.calendarId}",
+                                style = MaterialTheme.typography.body2,
+                            )
+                        }
+
+                        if (conn.writeEnabled) {
+                            Text(
+                                text = "Write access: enabled",
+                                style = MaterialTheme.typography.body2,
+                            )
+                        } else {
+                            Text(
+                                text = "Write access: disabled (read-only)",
+                                style = MaterialTheme.typography.body2,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            if (conn.status == CalendarConnectionStatus.CONNECTED) {
+                                OutlinedButton(
+                                    onClick = {
+                                        loading.value = true
+                                        error.value = null
+                                        val result = repository.listCalendars(conn.id).await()
+                                        when (result) {
+                                            is AppResult.Success -> calendars = result.value
+                                            is AppResult.Failure -> error.value = result.error.message
                                         }
-                                        is AppResult.Failure -> Text("Failed: ${result.error.message}")
-                                    }
-                                },
-                                style = OutlinedButtonStyle.OutlinedButtonStyle3,
-                            ) {
-                                Text("Select Calendar")
+                                        loading.value = false
+                                    },
+                                    style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                                ) { Text("List Calendars") }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        selectedCalendar?.let { cal ->
+                                            loading.value = true
+                                            error.value = null
+                                            val result = repository.selectCalendar(conn.id, cal.id).await()
+                                            when (result) {
+                                                is AppResult.Success -> connection = result.value
+                                                is AppResult.Failure -> error.value = result.error.message
+                                            }
+                                            loading.value = false
+                                        }
+                                    },
+                                    style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                                ) { Text("Select Calendar") }
+                            }
+
+                            if (conn.writeEnabled) {
+                                OutlinedButton(
+                                    onClick = {
+                                        // Reauthorize for write scope
+                                        loading.value = true
+                                        error.value = null
+                                        val result = repository.beginEnableWrite(conn.id).await()
+                                        when (result) {
+                                            is AppResult.Success -> authUrl = result.value
+                                            is AppResult.Failure -> error.value = result.error.message
+                                        }
+                                        loading.value = false
+                                    },
+                                    style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                                ) { Text("Enable Write") }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        loading.value = true
+                                        error.value = null
+                                        val result = repository.disconnect(conn.id).await()
+                                        when (result) {
+                                            is AppResult.Success -> {
+                                                connection = null
+                                                authUrl = null
+                                            }
+                                            is AppResult.Failure -> error.value = result.error.message
+                                        }
+                                        loading.value = false
+                                    },
+                                    style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                                ) { Text("Disconnect") }
                             }
                         }
                     }
-                    is CalendarConnectionStatus.ERROR -> {
-                        Text("Error connecting to Google Calendar")
-                    }
-                    else -> Text("Status: ${connectionStatus?.wire}")
                 }
 
                 if (authUrl != null) {
@@ -103,7 +163,10 @@ fun GoogleCalendarScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Open authorization URL:", style = MaterialTheme.typography.body2)
+                        Text(
+                            text = "Open authorization URL:",
+                            style = MaterialTheme.typography.body2,
+                        )
                         OutlinedButton(
                             onClick = {
                                 val intent = Intent(Intent.ACTION_VIEW).setData(Uri.parse(authUrl!!))
@@ -115,34 +178,65 @@ fun GoogleCalendarScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                // Post code+state back to backend; assume we have code/state from system browser callback
-                                // For demo we just clear UI
                                 authUrl = null
-                                codeBy.value = null
-                                stateBy.value = null
                             },
                             style = OutlinedButtonStyle.OutlinedButtonStyle3,
                         ) {
-                            Text("I've Authorized")
+                            Text("Done")
                         }
                     }
                 } else {
                     OutlinedButton(
                         onClick = {
-                            repo.beginConnect().await() let { result ->
-                                when (result) {
-                                    is AppResult.Success -> {
-                                        authUrl = result.value
-                                    }
-                                    is AppResult.Failure -> {
-                                        // Show error
-                                    }
-                                }
+                            loading.value = true
+                            error.value = null
+                            val result = repository.beginConnect().await()
+                            when (result) {
+                                is AppResult.Success -> authUrl = result.value
+                                is AppResult.Failure -> error.value = result.error.message
                             }
+                            loading.value = false
                         },
                         style = OutlinedButtonStyle.OutlinedButtonStyle3,
                     ) {
                         Text("Connect Google Calendar")
+                    }
+                }
+
+                if (calendars.isNotEmpty()) {
+                    Text("Select a calendar:", style = MaterialTheme.typography.body2)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(8.dp),
+                        items(calendars) { calendar ->
+                            CalendarOptionItem(
+                                calendar = calendar,
+                                isSelected = selectedCalendar?.id == calendar.id,
+                                onSelect = { selectedCalendar = calendar },
+                            )
+                        }
+                    )
+                }
+
+                if (loading) {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
+                }
+
+                error?.let { msg ->
+                    OutlinedButton(
+                        onClick = { error.value = null },
+                        style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                    ) {
+                        Text("Error: $msg")
+                    }
+                }
+
+                outcome?.let { msg ->
+                    OutlinedButton(
+                        onClick = { outcome.value = null },
+                        style = OutlinedButtonStyle.OutlinedButtonStyle3,
+                    ) {
+                        Text("Outcome: $msg")
                     }
                 }
             }
@@ -158,6 +252,7 @@ fun GoogleCalendarScreen(
 @Composable
 fun CalendarOptionItem(
     calendar: GoogleCalendarOption,
+    isSelected: Boolean,
     onSelect: () -> Unit,
 ) {
     OutlinedButton(
@@ -184,7 +279,7 @@ fun CalendarOptionItem(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = if (calendar.selected) "Selected" else "",
+                    text = if (isSelected) "Selected" else "",
                     style = MaterialTheme.typography.caption,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
