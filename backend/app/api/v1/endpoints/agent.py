@@ -23,10 +23,12 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import datetime
+from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.run_state import is_terminal
 from app.agent.tool_registry import ToolResultEnvelope
@@ -42,12 +44,28 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class RunMessageInput(_Body):
+    type: Literal["text"] = "text"
+    text: str = Field(min_length=1)
+
+
 class CreateRunBody(_Body):
-    message: str = Field(min_length=1)
-    conversation_id: str | None = None
-    device_id: str | None = None
+    message: str | RunMessageInput
+    conversation_id: UUID | None = None
+    device_id: UUID | None = None
     client_message_id: str | None = None
     prompt_version: str | None = None
+
+    @field_validator("message")
+    @classmethod
+    def _message_not_blank(cls, value):
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("message must not be blank")
+        return value
+
+    @property
+    def message_text(self) -> str:
+        return self.message if isinstance(self.message, str) else self.message.text
 
 
 class ConfirmBody(_Body):
@@ -105,8 +123,10 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
     orchestrator = components["orchestrator"]
     user_id = _user_id(identity)
     run = await orchestrator.start_run(
-        user_id=user_id, user_text=body.message, device_id=body.device_id,
-        conversation_id=body.conversation_id, client_message_id=body.client_message_id,
+        user_id=user_id, user_text=body.message_text,
+        device_id=str(body.device_id) if body.device_id else None,
+        conversation_id=str(body.conversation_id) if body.conversation_id else None,
+        client_message_id=body.client_message_id,
         prompt_version=body.prompt_version)
     permissions = _permissions(identity)
 
@@ -117,7 +137,13 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
             logger.exception("agent_run_background_failed run=%s", run["id"])
 
     background_tasks.add_task(_execute)
-    return {k: _jsonable(run.get(k)) for k in ("id", "user_id", "conversation_id", "device_id", "status", "created_at")}
+    accepted = {k: _jsonable(run.get(k)) for k in ("id", "user_id", "conversation_id", "device_id", "status", "created_at")}
+    accepted.update({
+        "run_id": accepted["id"],
+        "user_message_id": _jsonable(run.get("trigger_message_id")),
+        "events_url": f"/api/v1/agent/runs/{accepted['id']}/events",
+    })
+    return accepted
 
 
 @router.get("/runs/{run_id}")

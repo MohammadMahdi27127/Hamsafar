@@ -393,7 +393,7 @@ fun ChatScreen(
                     }
                 }
                 try {
-                    repo.streamConversation(history).collect { event ->
+                    repo.streamConversation(history, conversationId).collect { event ->
                         when (event) {
                             is ChatRepository.Event.Delta -> buffer.append(event.text)
                             ChatRepository.Event.Done -> Unit

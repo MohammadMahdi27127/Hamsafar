@@ -11,9 +11,8 @@ import app.hamsafar.android.core.database.MIGRATION_4_5_QUESTION_ANSWERS
 import app.hamsafar.android.core.database.MIGRATION_5_6_BOOKMARKED_CONVERSATIONS
 import app.hamsafar.android.core.database.MIGRATION_6_7_CALENDAR_EVENTS
 import app.hamsafar.android.core.model.DeviceId
-import app.hamsafar.android.core.network.ArvanChatCompletionProvider
-import app.hamsafar.android.core.network.ArvanDirectConfig
 import app.hamsafar.android.core.network.AuthenticatedApiTransport
+import app.hamsafar.android.core.network.BackendChatCompletionProvider
 import app.hamsafar.android.core.network.ChatCompletionProvider
 import app.hamsafar.android.core.network.HamsafarApiTransport
 import app.hamsafar.android.core.network.OkHttpHamsafarApiTransport
@@ -158,25 +157,11 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     override val plannerController: PlannerController =
         PlannerController(plannerRepository, plannerStore, clock)
 
-    // Temporary direct-Arvan development bridge: constructed ONLY for
-    // debug builds with the opt-in BuildConfig flag and non-blank key
-    // (release builds always fail this check and stay unconfigured).
-    // The key lives solely in BuildConfig of this local debug build;
-    // it is extractable from the debug APK and must never be shipped.
+    // Chat goes through the authenticated backend Central Agent only. No AI
+    // provider credentials or direct provider endpoint ever enter Android.
     override val chatCompletionProvider: ChatCompletionProvider =
-        if (BuildConfig.DEBUG && BuildConfig.DIRECT_AI_ENABLED &&
-            BuildConfig.DIRECT_AI_API_KEY.isNotBlank()
-        ) {
-            ArvanChatCompletionProvider(
-                ArvanDirectConfig(
-                    baseUrl = BuildConfig.DIRECT_AI_BASE_URL,
-                    apiKey = BuildConfig.DIRECT_AI_API_KEY,
-                    model = BuildConfig.DIRECT_AI_MODEL,
-                ),
-            )
-        } else {
-            UnavailableChatCompletionProvider
-        }
+        apiTransport?.let { BackendChatCompletionProvider(it) }
+            ?: UnavailableChatCompletionProvider
 
     override val chatRepository: ChatRepository = ChatRepository(chatCompletionProvider)
 

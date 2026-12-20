@@ -23,6 +23,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import NotFoundAppError
 from app.db.models.agent import (
     AgentRun,
     AgentRunEvent,
@@ -68,7 +69,8 @@ class SqlAlchemyAgentRepository:
             return _dict(row)
 
     async def ensure_conversation(self, user_id: str, conversation_id: str | None = None,
-                                  *, device_id: str | None = None) -> dict:
+                                  *, device_id: str | None = None,
+                                  title: str | None = None) -> dict:
         uid = _uid(user_id)
         async with self._factory() as session:
             if conversation_id:
@@ -76,12 +78,41 @@ class SqlAlchemyAgentRepository:
                 if row is not None and str(row.user_id) == str(uid):
                     return _dict(row)
                 if row is not None:
-                    raise PermissionError("conversation belongs to another user")
-            row = Conversation(user_id=uid, device_id=_uid(device_id) if device_id else None)
+                    raise NotFoundAppError("Conversation not found.")
+            row = Conversation(
+                id=_uid(conversation_id) if conversation_id else _uuid(),
+                user_id=uid,
+                device_id=_uid(device_id) if device_id else None,
+                title=title,
+            )
             session.add(row)
             await session.commit()
             await session.refresh(row)
             return _dict(row)
+
+    async def get_conversation(self, *, user_id: str, conversation_id: str) -> dict | None:
+        try:
+            cid = _uid(conversation_id)
+        except (ValueError, AttributeError):
+            return None
+        async with self._factory() as session:
+            row = await session.get(Conversation, cid)
+            if row is None or str(row.user_id) != str(_uid(user_id)):
+                return None
+            return _dict(row)
+
+    async def list_conversations(self, *, user_id: str, limit: int = 30,
+                                 offset: int = 0) -> tuple[list[dict], bool]:
+        async with self._factory() as session:
+            rows = (await session.execute(
+                select(Conversation).where(
+                    Conversation.user_id == _uid(user_id),
+                    Conversation.status != "deleted",
+                ).order_by(Conversation.created_at.desc(), Conversation.id.desc())
+                .offset(max(0, offset)).limit(limit + 1)
+            )).scalars().all()
+            items = [_dict(r) for r in rows[:limit]]
+            return items, len(rows) > limit
 
     async def append_message(self, *, user_id: str, conversation_id: str, role: str,
                              content: str | None, structured_content: dict | None = None) -> dict:
@@ -109,16 +140,20 @@ class SqlAlchemyAgentRepository:
                 continue
         raise RuntimeError("append_message: sequence contention")
 
-    async def list_messages(self, *, user_id: str, conversation_id: str, limit: int = 100) -> list[dict]:
+    async def list_messages(self, *, user_id: str, conversation_id: str, limit: int = 100,
+                            before_sequence: int | None = None) -> list[dict]:
         async with self._factory() as session:
+            query = select(ConversationMessage).where(
+                ConversationMessage.user_id == _uid(user_id),
+                ConversationMessage.conversation_id == _uid(conversation_id),
+                ConversationMessage.deleted_at.is_(None),
+            )
+            if before_sequence is not None:
+                query = query.where(ConversationMessage.sequence_no < before_sequence)
             rows = (await session.execute(
-                select(ConversationMessage).where(
-                    ConversationMessage.user_id == _uid(user_id),
-                    ConversationMessage.conversation_id == _uid(conversation_id),
-                    ConversationMessage.deleted_at.is_(None),
-                ).order_by(ConversationMessage.sequence_no).limit(limit)
+                query.order_by(ConversationMessage.sequence_no.desc()).limit(limit)
             )).scalars().all()
-            return [_dict(r) for r in rows]
+            return [_dict(r) for r in reversed(rows)]
 
     # -- runs --------------------------------------------------------------
     async def create_run(self, *, user_id: str, conversation_id: str,

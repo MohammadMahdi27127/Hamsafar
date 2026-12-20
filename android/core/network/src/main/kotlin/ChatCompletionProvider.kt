@@ -30,6 +30,8 @@ data class ChatProviderMessage(
 
 data class ChatCompletionRequest(
     val messages: List<ChatProviderMessage>,
+    val conversationId: String? = null,
+    val clientMessageId: String? = null,
 )
 
 sealed interface ChatCompletionOutcome {
@@ -110,6 +112,27 @@ sealed interface ChatProviderError {
         override val code: String = "ai_network_error"
         override val safeMessage: String = "Network request to the AI provider failed."
         override val retryable: Boolean = true
+    }
+
+    data object InvalidRequest : ChatProviderError {
+        override val code: String = "ai_invalid_request"
+        override val safeMessage: String = "No user message to send."
+        override val retryable: Boolean = false
+    }
+
+    data class RunFailed(val status: String) : ChatProviderError {
+        override val code: String = "agent_run_failed"
+        override val safeMessage: String = when (status) {
+            "timed_out" -> "AI request took too long. Please retry."
+            "cancelled" -> "AI request was cancelled."
+            "needs_user_input" -> "AI needs more information before continuing."
+            "awaiting_confirmation", "awaiting_device" ->
+                "AI request needs additional confirmation or device action."
+            "rejected" -> "AI request was rejected."
+            "blocked" -> "AI request was blocked by policy."
+            else -> "AI request could not be completed. Please retry."
+        }
+        override val retryable: Boolean = status == "failed" || status == "timed_out"
     }
 }
 

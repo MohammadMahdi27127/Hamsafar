@@ -135,6 +135,25 @@ class Settings:
                 "DATABASE_URL is required when HAMSAFAR_ENV=production "
                 "(real PostgreSQL endpoint/credentials are deployment configuration, F.12/B-01)."
             )
+        ai_parts = {
+            "AI_BASE_URL": self.ai_base_url,
+            "AI_MODEL": self.ai_model,
+            "AI_API_KEY": self.ai_api_key,
+        }
+        configured_ai = [name for name, value in ai_parts.items() if value]
+        if configured_ai and len(configured_ai) != len(ai_parts):
+            missing = [name for name in ai_parts if name not in configured_ai]
+            raise ConfigurationError(
+                "Incomplete AI provider configuration: "
+                + ", ".join(missing)
+                + " must be set together with the other AI_* variables."
+            )
+        if self.ai_timeout_seconds < 60:
+            raise ConfigurationError("AI_TIMEOUT_SECONDS must be at least 60.")
+        if self.ai_max_retries < 0:
+            raise ConfigurationError("AI_MAX_RETRIES must not be negative.")
+        if self.ai_base_url and not self.ai_base_url.lower().startswith("https://"):
+            raise ConfigurationError("AI_BASE_URL must use https://.")
         if self.token_kek:
             try:
                 raw = base64.b64decode(self.token_kek, validate=True)

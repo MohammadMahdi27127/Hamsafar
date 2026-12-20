@@ -1,5 +1,4 @@
 import java.util.Properties
-import org.gradle.api.GradleException
 
 plugins {
     alias(libs.plugins.android.application)
@@ -7,47 +6,31 @@ plugins {
     alias(libs.plugins.compose)
 }
 
-// Temporary direct-Arvan development bridge (ADR:
-// docs/architecture/TEMPORARY_DIRECT_ARVAN_DECISION.md). Keys/base URL/
-// model are read ONLY from an uncommitted local.properties (the
-// android/local.properties created by Android Studio wins over the
-// repo-root copy used by some local tooling). Values are never logged
-// or printed. A key placed in a debug BuildConfig is extractable from
-// the debug APK and must never be distributed; release builds get
-// empty/false fields and are actively blocked while a key is
-// configured locally (see verifyNoDirectAiSecretsInRelease below).
-val directAiProps = Properties().apply {
+// Development deployment configuration is read ONLY from an uncommitted
+// local.properties (the android/local.properties created by Android Studio
+// wins over the repo-root copy used by some local tooling). AI provider
+// credentials and endpoints are server-side environment only and never enter
+// Android BuildConfig.
+val localProps = Properties().apply {
     val parentCopy = rootProject.file("../local.properties")
     val localCopy = rootProject.file("local.properties")
     if (parentCopy.exists()) parentCopy.inputStream().use { load(it) }
     if (localCopy.exists()) localCopy.inputStream().use { load(it) }
 }
 
-fun directAiProp(name: String): String =
-    directAiProps.getProperty(name)?.trim().orEmpty()
+fun localProp(name: String): String =
+    localProps.getProperty(name)?.trim().orEmpty()
 
 fun quotedBuildConfigString(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-
-val directAiEnabledProp: Boolean =
-    directAiProp("hamsafarAiEnabled").toBooleanStrictOrNull() ?: false
-val directAiBaseUrl: String = directAiProp("hamsafarAiBaseUrl")
-val directAiApiKey: String = directAiProp("hamsafarAiApiKey")
-val directAiModel: String = directAiProp("hamsafarAiModel")
-val directAiConfigured: Boolean = directAiApiKey.isNotBlank()
-val directAiDebugEnabled: Boolean =
-    directAiEnabledProp && directAiConfigured &&
-        directAiBaseUrl.isNotBlank() && directAiModel.isNotBlank()
 
 // Backend API base URL (non-secret deployment configuration, e.g.
 // http://10.0.2.2:8000 for the Android emulator). Empty means no backend
 // transport is constructed; nothing is hardcoded. Development session
 // bootstrap is debug-only; release builds always keep it disabled.
-val backendBaseUrl: String =
-    directAiProps.getProperty("hamsafarBackendBaseUrl")?.trim().orEmpty()
+val backendBaseUrl: String = localProp("hamsafarBackendBaseUrl")
 val backendDevAuthEnabledProp: Boolean =
-    directAiProps.getProperty("hamsafarDevAuthEnabled")?.trim()
-        ?.toBooleanStrictOrNull() ?: false
+    localProp("hamsafarDevAuthEnabled").toBooleanStrictOrNull() ?: false
 
 android {
     namespace = "app.hamsafar.android"
@@ -60,34 +43,12 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         // Safe defaults; debug overrides below only when configured.
-        buildConfigField("boolean", "DIRECT_AI_ENABLED", "false")
-        buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
-        buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
-        buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
         buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(""))
         buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
     }
 
     buildTypes {
         debug {
-            // Development-only direct provider. Present only in debug
-            // artifacts of this machine's build; never ship this APK/AAB.
-            buildConfigField("boolean", "DIRECT_AI_ENABLED", directAiDebugEnabled.toString())
-            buildConfigField(
-                "String",
-                "DIRECT_AI_BASE_URL",
-                quotedBuildConfigString(if (directAiDebugEnabled) directAiBaseUrl else ""),
-            )
-            buildConfigField(
-                "String",
-                "DIRECT_AI_API_KEY",
-                quotedBuildConfigString(if (directAiDebugEnabled) directAiApiKey else ""),
-            )
-            buildConfigField(
-                "String",
-                "DIRECT_AI_MODEL",
-                quotedBuildConfigString(if (directAiDebugEnabled) directAiModel else ""),
-            )
             buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
             buildConfigField(
                 "boolean",
@@ -96,11 +57,6 @@ android {
             )
         }
         release {
-            // Release never carries direct-provider mode or key material.
-            buildConfigField("boolean", "DIRECT_AI_ENABLED", "false")
-            buildConfigField("String", "DIRECT_AI_BASE_URL", quotedBuildConfigString(""))
-            buildConfigField("String", "DIRECT_AI_API_KEY", quotedBuildConfigString(""))
-            buildConfigField("String", "DIRECT_AI_MODEL", quotedBuildConfigString(""))
             buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
             buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
         }
@@ -144,32 +100,4 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
 
     testImplementation(libs.junit)
-}
-
-// Build-time guard: refuse to create a release artifact while direct
-// AI mode/a key is configured in the local development properties.
-// Debug builds are unaffected; remove the local AI keys to release.
-val verifyNoDirectAiSecretsInRelease = tasks.register<DefaultTask>(
-    "verifyNoDirectAiSecretsInRelease",
-) {
-    group = "verification"
-    description = "Blocks release packaging when a temporary direct AI key is configured."
-    doLast {
-        if (directAiEnabledProp || directAiConfigured) {
-            throw GradleException(
-                "Release build blocked: temporary direct Arvan AI configuration " +
-                    "(hamsafarAiEnabled/hamsafarAiApiKey) is present in local.properties. " +
-                    "Direct AI is debug-only; remove those local properties to build release.",
-            )
-        }
-    }
-}
-
-tasks.matching {
-    it.name == "preReleaseBuild" ||
-        it.name == "assembleRelease" ||
-        it.name == "bundleRelease" ||
-        it.name == "packageRelease"
-}.configureEach {
-    dependsOn(verifyNoDirectAiSecretsInRelease)
 }

@@ -42,6 +42,7 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
                 runtime = None
         app.state.db_runtime = runtime
         identity_service = None
+        active_agent_components = agent_components
         if runtime is None:
             logger.warning("database_not_configured readiness_will_report_503")
         else:
@@ -50,10 +51,19 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
             identity_service = IdentityService(runtime.session_factory, settings)
             if settings.auth_key_ephemeral:
                 logger.warning("auth_signing_key_ephemeral process_local_tokens")
+            if active_agent_components is None and settings.ai_configured:
+                from app.agent.composition import build_agent_components
+
+                active_agent_components = build_agent_components(settings, runtime)
+                logger.info("agent_runtime_configured provider=arvan")
+            elif active_agent_components is None:
+                logger.warning("ai_not_configured agent_endpoints_will_report_503")
         app.state.identity_service = identity_service
+        app.state.agent_components = active_agent_components
         try:
             yield
         finally:
+            app.state.agent_components = agent_components
             app.state.identity_service = None
             if runtime is not None and db_runtime is None:
                 await runtime.dispose()

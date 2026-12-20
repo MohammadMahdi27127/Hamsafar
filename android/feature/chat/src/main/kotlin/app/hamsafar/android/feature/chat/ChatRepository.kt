@@ -7,6 +7,7 @@ import app.hamsafar.android.core.network.ChatProviderError
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
+import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
@@ -31,12 +32,19 @@ class ChatRepository(
         data class Failed(val safeMessage: String, val retryable: Boolean) : Event
     }
 
-    fun streamConversation(messages: List<ChatProviderMessage>): Flow<Event> = flow {
+    fun streamConversation(
+        messages: List<ChatProviderMessage>,
+        conversationId: String? = null,
+    ): Flow<Event> = flow {
         if (messages.none { it.role == ChatRole.USER }) {
             emit(Event.Failed("No user message to send.", retryable = false))
             return@flow
         }
-        val request = ChatCompletionRequest(messages = messages)
+        val request = ChatCompletionRequest(
+            messages = messages,
+            conversationId = conversationId,
+            clientMessageId = UUID.randomUUID().toString(),
+        )
         var sawDelta = false
         provider.stream(request).collect { event ->
             when (event) {
