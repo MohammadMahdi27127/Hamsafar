@@ -423,6 +423,38 @@ def test_http_task_create_idempotency(tmp_path):
         asyncio.run(engine.dispose())
 
 
+def test_http_mutations_require_expected_version_and_strict_all_day(tmp_path):
+    client, engine, _factory = _http_client(tmp_path)
+    try:
+        headers = {"Idempotency-Key": "create-validation"}
+        bad = client.post("/api/v1/planner/tasks", headers=headers,
+                          json={"title": "T", "timezone": "UTC", "all_day": "yes"})
+        assert bad.status_code == 422
+        created = client.post("/api/v1/planner/tasks", headers=headers,
+                              json={"title": "T", "timezone": "UTC"})
+        assert created.status_code == 201, created.text
+        task_id = created.json()["id"]
+        assert client.patch(f"/api/v1/planner/tasks/{task_id}",
+                            json={"title": "No version"}).status_code == 422
+        assert client.post(f"/api/v1/planner/tasks/{task_id}/reschedule",
+                           headers={"Idempotency-Key": "res-1"},
+                           json={"due_at": "2026-12-21T10:00:00Z"}).status_code == 422
+        assert client.delete(f"/api/v1/planner/tasks/{task_id}").status_code == 422
+        reminder = client.post("/api/v1/planner/reminders",
+                               headers={"Idempotency-Key": "rem-1"},
+                               json={"task_id": task_id,
+                                     "remind_at": "2026-12-20T09:00:00Z", "timezone": "UTC"})
+        assert reminder.status_code == 201, reminder.text
+        reminder_id = reminder.json()["id"]
+        assert client.patch(f"/api/v1/planner/reminders/{reminder_id}",
+                            json={"status": "dismissed"}).status_code == 422
+        assert client.delete(f"/api/v1/planner/reminders/{reminder_id}").status_code == 422
+        assert client.delete(
+            f"/api/v1/planner/reminders/{reminder_id}?expected_version=1").status_code == 204
+    finally:
+        asyncio.run(engine.dispose())
+
+
 def test_http_approve_flow(tmp_path):
     client, engine, factory = _http_client(tmp_path)
     try:

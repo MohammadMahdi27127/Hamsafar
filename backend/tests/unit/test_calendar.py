@@ -279,6 +279,29 @@ def test_oauth_scopes_pkce_and_state_csrf(tmp_path):
         assert fake.last_redirect_uri == "https://api.example.test/calendar/callback"
         assert conn["status"] == "connected" and conn["write_enabled"] is False
         assert SCOPE_READONLY in conn["granted_scopes"]
+        # OAuth state is single-use: replaying the same callback is rejected.
+        with pytest.raises(ValidationAppError):
+            await svc.complete_oauth(USER, code="code-1", state=state)
+
+    _run(scenario, tmp_path)
+
+
+def test_write_enabled_clears_when_reauthorization_denies_scope(tmp_path):
+    async def scenario(factory):
+        fake = FakeGoogle()
+        svc, conn = await _connect(factory, fake)
+        conn = await _enable_write(factory, fake, svc, conn)
+        assert conn["write_enabled"] is True
+        fake.grant_write = False
+        start = await svc.start_oauth(USER)
+        downgraded = await svc.complete_oauth(
+            USER, code="code-3", state=_state_from(start["authorization_url"]))
+        assert downgraded["write_enabled"] is False
+        assert SCOPE_WRITE not in downgraded["granted_scopes"]
+        planner = PlannerService(factory)
+        await planner.create_task(USER, _task_payload())
+        result = await svc.sync_connection(USER, conn["id"])
+        assert result["write_blocked"] is True and fake.created == 0
 
     _run(scenario, tmp_path)
 
@@ -331,6 +354,50 @@ def test_write_gate_blocks_until_explicit_opt_in(tmp_path):
         records = await svc.list_records(USER, conn["id"])
         assert records["items"][0]["status"] == "synced"
         assert records["items"][0]["remote_event_id"]
+
+    _run(scenario, tmp_path)
+
+
+def test_all_day_event_has_exclusive_nonempty_end_date(tmp_path):
+    async def scenario(factory):
+        fake = FakeGoogle()
+        svc, conn = await _connect(factory, fake)
+        conn = await _enable_write(factory, fake, svc, conn)
+        planner = PlannerService(factory)
+        await planner.create_task(USER, {
+            "title": "Holiday", "timezone": "UTC", "all_day": True,
+            "start_at": "2026-12-25T00:00:00Z"})
+        result = await svc.sync_connection(USER, conn["id"])
+        assert result["pushed"] == 1
+        event = next(iter(fake.events.values()))
+        assert event["start"]["date"] == "2026-12-25"
+        assert event["end"]["date"] == "2026-12-26"
+
+    _run(scenario, tmp_path)
+
+
+def test_concurrent_sync_claim_rejected_and_stale_claim_recovered(tmp_path):
+    async def scenario(factory):
+        fake = FakeGoogle()
+        svc, conn = await _connect(factory, fake)
+        await svc.sync_connection(USER, conn["id"])
+        async with factory() as session:
+            state = (await session.execute(select(CalendarSyncState))).scalar_one()
+            state.status = "running"
+            state.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+        with pytest.raises(ConflictAppError) as excinfo:
+            await svc.sync_connection(USER, conn["id"])
+        assert excinfo.value.code == "SYNC_IN_PROGRESS"
+        async with factory() as session:
+            state = (await session.execute(select(CalendarSyncState))).scalar_one()
+            state.updated_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            await session.commit()
+        result = await svc.sync_connection(USER, conn["id"])
+        assert result["status"] == "idle"
+        async with factory() as session:
+            state = (await session.execute(select(CalendarSyncState))).scalar_one()
+            assert state.status == "idle"
 
     _run(scenario, tmp_path)
 

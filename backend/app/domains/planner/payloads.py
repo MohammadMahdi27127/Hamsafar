@@ -69,7 +69,11 @@ def validate_item_payload(item_type: str, payload: dict) -> tuple[dict, str, lis
                 out["due_at"] = due.isoformat().replace("+00:00", "Z")
             if start is not None and due is not None and due < start:
                 errors.append("due_at must be >= start_at")
-            out["all_day"] = bool(payload.get("all_day", False))
+            all_day = payload.get("all_day", False)
+            if not isinstance(all_day, bool):
+                errors.append("all_day must be a boolean")
+            else:
+                out["all_day"] = all_day
             if errors:
                 return out, "invalid", errors
             if start is None and due is None and not out["all_day"]:

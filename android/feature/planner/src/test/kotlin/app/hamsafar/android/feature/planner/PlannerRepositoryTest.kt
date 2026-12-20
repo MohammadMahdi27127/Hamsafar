@@ -209,7 +209,7 @@ class PlannerRepositoryTest {
         assertTrue(result is AppResult.Success)
         val request = transport.requests.single()
         assertEquals("POST", request.method)
-        assertEquals("/planner/proposals/prop-1/approve", request.path)
+        assertEquals("/api/v1/planner/proposals/prop-1/approve", request.path)
         assertEquals("approve:prop-1:2", request.headers["Idempotency-Key"])
         val body = PlannerJson.readObject(request.bodyJson)!!
         assertEquals(2L, (body["expected_version"] as Number).toLong())
@@ -253,7 +253,7 @@ class PlannerRepositoryTest {
         assertTrue(result is AppResult.Success)
         val request = transport.requests.single()
         assertEquals("POST", request.method)
-        assertEquals("/planner/proposals/prop-1/reject", request.path)
+        assertEquals("/api/v1/planner/proposals/prop-1/reject", request.path)
         assertEquals("reject:prop-1:2", request.headers["Idempotency-Key"])
         val body = PlannerJson.readObject(request.bodyJson)!!
         assertEquals(2L, (body["expected_version"] as Number).toLong())
@@ -276,7 +276,7 @@ class PlannerRepositoryTest {
         assertTrue(result is AppResult.Success)
         val request = transport.requests.single()
         assertEquals("POST", request.method)
-        assertEquals("/planner/proposals/prop-1/revise", request.path)
+        assertEquals("/api/v1/planner/proposals/prop-1/revise", request.path)
         assertEquals("revise:prop-1:2", request.headers["Idempotency-Key"])
         val body = PlannerJson.readObject(request.bodyJson)!!
         assertEquals(2L, (body["expected_version"] as Number).toLong())
@@ -295,9 +295,22 @@ class PlannerRepositoryTest {
     // ---- conflicts ------------------------------------------------------------
 
     @Test
-    fun resolveConflict_keepServer_appliesServerSnapshotCancelsOpsClearsConflict() = runBlocking {
+    fun resolveConflict_keepServer_callsBackendAndAppliesResolvedSnapshot() = runBlocking {
         val store = InMemoryPlannerLocalStore()
-        val repo = newRepo(store, transport = null)
+        val transport = FakeTransport { request ->
+            if (request.path == "/api/v1/sync/conflicts/conflict-1/resolve") {
+                AppResult.Success(
+                    ApiResponse(
+                        200,
+                        """{"entity_type":"task","entity_id":"task-1","entity_version":8,""" +
+                            """"payload":${taskWireJson(id = "task-1", title = "Server title", version = 8L)}}""",
+                    ),
+                )
+            } else {
+                AppResult.Success(ApiResponse(200, """{"changes":[],"next_cursor":"cA","has_more":false}"""))
+            }
+        }
+        val repo = newRepo(store, transport)
         val blockedOp = SyncOutboxOperation(
             operationId = "op-blocked",
             deviceId = deviceId,
@@ -312,7 +325,7 @@ class PlannerRepositoryTest {
         val serverTask = taskWireMap(id = "task-1", title = "Server title", version = 7L)
         store.putConflict(
             PlannerConflict(
-                id = "op-blocked",
+                id = "conflict-1",
                 entityType = "task",
                 entityId = "task-1",
                 baseVersion = 5L,
@@ -322,19 +335,39 @@ class PlannerRepositoryTest {
             serverTask,
         )
 
-        val result = repo.resolveConflict("op-blocked", keepClient = false)
+        val result = repo.resolveConflict("conflict-1", keepClient = false)
 
         assertTrue(result is AppResult.Success)
+        val request = transport.requests.first()
+        assertEquals("POST", request.method)
+        assertEquals("/api/v1/sync/conflicts/conflict-1/resolve", request.path)
+        assertEquals("resolve:conflict-1:7:keep_server", request.headers["Idempotency-Key"])
+        val body = PlannerJson.readObject(request.bodyJson)!!
+        assertEquals("keep_server", body["resolution"])
+        assertEquals(7L, (body["expected_server_version"] as Number).toLong())
         assertEquals("Server title", store.task("task-1")?.title)
-        assertEquals(7L, store.task("task-1")?.version)
+        assertEquals(8L, store.task("task-1")?.version)
         assertTrue(store.pendingOutbox().isEmpty())
         assertTrue(store.conflicts().isEmpty())
     }
 
     @Test
-    fun resolveConflict_keepClient_enqueuesForceUpdateAgainstServerVersion() = runBlocking {
+    fun resolveConflict_keepClient_sendsBackendResolutionAndAppliesResult() = runBlocking {
         val store = InMemoryPlannerLocalStore()
-        val repo = newRepo(store, transport = null)
+        val transport = FakeTransport { request ->
+            if (request.path == "/api/v1/sync/conflicts/conflict-1/resolve") {
+                AppResult.Success(
+                    ApiResponse(
+                        200,
+                        """{"entity_type":"task","entity_id":"task-1","entity_version":8,""" +
+                            """"payload":${taskWireJson(id = "task-1", title = "Local title", version = 8L)}}""",
+                    ),
+                )
+            } else {
+                AppResult.Success(ApiResponse(200, """{"changes":[],"next_cursor":"cA","has_more":false}"""))
+            }
+        }
+        val repo = newRepo(store, transport)
         val blockedOp = SyncOutboxOperation(
             operationId = "op-blocked",
             deviceId = deviceId,
@@ -348,7 +381,7 @@ class PlannerRepositoryTest {
         store.putTaskWithOutbox(task(title = "Local title", version = 5L), blockedOp)
         store.putConflict(
             PlannerConflict(
-                id = "op-blocked",
+                id = "conflict-1",
                 entityType = "task",
                 entityId = "task-1",
                 baseVersion = 5L,
@@ -358,15 +391,33 @@ class PlannerRepositoryTest {
             taskWireMap(id = "task-1", title = "Server title", version = 7L),
         )
 
-        val result = repo.resolveConflict("op-blocked", keepClient = true)
+        val result = repo.resolveConflict("conflict-1", keepClient = true)
 
         assertTrue(result is AppResult.Success)
+        val request = transport.requests.first()
+        val body = PlannerJson.readObject(request.bodyJson)!!
+        assertEquals("keep_client", body["resolution"])
+        assertEquals("resolve:conflict-1:7:keep_client", request.headers["Idempotency-Key"])
         assertEquals("Local title", store.task("task-1")?.title)
-        val pending = store.pendingOutbox()
-        assertEquals(1, pending.size)
-        assertEquals("update", pending.single().operation)
-        assertEquals(7L, pending.single().baseVersion)
+        assertEquals(8L, store.task("task-1")?.version)
+        assertTrue(store.pendingOutbox().isEmpty())
         assertTrue(store.conflicts().isEmpty())
+    }
+
+    @Test
+    fun resolveConflict_withoutTransport_failsAndKeepsConflict() = runBlocking {
+        val store = InMemoryPlannerLocalStore()
+        val repo = newRepo(store, transport = null)
+        store.putConflict(
+            PlannerConflict("conflict-1", "task", "task-1", 5L, 7L, listOf("title")),
+            taskWireMap(id = "task-1", title = "Server title", version = 7L),
+        )
+
+        val result = repo.resolveConflict("conflict-1", keepClient = false)
+
+        assertTrue(result is AppResult.Failure)
+        assertEquals("remote_unavailable", (result as AppResult.Failure).error.code)
+        assertTrue(store.conflicts().isNotEmpty())
     }
 
     @Test
@@ -374,16 +425,16 @@ class PlannerRepositoryTest {
         val store = InMemoryPlannerLocalStore()
         val transport = FakeTransport { request ->
             when {
-                request.path == "/sync/push" -> AppResult.Success(
+                request.path == "/api/v1/sync/push" -> AppResult.Success(
                     ApiResponse(
                         200,
                         """{"results":[{"operation_id":"op-1","status":"conflict",""" +
-                            """"conflicting_fields":["title"],"server_version":7,""" +
+                            """"conflict_id":"conflict-1","conflicting_fields":["title"],"server_version":7,""" +
                             """"server_payload":${taskWireJson(id = "task-1", title = "Server title", version = 7L)}}]}""",
                     ),
                 )
-                request.path.startsWith("/sync/pull") -> AppResult.Success(
-                    ApiResponse(200, """{"changes":[],"next_cursor":0,"has_more":false}"""),
+                request.path == "/api/v1/sync/pull" -> AppResult.Success(
+                    ApiResponse(200, """{"changes":[],"next_cursor":"cA","has_more":false}"""),
                 )
                 else -> AppResult.Failure(AppError(code = "unexpected", message = request.path))
             }
@@ -393,12 +444,58 @@ class PlannerRepositoryTest {
         // createTask already attempted a best-effort sync (push -> conflict
         // stored, pull -> empty). The stored conflict must be present and
         // the local task must NOT have been silently overwritten.
+        val push = transport.requests.first()
+        val pushBody = PlannerJson.readObject(push.bodyJson)!!
+        assertEquals(deviceId.value, pushBody["device_id"])
+        @Suppress("UNCHECKED_CAST")
+        val operations = pushBody["operations"] as List<Map<String, Any?>>
+        assertEquals(1, operations.size)
+        assertNull(operations.single()["device_id"])
+        val pull = transport.requests[1]
+        assertEquals("/api/v1/sync/pull", pull.path)
+        val pullBody = PlannerJson.readObject(pull.bodyJson)!!
+        assertNull(pullBody["cursor"])
+        assertEquals(200L, (pullBody["limit"] as Number).toLong())
+        assertEquals("cA", store.pullCursor().value)
+
         val conflict = store.conflicts().single()
+        assertEquals("conflict-1", conflict.id)
         assertEquals("task", conflict.entityType)
         assertEquals(7L, conflict.serverVersion)
         assertEquals(listOf("title"), conflict.conflictingFields)
         assertEquals("Write report", store.task("task-1")?.title)
         assertEquals(OutboxState.BLOCKED_CONFLICT, store.pendingOutbox().single().state)
+    }
+
+    @Test
+    fun syncNow_pushRejected_marksOutboxPermanentlyFailed() = runBlocking {
+        val store = InMemoryPlannerLocalStore()
+        val transport = FakeTransport { request ->
+            when (request.path) {
+                "/api/v1/sync/push" -> AppResult.Success(
+                    ApiResponse(
+                        200,
+                        """{"results":[{"operation_id":"op-1","status":"rejected",""" +
+                            """"entity_version":null,"conflict_id":null,"error_code":"FORBIDDEN"}]}""",
+                    ),
+                )
+                "/api/v1/sync/pull" -> AppResult.Success(
+                    ApiResponse(200, """{"changes":[],"next_cursor":"cA","has_more":false}"""),
+                )
+                else -> AppResult.Failure(AppError(code = "unexpected", message = request.path))
+            }
+        }
+        val repo = newRepo(store, transport, idFactory = { "op-1" })
+
+        repo.createTask(task())
+
+        assertEquals(OutboxState.PERMANENTLY_FAILED, store.pendingOutbox().single().state)
+        assertTrue(store.conflicts().isEmpty())
+        // A permanently failed operation is never retried by a later sync.
+        val before = transport.requests.size
+        repo.syncNow()
+        assertEquals(before + 1, transport.requests.size) // pull only
+        assertEquals("/api/v1/sync/pull", transport.requests.last().path)
     }
 
     private fun taskWireMap(id: String, title: String, version: Long): Map<String, Any?> = mapOf(

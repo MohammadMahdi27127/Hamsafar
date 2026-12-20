@@ -21,6 +21,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import (
@@ -66,6 +67,17 @@ def _uid(value) -> uuid.UUID:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _aware_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _require_version(value, field: str = "expected_version") -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValidationAppError(f"{field} is required and must be a positive integer.",
+                                 details=[{"field": field, "type": "invalid"}])
+    return value
 
 
 # ---------------------------------------------------------------- wire
@@ -136,20 +148,49 @@ class PlannerService:
         return proposal
 
     def _validated_items(self, items: list[dict]) -> list[dict]:
-        if not items:
+        if not isinstance(items, list) or not items:
             raise ValidationAppError("Proposal must contain at least one item.")
         out = []
+        seen_positions: set[int] = set()
         for idx, raw in enumerate(items):
+            if not isinstance(raw, dict):
+                raise ValidationAppError("Each proposal item must be an object.",
+                                         details=[{"field": f"items[{idx}]", "type": "invalid"}])
             item_type = raw.get("item_type")
-            payload = raw.get("payload") or {}
+            if item_type not in ("task", "reminder"):
+                raise ValidationAppError("item_type must be 'task' or 'reminder'.",
+                                         details=[{"field": f"items[{idx}].item_type", "type": "invalid"}])
+            schema_version = raw.get("schema_version") or PAYLOAD_SCHEMA_VERSION
+            if schema_version != PAYLOAD_SCHEMA_VERSION:
+                raise ValidationAppError("Unsupported proposal item schema_version.",
+                                         details=[{"field": f"items[{idx}].schema_version", "type": "unsupported"}])
+            position = raw.get("position", idx)
+            if not isinstance(position, int) or isinstance(position, bool) or position < 0:
+                raise ValidationAppError("position must be a non-negative integer.",
+                                         details=[{"field": f"items[{idx}].position", "type": "invalid"}])
+            if position in seen_positions:
+                raise ValidationAppError("Proposal item positions must be unique.",
+                                         details=[{"field": f"items[{idx}].position", "type": "duplicate"}])
+            seen_positions.add(position)
+            payload = raw.get("payload")
+            if payload is None:
+                payload = {}
             normalized, status, errors = validate_item_payload(item_type, payload)
             out.append({
                 "item_type": item_type, "payload": normalized,
-                "schema_version": raw.get("schema_version") or PAYLOAD_SCHEMA_VERSION,
-                "position": raw.get("position", idx), "validation_status": status,
+                "schema_version": schema_version,
+                "position": position, "validation_status": status,
                 "errors": errors,
             })
         out.sort(key=lambda i: i["position"])
+        task_positions = {i["position"] for i in out if i["item_type"] == "task"}
+        for item in out:
+            if item["item_type"] != "reminder":
+                continue
+            ref = item["payload"].get("task_item_position")
+            if item["validation_status"] == "valid" and ref not in task_positions:
+                item["validation_status"] = "invalid"
+                item["errors"].append("task_item_position must reference an existing task item")
         return out
 
     async def _insert_items(self, session, user_id, proposal_id, items: list[dict]) -> None:
@@ -218,7 +259,7 @@ class PlannerService:
                 if record.status == "completed" and record.response_reference:
                     ref = record.response_reference
                     return int(ref.get("status", 200)), ref.get("body") or {}
-                if record.expires_at > _now():
+                if _aware_utc(record.expires_at) > _now():
                     raise ConflictAppError("Request with this idempotency key is in progress.",
                                            details=[{"field": "Idempotency-Key", "type": "processing"}])
                 await session.delete(record)
@@ -227,7 +268,27 @@ class PlannerService:
                 id=record_id, user_id=_uid(user_id), operation_scope=scope,
                 idempotency_key=key, request_hash=request_hash, status="processing",
                 expires_at=_now() + _IDEMPOTENCY_TTL))
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError:
+                # Concurrent request claimed the same key first. Roll back
+                # our failed insert and replay/refuse based on the winner.
+                await session.rollback()
+                async with self._factory() as replay:
+                    winner = (await replay.execute(select(IdempotencyRecord).where(
+                        IdempotencyRecord.user_id == _uid(user_id),
+                        IdempotencyRecord.operation_scope == scope,
+                        IdempotencyRecord.idempotency_key == key))).scalar_one_or_none()
+                    if winner is None:
+                        raise
+                    if winner.request_hash != request_hash:
+                        raise ConflictAppError("Idempotency key reused with a different payload.",
+                                               code="IDEMPOTENCY_KEY_REUSED")
+                    if winner.status == "completed" and winner.response_reference:
+                        ref = winner.response_reference
+                        return int(ref.get("status", 200)), ref.get("body") or {}
+                    raise ConflictAppError("Request with this idempotency key is in progress.",
+                                           details=[{"field": "Idempotency-Key", "type": "processing"}])
         try:
             async with self._factory() as discard:
                 status, body = await producer(discard)
@@ -281,19 +342,25 @@ class PlannerService:
 
     async def revise_proposal(self, user_id, proposal_id, *, expected_version: int,
                               items: list[dict]) -> dict:
+        expected_version = _require_version(expected_version)
         validated = self._validated_items(items)
         async with self._factory() as session:
             proposal = await self._proposal_or_404(session, user_id, proposal_id)
             if proposal.status not in PROPOSAL_OPEN:
                 raise ConflictAppError(f"Proposal in status '{proposal.status}' cannot be revised.")
-            if int(proposal.version) != int(expected_version):
+            won = await repo.cas_proposal_status(
+                session, user_id=user_id, proposal_id=proposal.id,
+                expected_version=expected_version, from_statuses=PROPOSAL_OPEN,
+                to_status=proposal.status, extra_fields={})
+            if not won:
+                await session.rollback()
                 raise PreconditionFailedError("Proposal version mismatch.",
                                               details=[{"field": "expected_version", "type": "stale"}])
             await session.execute(delete(PlanningProposalItem).where(
                 PlanningProposalItem.proposal_id == proposal.id,
                 PlanningProposalItem.user_id == _uid(user_id)))
             await self._insert_items(session, user_id, proposal.id, validated)
-            proposal.version = int(proposal.version) + 1
+            proposal = await repo.get_proposal(session, user_id, proposal.id)
             await session.flush()
             body = await self._proposal_result(session, user_id, proposal)
             await repo.append_change(session, user_id=user_id, entity_type="planning_proposal",
@@ -306,6 +373,7 @@ class PlannerService:
         """Atomic approval: CAS pending_approval->approved, then create
         every Task/Reminder + sync changes in the SAME transaction.
         Repeated/concurrent approval returns the already-created set."""
+        expected_version = _require_version(expected_version)
         async with self._factory() as session:
             proposal = await self._proposal_or_404(session, user_id, proposal_id)
             if proposal.status == "approved":
@@ -372,6 +440,7 @@ class PlannerService:
             return body
 
     async def reject_proposal(self, user_id, proposal_id, *, expected_version: int) -> dict:
+        expected_version = _require_version(expected_version)
         async with self._factory() as session:
             proposal = await self._proposal_or_404(session, user_id, proposal_id)
             if proposal.status == "rejected":
@@ -438,12 +507,16 @@ class PlannerService:
         if start is not None and due is not None and due < start:
             raise ValidationAppError("due_at must be >= start_at.",
                                      details=[{"field": "due_at", "type": "before_start"}])
+        all_day = data.get("all_day", False)
+        if not isinstance(all_day, bool):
+            raise ValidationAppError("all_day must be a boolean.",
+                                     details=[{"field": "all_day", "type": "invalid"}])
         return Task(
             id=_uid(task_id) if task_id else uuid.uuid4(), user_id=_uid(user_id),
             title=title, description=data.get("description"), status="pending",
             priority=priority, start_at=start, due_at=due,
             timezone=require_timezone(data.get("timezone")),
-            all_day=bool(data.get("all_day", False)), source_type=source_type,
+            all_day=all_day, source_type=source_type,
             source_reference=source_reference, version=1)
 
     async def list_tasks(self, user_id, *, cursor: str | None = None, limit: int = 30) -> dict:
@@ -469,7 +542,7 @@ class PlannerService:
             return task_wire(task)
 
     async def patch_task(self, user_id, task_id, data: dict) -> dict:
-        expected = data.get("expected_version")
+        expected = _require_version(data.get("expected_version"))
         async with self._factory() as session:
             task = await repo.get_task(session, user_id, task_id)
             if task is None:
@@ -543,6 +616,8 @@ class PlannerService:
         return fields
 
     async def complete_task(self, user_id, task_id, *, expected_version=None) -> dict:
+        if expected_version is not None:
+            expected_version = _require_version(expected_version)
         async with self._factory() as session:
             task = await repo.get_task(session, user_id, task_id)
             if task is None:
@@ -553,6 +628,7 @@ class PlannerService:
                                            {"status": "completed"})
 
     async def reschedule_task(self, user_id, task_id, data: dict) -> dict:
+        expected = _require_version(data.get("expected_version"))
         if not any(k in data for k in ("start_at", "due_at", "timezone")):
             raise ValidationAppError("Reschedule requires at least one of start_at/due_at/timezone.")
         async with self._factory() as session:
@@ -560,9 +636,10 @@ class PlannerService:
             if task is None:
                 raise NotFoundAppError("Task not found.")
             fields = self._patched_task_fields(task, data)
-            return await self._mutate_task(session, user_id, task, data.get("expected_version"), fields)
+            return await self._mutate_task(session, user_id, task, expected, fields)
 
     async def delete_task(self, user_id, task_id, *, expected_version: int) -> None:
+        expected_version = _require_version(expected_version)
         async with self._factory() as session:
             task = await repo.get_task(session, user_id, task_id, include_deleted=True)
             if task is None:
@@ -628,6 +705,7 @@ class PlannerService:
             return body
 
     async def patch_reminder(self, user_id, reminder_id, data: dict) -> dict:
+        expected = _require_version(data.get("expected_version"))
         async with self._factory() as session:
             reminder = await repo.get_reminder(session, user_id, reminder_id)
             if reminder is None:
@@ -650,20 +728,13 @@ class PlannerService:
                 fields["remind_at"] = _parse(data["remind_at"])
             if "timezone" in data:
                 fields["timezone"] = require_timezone(data["timezone"])
-            expected = data.get("expected_version")
-            if expected is None:
-                reminder.version = int(reminder.version) + 1
-                for k, v in fields.items():
-                    setattr(reminder, k, v)
-                await session.flush()
-            else:
-                won = await repo.cas_entity_version(session, TaskReminder, user_id=user_id,
-                                                    entity_id=reminder.id,
-                                                    expected_version=int(expected), fields=fields)
-                if not won:
-                    raise PreconditionFailedError("Reminder version mismatch.",
-                                                  details=[{"field": "expected_version", "type": "stale"}])
-                await session.refresh(reminder)
+            won = await repo.cas_entity_version(session, TaskReminder, user_id=user_id,
+                                                entity_id=reminder.id,
+                                                expected_version=expected, fields=fields)
+            if not won:
+                raise PreconditionFailedError("Reminder version mismatch.",
+                                              details=[{"field": "expected_version", "type": "stale"}])
+            await session.refresh(reminder)
             body = reminder_wire(reminder)
             await repo.append_change(session, user_id=user_id, entity_type="task_reminder",
                                      entity_id=reminder.id, entity_version=reminder.version,
@@ -671,7 +742,8 @@ class PlannerService:
             await session.commit()
             return body
 
-    async def delete_reminder(self, user_id, reminder_id, *, expected_version=None) -> None:
+    async def delete_reminder(self, user_id, reminder_id, *, expected_version: int) -> None:
+        expected_version = _require_version(expected_version)
         async with self._factory() as session:
             reminder = await repo.get_reminder(session, user_id, reminder_id)
             if reminder is None:
@@ -681,18 +753,13 @@ class PlannerService:
             if reminder.status not in ("scheduled", "delivered", "failed"):
                 raise ConflictAppError(f"Reminder in status '{reminder.status}' cannot be deleted.")
             fields = {"status": "cancelled"}
-            if expected_version is None:
-                reminder.version = int(reminder.version) + 1
-                reminder.status = "cancelled"
-                await session.flush()
-            else:
-                won = await repo.cas_entity_version(session, TaskReminder, user_id=user_id,
-                                                    entity_id=reminder.id,
-                                                    expected_version=int(expected_version), fields=fields)
-                if not won:
-                    raise PreconditionFailedError("Reminder version mismatch.",
-                                                  details=[{"field": "expected_version", "type": "stale"}])
-                await session.refresh(reminder)
+            won = await repo.cas_entity_version(session, TaskReminder, user_id=user_id,
+                                                entity_id=reminder.id,
+                                                expected_version=expected_version, fields=fields)
+            if not won:
+                raise PreconditionFailedError("Reminder version mismatch.",
+                                              details=[{"field": "expected_version", "type": "stale"}])
+            await session.refresh(reminder)
             await repo.append_change(session, user_id=user_id, entity_type="task_reminder",
                                      entity_id=reminder.id, entity_version=reminder.version,
                                      operation="delete", payload=None)
@@ -749,10 +816,14 @@ class PlannerService:
 # ---------------------------------------------------------------- misc
 
 def _parse(value) -> datetime:
-    if isinstance(value, datetime):
-        return _parse_dt(value)
-    from app.domains.planner.payloads import _parse_ts
-    return _parse_ts(value)
+    try:
+        if isinstance(value, datetime):
+            return _parse_dt(value)
+        from app.domains.planner.payloads import _parse_ts
+        return _parse_ts(value)
+    except (ValueError, TypeError) as exc:
+        raise ValidationAppError("Invalid timestamp; expected RFC 3339 with offset.",
+                                 details=[{"field": "timestamp", "type": "invalid"}]) from exc
 
 
 def _parse_dt(value: datetime) -> datetime:

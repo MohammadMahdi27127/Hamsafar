@@ -926,6 +926,9 @@ components:
               entity_version: { type: ["integer", "null"], format: int64 }
               conflict_id: { type: ["string", "null"], format: uuid }
               error_code: { type: ["string", "null"] }
+              conflicting_fields: { type: array, items: { type: string }, description: 'Additive, present on conflict results' }
+              server_version: { type: ["integer", "null"], format: int64, description: 'Additive, present on conflict results' }
+              server_payload: { type: ["object", "null"], description: 'Additive, present on conflict results' }
     SyncPullRequest:
       type: object
       properties:

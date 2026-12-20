@@ -70,6 +70,24 @@ The canonical contracts and actual implementations remain the source of truth. T
 
 This local disposable PostgreSQL run verifies dialect behavior and schema constraints; it does not resolve B-01 (production PostgreSQL DBaaS plan/TLS/PITR) and must not be reported as production infrastructure verification.
 
+## Implementation Evidence - Planner/Sync/Calendar Hardening (2026-12-20)
+
+This records verified Phase 3 hardening evidence; it is not a formal phase closure and does not change the contract classifications above.
+
+| Area | Contract | Implementation | Acceptance Evidence | Status |
+|---|---|---|---|---|
+| Planner payload and version validation | C-08, OPENAPI Planner | Strict proposal item v1 schema (unique positions, `item_type` enum, `all_day` JSON boolean only); approve/reject/revise require positive `expected_version`; revise uses CAS and atomic item replacement; task/reminder patch/reschedule/delete require expected version; invalid timestamps map to `422` | `backend/tests/unit/test_planner.py`; HTTP validation tests cover missing expected versions and strict `all_day` | VERIFIED (SQLite unit + HTTP) |
+| Sync push/pull/conflict hardening | C-06, SYNC_CONTRACT, OPENAPI Sync | Top-level `device_id`; malformed operations rejected; operation-id race replays committed result; delete requires `base_version`; task delete cancels scheduled reminders and emits reminder changes; conflict results additively include `conflicting_fields`, `server_version`, `server_payload`; pull cursor/limit validated; resolve requires `expected_server_version` and is idempotent under `sync.resolve:{conflict_id}` | `backend/tests/unit/test_sync.py` (service + HTTP); Android wire expectations in `PlannerRepositoryTest` | VERIFIED (SQLite unit + HTTP; Android JVM) |
+| Android planner/sync wire alignment | C-06, ANDROID_DATA_CONTRACT | All planner/sync calls use `/api/v1`; push sends top-level `device_id`; pull uses POST JSON with nullable cursor and opaque string cursor; backend conflict IDs/server versions/payloads stored; `rejected` is terminal (`PERMANENTLY_FAILED`); resolve uses deterministic `Idempotency-Key` + `If-Match` and backend payload | `android/feature/planner/src/test/.../PlannerRepositoryTest.kt` | VERIFIED (Android JVM tests) |
+| Calendar OAuth/sync hardening | C-08, Calendar OPENAPI (additive paths flagged) | OAuth state has nonce and single-use user-scoped claim; write opt-in only retained when reauthorization still grants write scope; all-day events receive a nonempty exclusive end date; revoked/missing connection guarded; sync uses stale-aware `running` CAS claim (`SYNC_IN_PROGRESS`); outbound guards stale tasks/records | `backend/tests/unit/test_calendar.py` (17 tests) | VERIFIED with deterministic Google fake (SQLite unit); real Google OAuth still B-06 |
+
+**Test run evidence (2026-12-20):**
+
+- `py -3.12 -m pytest tests/unit -q` -> `113 passed` (backend unit suite, including planner/sync/calendar).
+- `HAMSAFAR_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:55432/postgres py -3.12 -m pytest tests/integration/test_migrations.py tests/integration/test_agent_run_idempotency_postgres.py -q` -> `8 passed` (disposable local PostgreSQL 18.7).
+- `.\gradlew.bat testDebugUnitTest --console=plain` -> `BUILD SUCCESSFUL` (Android JVM tests).
+- Not yet verified: live Google OAuth/API, physical Android device, recurrence (B-11), production PostgreSQL DBaaS (B-01), PostgreSQL-specific execution of the new calendar OAuth-state/sync-claim paths.
+
 ## Summary Statistics
 
 | Metric | Count |

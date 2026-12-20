@@ -40,7 +40,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.core.errors import (
@@ -50,8 +51,8 @@ from app.core.errors import (
     ValidationAppError,
 )
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
-from app.db.models.calendar import CalendarConnection, CalendarSyncRecord
-from app.db.models.planner import Task
+from app.db.models.calendar import CalendarConnection, CalendarSyncRecord, CalendarSyncState
+from app.db.models.planner import IdempotencyRecord, Task
 from app.domains.calendar import repository as repo
 from app.domains.planner.repository import append_change, get_task
 from app.domains.planner.timeutil import require_timezone
@@ -67,6 +68,8 @@ from app.providers.google.client import (
 
 _EXT_PROP = "hamsafar_task_id"
 _STATE_TTL = timedelta(minutes=10)
+_STATE_CLAIM_SCOPE = "calendar.oauth.state"
+_SYNC_CLAIM_STALE = timedelta(minutes=10)
 _TOKEN_SKEW = timedelta(seconds=60)
 _PUSHABLE_STATUSES = {"pending", "todo", "in_progress"}
 _FULL_SYNC_WINDOW = timedelta(days=30)
@@ -125,7 +128,10 @@ def _event_fields(event: dict) -> dict | None:
         all_day = False
     elif start.get("date"):
         start_at = _parse_dt(start["date"] + "T00:00:00+00:00")
-        due_at = _parse_dt((end.get("date") or start["date"]) + "T00:00:00+00:00")
+        end_text = end.get("date")
+        if not end_text or _parse_dt(end_text + "T00:00:00+00:00") <= start_at:
+            end_text = (start_at.date() + timedelta(days=1)).isoformat()
+        due_at = _parse_dt(end_text + "T00:00:00+00:00")
         all_day = True
     else:
         return None
@@ -148,8 +154,12 @@ def _event_body(task: Task) -> dict:
         "extendedProperties": {"private": {_EXT_PROP: str(task.id)}},
     }
     if task.all_day:
-        body["start"] = {"date": start_at.date().isoformat()}
-        body["end"] = {"date": due_at.date().isoformat()}
+        start_date = start_at.date()
+        end_date = due_at.date()
+        if end_date <= start_date:
+            end_date = start_date + timedelta(days=1)
+        body["start"] = {"date": start_date.isoformat()}
+        body["end"] = {"date": end_date.isoformat()}
     else:
         body["start"] = {"dateTime": start_at.isoformat(), "timeZone": task.timezone}
         body["end"] = {"dateTime": due_at.isoformat(), "timeZone": task.timezone}
@@ -251,9 +261,29 @@ class CalendarService:
             raise ValidationAppError("Expired OAuth state; restart the connection flow.")
         if str(payload.get("uid")) != str(user_id):
             raise ValidationAppError("OAuth state does not belong to this user.")
-        if not payload.get("verifier"):
+        if not payload.get("verifier") or not payload.get("nonce"):
             raise ValidationAppError("Invalid OAuth state.")
         return payload
+
+    async def _claim_oauth_state(self, user_id, payload: dict) -> None:
+        """Make an OAuth state single-use across callbacks/processes using
+        the shared user-scoped idempotency store (no schema addition)."""
+        nonce = str(payload["nonce"])
+        expires_at = datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc)
+        async with self._factory() as session:
+            session.add(IdempotencyRecord(
+                id=uuid.uuid4(), user_id=_uid(user_id),
+                operation_scope=_STATE_CLAIM_SCOPE, idempotency_key=nonce,
+                request_hash=hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+                status="completed",
+                response_reference={"status": 200, "body": {"used": True}},
+                expires_at=expires_at))
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                raise ValidationAppError(
+                    "OAuth state has already been used; restart the connection flow.")
 
     # -- OAuth entry points -----------------------------------------------------
     async def start_oauth(self, user_id, *, write: bool = False,
@@ -329,6 +359,7 @@ class CalendarService:
     async def complete_oauth(self, user_id, *, code: str, state: str) -> dict:
         self._require_configured()
         payload = self._decode_state(user_id, state)
+        await self._claim_oauth_state(user_id, payload)
         client = self._client()
         try:
             tokens = await client.exchange_code(
@@ -365,12 +396,14 @@ class CalendarService:
                 await session.flush()
             if account_id:
                 conn.provider_account_id = str(account_id)
+            prior_write_enabled = bool(conn.write_enabled)
             self._store_tokens(conn, tokens, requested_scopes=requested)
             conn.status = "connected"
             conn.revoked_at = None
             conn.connected_at = conn.connected_at or _now()
-            if payload.get("write") and granted_write:
-                conn.write_enabled = True
+            granted_write = SCOPE_WRITE in (conn.granted_scopes or [])
+            conn.write_enabled = bool(
+                granted_write and (prior_write_enabled or bool(payload.get("write"))))
             await session.commit()
             await session.refresh(conn)
             return _serialize_connection(conn)
@@ -452,6 +485,11 @@ class CalendarService:
             raise
         async with self._factory() as session:
             conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             self._store_tokens(conn, fresh, requested_scopes=list(conn.granted_scopes or []))
             await session.commit()
         return fresh.access_token
@@ -459,6 +497,11 @@ class CalendarService:
     async def _selected_calendar(self, user_id, connection_id, access_token: str) -> str:
         async with self._factory() as session:
             conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             selected = conn.calendar_id
         if selected:
             return selected
@@ -469,6 +512,11 @@ class CalendarService:
                                    code="NO_CALENDAR")
         async with self._factory() as session:
             conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             conn.calendar_id = primary["id"]
             await repo.ensure_sync_state(session, user_id, connection_id, primary["id"])
             await session.commit()
@@ -495,6 +543,11 @@ class CalendarService:
                                      details=[{"field": "calendar_id", "type": "not_found"}])
         async with self._factory() as session:
             conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             conn.calendar_id = calendar_id
             await repo.ensure_sync_state(session, user_id, connection_id, calendar_id)
             await session.commit()
@@ -562,13 +615,19 @@ class CalendarService:
         # cursor becomes visible only with the fully committed batch.
         dek = self._crypto.unwrap_dek(conn.token_dek_ciphertext)
         async with self._factory() as session:
+            live_conn = await repo.get_connection(session, user_id, conn.id)
+            if live_conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if live_conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             for event in events:
                 await self._apply_inbound_event(session, user_id, conn, calendar_id, event, summary)
             state = await repo.ensure_sync_state(session, user_id, conn.id, calendar_id)
             state.sync_token_ciphertext = (
                 self._crypto.encrypt_with_dek(dek, next_sync_token) if next_sync_token else None)
             state.last_synced_at = _now()
-            state.status = "idle"
+            state.status = "running"
             state.last_error_code = None
             await session.commit()
 
@@ -715,6 +774,38 @@ class CalendarService:
         return await PlannerService(self._factory).run_idempotent(
             user_id, scope=scope, key=key, request_obj=request_obj, producer=producer)
 
+    async def _claim_sync(self, user_id, connection_id, calendar_id: str) -> None:
+        async with self._factory() as session:
+            state = await repo.ensure_sync_state(session, user_id, connection_id, calendar_id)
+            await session.commit()
+            expected_status = state.status
+            now = _now()
+            if expected_status == "running" and _aware(state.updated_at) > now - _SYNC_CLAIM_STALE:
+                raise ConflictAppError("Calendar sync is already running for this calendar.",
+                                       code="SYNC_IN_PROGRESS")
+            result = await session.execute(
+                update(CalendarSyncState).where(
+                    CalendarSyncState.id == state.id,
+                    CalendarSyncState.status == expected_status,
+                ).values(status="running", last_error_code=None, updated_at=now)
+            )
+            await session.commit()
+            if result.rowcount != 1:
+                raise ConflictAppError("Calendar sync is already running for this calendar.",
+                                       code="SYNC_IN_PROGRESS")
+
+    async def _release_sync(self, user_id, conn_id, calendar_id: str) -> None:
+        async with self._factory() as session:
+            result = await session.execute(
+                update(CalendarSyncState).where(
+                    CalendarSyncState.user_id == _uid(user_id),
+                    CalendarSyncState.connection_id == conn_id,
+                    CalendarSyncState.calendar_id == calendar_id,
+                    CalendarSyncState.status == "running",
+                ).values(status="idle")
+            )
+            await session.commit()
+
     async def sync_connection(self, user_id, connection_id) -> dict:
         self._require_configured()
         async with self._factory() as session:
@@ -741,18 +832,27 @@ class CalendarService:
                 return summary
             raise
         calendar_id = await self._selected_calendar(user_id, connection_id, access)
-        async with self._factory() as session:
-            conn = await repo.get_connection(session, user_id, connection_id)
-            conn_snapshot = _conn_snapshot(conn)
+        await self._claim_sync(user_id, connection_id, calendar_id)
         try:
-            await self._inbound_phase(user_id, conn_snapshot, access, calendar_id, summary)
-        except GoogleApiError as exc:
-            summary["status"] = "error"
-            summary["error_code"] = exc.code
+            async with self._factory() as session:
+                conn = await repo.get_connection(session, user_id, connection_id)
+                if conn is None:
+                    raise NotFoundAppError("Calendar connection not found.")
+                if conn.status == "revoked":
+                    raise ConflictAppError("Calendar connection is revoked.",
+                                           code="CONNECTION_REVOKED")
+                conn_snapshot = _conn_snapshot(conn)
+            try:
+                await self._inbound_phase(user_id, conn_snapshot, access, calendar_id, summary)
+            except GoogleApiError as exc:
+                summary["status"] = "error"
+                summary["error_code"] = exc.code
+                return summary
+            await self._outbound_phase_impl(user_id, conn_snapshot, access, calendar_id, summary)
+            summary["status"] = "idle"
             return summary
-        await self._outbound_phase_impl(user_id, conn_snapshot, access, calendar_id, summary)
-        summary["status"] = "idle"
-        return summary
+        finally:
+            await self._release_sync(user_id, conn_snapshot.id, calendar_id)
 
     async def _outbound_phase_impl(self, user_id, conn, access: str,
                                    calendar_id: str, summary: dict) -> None:
@@ -831,7 +931,15 @@ class CalendarService:
                 continue
             # Claim: pending record with the local version snapshot.
             async with self._factory() as session:
+                live_conn = await repo.get_connection(session, user_id, conn.id)
+                if live_conn is None:
+                    raise NotFoundAppError("Calendar connection not found.")
+                if live_conn.status == "revoked":
+                    raise ConflictAppError("Calendar connection is revoked.",
+                                           code="CONNECTION_REVOKED")
                 task = await get_task(session, user_id, task_id)
+                if task is None:
+                    continue
                 record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
                 if record is None:
                     record = CalendarSyncRecord(
@@ -868,6 +976,8 @@ class CalendarService:
                 continue
             async with self._factory() as session:
                 record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
+                if record is None:
+                    continue
                 task = await get_task(session, user_id, task_id)
                 record.remote_event_id = remote_id
                 record.provider_version = new_etag

@@ -1,4 +1,4 @@
-"""Calendar HTTP endpoints (Phase 6, OPENAPI Calendar paths).
+"""Calendar HTTP endpoints (OPENAPI Calendar paths).
 
 Canonical OPENAPI paths: GET /calendar/connections,
 POST /calendar/oauth/start, POST /calendar/oauth/callback,

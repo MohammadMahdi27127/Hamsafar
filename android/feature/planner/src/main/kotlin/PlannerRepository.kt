@@ -152,7 +152,7 @@ class PlannerRepository(
         val response = activeTransport.execute(
             ApiRequest(
                 method = "POST",
-                path = "/planner/proposals/${proposal.id}/approve",
+                path = "/api/v1/planner/proposals/${proposal.id}/approve",
                 headers = mapOf(
                     "Idempotency-Key" to "approve:${proposal.id}:${proposal.version}",
                     "If-Match" to "\"v${proposal.version}\"",
@@ -198,7 +198,7 @@ class PlannerRepository(
         val response = activeTransport.execute(
             ApiRequest(
                 method = "POST",
-                path = "/planner/proposals/${proposal.id}/reject",
+                path = "/api/v1/planner/proposals/${proposal.id}/reject",
                 headers = mapOf(
                     "Idempotency-Key" to "reject:${proposal.id}:${proposal.version}",
                     "If-Match" to "\"v${proposal.version}\"",
@@ -235,7 +235,7 @@ class PlannerRepository(
         val response = activeTransport.execute(
             ApiRequest(
                 method = "POST",
-                path = "/planner/proposals/${proposal.id}/revise",
+                path = "/api/v1/planner/proposals/${proposal.id}/revise",
                 headers = mapOf(
                     "Idempotency-Key" to "revise:${proposal.id}:${proposal.version}",
                     "If-Match" to "\"v${proposal.version}\"",
@@ -261,36 +261,54 @@ class PlannerRepository(
     suspend fun resolveConflict(conflictId: String, keepClient: Boolean): AppResult<Unit> {
         val conflict = store.conflicts().firstOrNull { it.id == conflictId }
             ?: return AppResult.Failure(AppError(code = "conflict_not_found", message = "Conflict not found."))
-        if (!keepClient) {
-            val server = store.serverPayloadForConflict(conflictId)
-            if (server != null && conflict.entityType == "task") {
-                parseTask(server)?.let { store.putTaskWithOutbox(it, null) }
-            }
-            store.pendingOutbox().filter { it.entityId == conflict.entityId }
-                .forEach { store.updateOutbox(it.operationId) { op -> op.copy(state = OutboxState.CANCELLED) } }
-            store.clearConflict(conflictId)
-            return AppResult.Success(Unit)
+        val activeTransport = transport
+            ?: return AppResult.Failure(remoteUnavailable("conflict resolution"))
+        val resolution = if (keepClient) "keep_client" else "keep_server"
+        val response = activeTransport.execute(
+            ApiRequest(
+                method = "POST",
+                path = "/api/v1/sync/conflicts/$conflictId/resolve",
+                headers = mapOf(
+                    "Idempotency-Key" to "resolve:$conflictId:${conflict.serverVersion}:$resolution",
+                    "If-Match" to "\"v${conflict.serverVersion}\"",
+                ),
+                bodyJson = PlannerJson.write(
+                    mapOf(
+                        "resolution" to resolution,
+                        "expected_server_version" to conflict.serverVersion,
+                    )
+                ),
+            )
+        )
+        val body = when (response) {
+            is AppResult.Failure -> return response
+            is AppResult.Success -> response.value.bodyJson
         }
-        // NOTE: braces + explicit type are load-bearing here. Without them,
-        // `if (...) task else null ?: return ...` parses the elvis as part
-        // of the else branch only, leaving `local` typed PlannerTask?.
-        val local: PlannerTask = if (conflict.entityType == "task") {
-            store.task(conflict.entityId)
-        } else {
-            null
-        } ?: return AppResult.Failure(
-            AppError(code = "conflict_local_missing", message = "Local entity missing for force-push."),
-        )
-        val operation = SyncOutboxOperation(
-            operationId = idFactory(), deviceId = deviceIdProvider(),
-            entityType = conflict.entityType, entityId = conflict.entityId,
-            operation = "update", baseVersion = conflict.serverVersion,
-            payload = taskWirePayload(local),
-        )
-        store.putTaskWithOutbox(local, operation)
+        val parsed = PlannerJson.readObject(body)
+            ?: return AppResult.Failure(
+                AppError(code = "malformed_response", message = "Malformed conflict resolution response."),
+            )
+        @Suppress("UNCHECKED_CAST")
+        val payload = parsed["payload"] as? Map<String, Any?>
+            ?: return AppResult.Failure(
+                AppError(code = "malformed_response", message = "Malformed conflict resolution response."),
+            )
+        when (conflict.entityType) {
+            "task" -> {
+                val task = parseTask(payload) ?: return AppResult.Failure(
+                    AppError(code = "malformed_response", message = "Malformed conflict resolution response."),
+                )
+                store.putTaskWithOutbox(task, null)
+            }
+            "task_reminder" -> {
+                val reminder = parseReminder(payload) ?: return AppResult.Failure(
+                    AppError(code = "malformed_response", message = "Malformed conflict resolution response."),
+                )
+                store.putReminder(reminder)
+            }
+        }
         store.pendingOutbox().filter {
-            it.entityId == conflict.entityId && it.operationId != operation.operationId &&
-                it.state == OutboxState.BLOCKED_CONFLICT
+            it.entityId == conflict.entityId && it.state == OutboxState.BLOCKED_CONFLICT
         }.forEach { store.updateOutbox(it.operationId) { op -> op.copy(state = OutboxState.CANCELLED) } }
         store.clearConflict(conflictId)
         syncNowBestEffort()
@@ -319,7 +337,6 @@ class PlannerRepository(
         val wireOps = pending.map { op ->
             mapOf<String, Any?>(
                 "operation_id" to op.operationId,
-                "device_id" to op.deviceId.value,
                 "entity_type" to op.entityType,
                 "entity_id" to op.entityId,
                 "operation" to op.operation,
@@ -330,8 +347,13 @@ class PlannerRepository(
         }
         val response = activeTransport.execute(
             ApiRequest(
-                method = "POST", path = "/sync/push",
-                bodyJson = PlannerJson.write(mapOf("operations" to wireOps)),
+                method = "POST", path = "/api/v1/sync/push",
+                bodyJson = PlannerJson.write(
+                    mapOf(
+                        "device_id" to deviceIdProvider().value,
+                        "operations" to wireOps,
+                    )
+                ),
             )
         )
         val body = when (response) {
@@ -372,17 +394,24 @@ class PlannerRepository(
                         .map { it.toString() }
                     @Suppress("UNCHECKED_CAST")
                     val server = result["server_payload"] as? Map<String, Any?>
+                    val conflictId = result["conflict_id"] as? String ?: opId
+                    val serverVersion = (result["server_version"] as? Number)?.toLong()
+                        ?: (result["entity_version"] as? Number)?.toLong()
+                        ?: -1L
                     store.putConflict(
                         PlannerConflict(
-                            id = opId,
+                            id = conflictId,
                             entityType = op.entityType,
                             entityId = op.entityId,
                             baseVersion = op.baseVersion,
-                            serverVersion = ((result["server_version"] as? Number)?.toLong() ?: -1L),
+                            serverVersion = serverVersion,
                             conflictingFields = fields,
                         ),
                         server,
                     )
+                }
+                "rejected" -> store.updateOutbox(opId) {
+                    it.copy(state = OutboxState.PERMANENTLY_FAILED, attemptCount = it.attemptCount + 1)
                 }
                 "failed" -> store.updateOutbox(opId) {
                     it.copy(state = OutboxState.RETRY_WAIT, attemptCount = it.attemptCount + 1)
@@ -396,9 +425,14 @@ class PlannerRepository(
         val activeTransport = transport
             ?: return AppResult.Failure(remoteUnavailable("synchronization"))
         while (true) {
-            val cursor = store.pullCursor().value
+            val storedCursor = store.pullCursor().value
+            val cursor = storedCursor.takeIf { it.isNotBlank() && it != "0" }
             val response = activeTransport.execute(
-                ApiRequest(method = "GET", path = "/sync/pull?cursor=$cursor&limit=200")
+                ApiRequest(
+                    method = "POST",
+                    path = "/api/v1/sync/pull",
+                    bodyJson = PlannerJson.write(mapOf("cursor" to cursor, "limit" to 200)),
+                )
             )
             val body = when (response) {
                 is AppResult.Failure -> return response
@@ -412,10 +446,15 @@ class PlannerRepository(
                 applyChange(change)
             }
             // Cursor advances only after the whole page is applied.
-            val next = (parsed["next_cursor"] as? Number)?.toLong()
-            if (next != null) store.advanceCursor(SyncCursor(next.toString()))
+            val next = parsed["next_cursor"] as? String
+            if (next != null) store.advanceCursor(SyncCursor(next))
             val hasMore = parsed["has_more"] as? Boolean ?: false
             if (!hasMore) return AppResult.Success(Unit)
+            if (next == null) {
+                return AppResult.Failure(
+                    AppError(code = "malformed_response", message = "Pull page missing next_cursor."),
+                )
+            }
         }
     }
 

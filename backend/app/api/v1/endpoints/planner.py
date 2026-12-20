@@ -33,6 +33,14 @@ def _require_key(key: str | None) -> str:
     return key
 
 
+def _expected_version(body: dict) -> int:
+    value = body.get("expected_version") if isinstance(body, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValidationAppError("expected_version is required and must be a positive integer.",
+                                 details=[{"field": "expected_version", "type": "invalid"}])
+    return value
+
+
 # -- proposals -------------------------------------------------------------
 
 @router.get("/proposals/{proposal_id}")
@@ -50,9 +58,11 @@ async def approve_proposal(proposal_id: str, body: dict = Body(...),
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
 
+    expected = _expected_version(body)
+
     async def producer(session):
         result = await service.approve_proposal(user_id, proposal_id,
-                                                expected_version=int(body.get("expected_version")))
+                                                expected_version=expected)
         return 200, result
 
     _, result = await service.run_idempotent(
@@ -69,9 +79,11 @@ async def reject_proposal(proposal_id: str, body: dict = Body(...),
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
 
+    expected = _expected_version(body)
+
     async def producer(session):
         result = await service.reject_proposal(user_id, proposal_id,
-                                               expected_version=int(body.get("expected_version")))
+                                               expected_version=expected)
         return 200, result
 
     _, result = await service.run_idempotent(
@@ -88,10 +100,15 @@ async def revise_proposal(proposal_id: str, body: dict = Body(...),
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
 
+    expected = _expected_version(body)
+    if "items" not in body:
+        raise ValidationAppError("items is required.",
+                                 details=[{"field": "items", "type": "missing"}])
+
     async def producer(session):
         result = await service.revise_proposal(
-            user_id, proposal_id, expected_version=int(body.get("expected_version")),
-            items=body.get("items") or [])
+            user_id, proposal_id, expected_version=expected,
+            items=body.get("items"))
         return 200, result
 
     _, result = await service.run_idempotent(
@@ -209,7 +226,7 @@ async def patch_reminder(reminder_id: str, body: dict = Body(...),
 
 
 @router.delete("/reminders/{reminder_id}", status_code=204)
-async def delete_reminder(reminder_id: str, expected_version: int | None = Query(default=None),
+async def delete_reminder(reminder_id: str, expected_version: int = Query(...),
                           identity=Depends(require_authenticated_identity),
                           service=Depends(get_planner_service)):
     await service.delete_reminder(_user_id(identity), reminder_id,

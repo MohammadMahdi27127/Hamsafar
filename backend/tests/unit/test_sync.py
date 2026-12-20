@@ -110,6 +110,9 @@ def test_push_update_disjoint_merge_and_conflict_resolution(tmp_path):
         out = await sync.push(USER, device_id=DEVICE, operations=[stale])
         result = out["results"][0]
         assert result["status"] == "conflict" and result["conflict_id"]
+        assert result["conflicting_fields"] == ["title"]
+        assert result["server_version"] == 3
+        assert result["server_payload"]["title"] == "Server title"
         # Replay of the conflicted op returns conflict again, no new write.
         replay = await sync.push(USER, device_id=DEVICE, operations=[stale])
         assert replay["results"][0]["status"] == "conflict"
@@ -214,6 +217,105 @@ def test_push_ownership_and_device_checks(tmp_path):
         assert statuses[poison["operation_id"]] == "rejected"
         assert statuses[good["operation_id"]] == "applied"
     _run(scenario, tmp_path)
+
+
+def test_push_delete_requires_base_version_and_cancels_reminders(tmp_path):
+    async def scenario(factory):
+        sync = SyncService(factory)
+        planner = PlannerService(factory)
+        task = await planner.create_task(USER, {
+            "title": "T", "timezone": "UTC", "due_at": "2026-12-20T10:00:00Z"})
+        reminder = await planner.create_reminder(USER, {
+            "task_id": task["id"], "remind_at": "2026-12-20T09:00:00Z", "timezone": "UTC"})
+        missing = _op("task", task["id"], "delete", {}, base_version=None)
+        out = await sync.push(USER, device_id=DEVICE, operations=[missing])
+        assert out["results"][0]["status"] == "rejected"
+        assert out["results"][0]["error_code"] == "BASE_VERSION_REQUIRED"
+        delete = _op("task", task["id"], "delete", {}, base_version=task["version"])
+        out = await sync.push(USER, device_id=DEVICE, operations=[delete])
+        assert out["results"][0]["status"] == "applied"
+        page = await sync.pull(USER, cursor=None, limit=50)
+        types = [(c["entity_type"], c["operation"]) for c in page["changes"]]
+        assert ("task_reminder", "upsert") in types
+        reminder_changes = [c for c in page["changes"]
+                            if c["entity_type"] == "task_reminder"]
+        assert reminder_changes[-1]["payload"]["status"] == "cancelled"
+        assert reminder_changes[-1]["payload"]["id"] == reminder["id"]
+    _run(scenario, tmp_path)
+
+
+def test_push_rejects_invalid_reminder_payloads(tmp_path):
+    async def scenario(factory):
+        sync = SyncService(factory)
+        planner = PlannerService(factory)
+        task = await planner.create_task(USER, {"title": "T", "timezone": "UTC"})
+        bad_channel = _op("task_reminder", uuid.uuid4(), "create", {
+            "task_id": task["id"], "remind_at": "2026-12-20T09:00:00Z",
+            "timezone": "UTC", "delivery_channel": "carrier_pigeon"})
+        out = await sync.push(USER, device_id=DEVICE, operations=[bad_channel])
+        assert out["results"][0]["status"] == "rejected"
+        cancelled = await planner.patch_task(
+            USER, task["id"], {"status": "cancelled", "expected_version": 1})
+        assert cancelled["status"] == "cancelled"
+        bad_parent = _op("task_reminder", uuid.uuid4(), "create", {
+            "task_id": task["id"], "remind_at": "2026-12-20T09:00:00Z", "timezone": "UTC"})
+        out = await sync.push(USER, device_id=DEVICE, operations=[bad_parent])
+        assert out["results"][0]["status"] == "rejected"
+        bad_all_day = _op("task", uuid.uuid4(), "create", {
+            "title": "T", "timezone": "UTC", "all_day": "yes"})
+        out = await sync.push(USER, device_id=DEVICE, operations=[bad_all_day])
+        assert out["results"][0]["status"] == "rejected"
+    _run(scenario, tmp_path)
+
+
+def test_http_sync_bootstrap_pull_and_conflict_resolve(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.deps import get_sync_service
+    from app.core.security import require_authenticated_identity
+    from app.main import create_app
+
+    engine, factory = asyncio.run(_setup(tmp_path))
+    app = create_app()
+    app.dependency_overrides[require_authenticated_identity] = lambda: {"user_id": USER}
+    app.dependency_overrides[get_sync_service] = lambda: SyncService(factory)
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        assert client.post("/api/v1/sync/bootstrap", headers={"Idempotency-Key": "b-1"},
+                           json={}).status_code == 422
+        boot = client.post("/api/v1/sync/bootstrap", headers={"Idempotency-Key": "b-1"},
+                           json={"device_id": DEVICE, "last_cursor": None})
+        assert boot.status_code == 200, boot.text
+        assert client.post("/api/v1/sync/pull", json={"cursor": 5}).status_code == 422
+        assert client.post("/api/v1/sync/pull", json={"limit": True}).status_code == 422
+        assert client.post("/api/v1/sync/pull", json={}).status_code == 200
+
+        planner = PlannerService(factory)
+        task = asyncio.run(planner.create_task(USER, {"title": "Server", "timezone": "UTC"}))
+        asyncio.run(planner.patch_task(USER, task["id"],
+                                       {"title": "Server 2", "expected_version": 1}))
+        conflict_op = _op("task", task["id"], "update", {"title": "Client"},
+                          base_version=1)
+        pushed = client.post("/api/v1/sync/push",
+                             json={"device_id": DEVICE, "operations": [conflict_op]})
+        assert pushed.status_code == 200, pushed.text
+        result = pushed.json()["results"][0]
+        assert result["status"] == "conflict"
+        conflict_id = result["conflict_id"]
+        assert client.post(f"/api/v1/sync/conflicts/{conflict_id}/resolve",
+                           headers={"Idempotency-Key": "r-1"},
+                           json={"resolution": "keep_client"}).status_code == 422
+        body = {"resolution": "keep_client", "expected_server_version": 2}
+        resolved = client.post(f"/api/v1/sync/conflicts/{conflict_id}/resolve",
+                               headers={"Idempotency-Key": "r-1"}, json=body)
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["payload"]["title"] == "Client"
+        replay = client.post(f"/api/v1/sync/conflicts/{conflict_id}/resolve",
+                             headers={"Idempotency-Key": "r-1"}, json=body)
+        assert replay.status_code == 200
+        assert replay.json() == resolved.json()
+    finally:
+        asyncio.run(engine.dispose())
 
 
 def test_pull_includes_proposal_and_approval_changes(tmp_path):

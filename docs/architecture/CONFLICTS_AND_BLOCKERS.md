@@ -96,3 +96,11 @@ py -3.12 -m pytest tests/integration/test_agent_run_idempotency_postgres.py -q
 The tests create and drop isolated databases and verify the migrated schema, `uq_idempotency_user_scope_key`, `jsonb` response reference, outbox-failure rollback, concurrent same-key acceptance, concurrent payload conflict, distinct-key conversation sequence allocation, cross-user isolation, API replay/conflict behavior, and provider-once execution on retries. The local cluster is disposable test infrastructure, not the production B-01 deployment.
 
 B-11 (recurrence model/timezone rules) remains BLOCKED pending explicit product/architecture direction unless a later phase records a new decision; no speculative recurrence semantics are claimed here.
+
+## Verification Notes - Planner/Sync/Calendar Hardening (2026-12-20)
+
+| Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
+|---|---|---|
+| B-06 - Google OAuth setup | Calendar service hardened for single-use OAuth state, write-scope downgrade, revoked connections, exclusive all-day end dates, and stale-aware sync claims; 17 calendar unit tests pass against a deterministic Google fake. | Still BLOCKED for real integration: Google project, consent screen, verified scopes, redirect URI, and test account are not configured. No live Google API/OAuth call was verified. |
+| B-11 - Recurrence/timezone rules | Planner task/reminder timezone validation and DST-safe UTC storage are covered by existing unit tests; recurrence rules are not implemented. | Still BLOCKED; no recurrence model or DST recurrence semantics were added. |
+| B-01 - Production PostgreSQL DBaaS | Backend unit suite passed on SQLite (`113 passed`); disposable local PostgreSQL 18.7 passed the existing migration and agent-idempotency integration tests (`8 passed`). | Production DBaaS endpoint/TLS/PITR remains unavailable; the calendar OAuth-state/sync-claim and planner/sync paths have no PostgreSQL-specific integration coverage yet. |
