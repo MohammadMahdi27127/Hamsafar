@@ -15,6 +15,8 @@ object AppRoutes {
     const val SETTINGS_THEME = "settings/theme"
     const val SCANNER   = "scanner"
     const val PLANNER   = "planner"
+    const val PLANNER_SCREEN = "planner_screen"
+    const val GOOGLE_CALENDAR = "google_calendar"
     const val MESSAGES  = "messages"
     const val CALENDAR  = "calendar"
     const val PLUGINS   = "plugins"

@@ -135,6 +135,63 @@ class PlannerRecurrenceRepositoryTest {
     }
 
     @Test
+    fun createRecurrence_networkFailureRetry_reusesSameKey_thenFinalizes() = runBlocking {
+        var attempts = 0
+        val transport = FakeTransport { request ->
+            if (request.path.endsWith("/recurrence") && request.method == "POST") {
+                attempts++
+                if (attempts == 1) AppResult.Failure(AppError("offline", "offline"))
+                else AppResult.Success(ApiResponse(201, RECURRENCE_RULE_JSON))
+            } else AppResult.Failure(AppError("unexpected", request.path))
+        }
+        val store = InMemoryPlannerLocalStore()
+        val repo = PlannerRepository(store = store, transport = transport, clock = clock, deviceId = deviceId)
+        val data = mapOf("rrule" to "FREQ=DAILY", "starts_at" to "2026-01-01T00:00:00Z", "timezone" to "UTC")
+
+        val first = repo.createRecurrence("task-1", data)
+        val second = repo.createRecurrence("task-1", data)
+
+        assertTrue(first is AppResult.Failure)
+        assertTrue(second is AppResult.Success)
+        val keys = transport.requests.map { it.headers["Idempotency-Key"] }
+        assertEquals(keys[0], keys[1])
+        // Completed rows leave the pending set: a later create is independent.
+        assertTrue(store.pendingOutbox().none { it.operationId == keys[0] })
+        repo.createRecurrence("task-1", data)
+        assertTrue(transport.requests.last().headers["Idempotency-Key"] != keys[0])
+    }
+
+    @Test
+    fun createRecurrence_afterRestart_sameStore_reusesPendingKey() = runBlocking {
+        val transport = FakeTransport { AppResult.Failure(AppError("offline", "offline")) }
+        val store = InMemoryPlannerLocalStore()
+        val data = mapOf("rrule" to "FREQ=DAILY", "timezone" to "UTC")
+
+        PlannerRepository(store = store, transport = transport, clock = clock, deviceId = deviceId)
+            .createRecurrence("task-1", data)
+        // Simulate process restart: a brand-new repository over the same
+        // durable store must reuse the pending operation identity.
+        PlannerRepository(store = store, transport = transport, clock = clock, deviceId = deviceId)
+            .createRecurrence("task-1", data)
+
+        val keys = transport.requests.map { it.headers["Idempotency-Key"] }
+        assertEquals(2, keys.size)
+        assertEquals(keys[0], keys[1])
+    }
+
+    @Test
+    fun createRecurrence_changedPayloadAfterFailure_usesDifferentKey() = runBlocking {
+        val transport = FakeTransport { AppResult.Failure(AppError("offline", "offline")) }
+        val repo = newRepo(transport)
+
+        repo.createRecurrence("task-1", mapOf("rrule" to "FREQ=DAILY", "timezone" to "UTC"))
+        repo.createRecurrence("task-1", mapOf("rrule" to "FREQ=WEEKLY", "timezone" to "UTC"))
+
+        val keys = transport.requests.map { it.headers["Idempotency-Key"] }
+        assertTrue(keys[0] != keys[1])
+    }
+
+    @Test
     fun getRecurrence_sendsGetAndParsesRule() = runBlocking {
         val transport = FakeTransport { request ->
             if (request.path.endsWith("/recurrence") && request.method == "GET") {

@@ -54,7 +54,7 @@ from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.models.calendar import CalendarConnection, CalendarSyncRecord, CalendarSyncState
 from app.db.models.planner import IdempotencyRecord, Task
 from app.db.models.task_recurrence_rules import TaskRecurrenceRule
-from app.domains.planner.recurrence import parse_rrule
+from app.domains.planner.recurrence import normalize_exceptions, parse_rrule
 from app.domains.calendar import repository as repo
 from app.domains.planner.repository import append_change, get_task
 from app.domains.planner.timeutil import require_timezone
@@ -147,7 +147,41 @@ def _event_fields(event: dict) -> dict | None:
     }
 
 
-def _event_body(task: Task, rrule: str | None = None) -> dict:
+def _exdate_entries(task: Task, exceptions: list | None) -> tuple[list[str], int]:
+    """Google EXDATE lines for Hamsafar recurrence exceptions.
+
+    Every exception (cancel or reschedule) excludes the original
+    occurrence from the Google series — never silently dropped. A
+    rescheduled occurrence additionally needs a detached instance,
+    which a single series event cannot carry; that limitation is made
+    explicit via the returned reschedule count (surfaced in extended
+    properties by [_event_body]) instead of pretending equivalence.
+    """
+    from zoneinfo import ZoneInfo
+
+    entries: list[str] = []
+    reschedules = 0
+    if not exceptions:
+        return entries, reschedules
+    zone = ZoneInfo(task.timezone)
+    for exc in exceptions:
+        if not isinstance(exc, dict):
+            continue
+        original = _parse_dt(exc.get("starts_at"))
+        if original is None:
+            continue
+        if exc.get("action") == "reschedule":
+            reschedules += 1
+        local = original.astimezone(zone)
+        if task.all_day:
+            entries.append(f"EXDATE;VALUE=DATE:{local.date():%Y%m%d}")
+        else:
+            entries.append(f"EXDATE;TZID={task.timezone}:{local:%Y%m%dT%H%M%S}")
+    return entries, reschedules
+
+
+def _event_body(task: Task, rrule: str | None = None,
+                exceptions: list | None = None) -> dict:
     start_at = task.start_at or task.due_at
     due_at = task.due_at or task.start_at
     body: dict = {
@@ -166,7 +200,15 @@ def _event_body(task: Task, rrule: str | None = None) -> dict:
         body["start"] = {"dateTime": start_at.isoformat(), "timeZone": task.timezone}
         body["end"] = {"dateTime": due_at.isoformat(), "timeZone": task.timezone}
     if rrule:
-        body["recurrence"] = [f"RRULE:{rrule.removeprefix('RRULE:')}"]
+        recurrence_lines = [f"RRULE:{rrule.removeprefix('RRULE:')}"]
+        exdates, reschedules = _exdate_entries(task, exceptions)
+        recurrence_lines.extend(exdates)
+        body["recurrence"] = recurrence_lines
+        if reschedules:
+            # Explicit, not silent: moved occurrences are excluded from
+            # the series above but their detached Google instances are
+            # not created by this mapping.
+            body["extendedProperties"]["private"]["hamsafar_reschedules"] = str(reschedules)
     return body
 
 
@@ -635,6 +677,44 @@ class CalendarService:
             state.last_error_code = None
             await session.commit()
 
+    @staticmethod
+    def _inbound_exdates(raw_list: list, tz_name: str) -> list[str]:
+        """EXDATE lines -> UTC RFC3339 strings for normalize_exceptions.
+
+        Supports VALUE=DATE (all-day, midnight in the event timezone),
+        TZID=... local times, and UTC (Z) times. Unparseable entries are
+        skipped rather than crashing the batch (the rule itself is
+        still applied; only that exclusion is lost, and callers treat a
+        non-empty result mismatch as a recurrence conflict).
+        """
+        from zoneinfo import ZoneInfo
+
+        out: list[str] = []
+        zone = ZoneInfo(tz_name)
+        for raw in raw_list:
+            text = str(raw).strip()
+            if not text.upper().startswith("EXDATE"):
+                continue
+            head, _, values = text.partition(":")
+            if not values:
+                continue
+            params = head.upper()
+            for value in values.split(","):
+                value = value.strip()
+                if not value:
+                    continue
+                try:
+                    if "VALUE=DATE" in params and "T" not in value:
+                        local = datetime.strptime(value, "%Y%m%d").replace(tzinfo=zone)
+                    elif value.endswith("Z"):
+                        local = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                    else:
+                        local = datetime.strptime(value, "%Y%m%dT%H%M%S").replace(tzinfo=zone)
+                except ValueError:
+                    continue
+                out.append(local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"))
+        return out
+
     async def _apply_inbound_recurrence(self, session, user_id, task, event,
                                         record, summary: dict) -> None:
         raw_list = event.get("recurrence") or []
@@ -652,12 +732,17 @@ class CalendarService:
         existing = (await session.execute(select(TaskRecurrenceRule).where(
             TaskRecurrenceRule.user_id == _uid(user_id),
             TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
+        exdate_starts = self._inbound_exdates(raw_list, task.timezone)
         if existing is not None:
             try:
                 existing_parsed = parse_rrule(existing.rrule, existing.timezone)
             except ValidationAppError:
                 existing_parsed = None
-            if existing_parsed is None or existing_parsed.canonical != parsed.canonical:
+            existing_starts = {
+                str(e.get("starts_at")) for e in (existing.exceptions or []) if isinstance(e, dict)
+            }
+            if (existing_parsed is None or existing_parsed.canonical != parsed.canonical
+                    or set(exdate_starts) != existing_starts):
                 record.error_code = "recurrence_conflict"
                 summary["recurrence_conflicts"] = summary.get("recurrence_conflicts", 0) + 1
             return
@@ -666,10 +751,13 @@ class CalendarService:
             record.error_code = "unsupported_recurrence"
             summary["recurrence_unsupported"] = summary.get("recurrence_unsupported", 0) + 1
             return
+        rule_id = uuid.uuid4()
         rule = TaskRecurrenceRule(
+            id=rule_id,
             user_id=_uid(user_id), task_id=task.id, rrule=parsed.canonical,
             timezone=task.timezone, starts_at=starts_at, ends_at=None,
-            exceptions=[], version=1)
+            exceptions=normalize_exceptions(rule_id, exdate_starts, task.timezone)
+            if exdate_starts else [], version=1)
         session.add(rule)
         await session.flush()
         summary["recurrence_created"] = summary.get("recurrence_created", 0) + 1
@@ -787,13 +875,14 @@ class CalendarService:
     # -- outbound sync ----------------------------------------------------------------
     async def _push_one(self, access: str, calendar_id: str, task: Task,
                         record: CalendarSyncRecord | None,
-                        rrule: str | None = None) -> tuple[str, str | None]:
+                        rrule: str | None = None,
+                        exceptions: list | None = None) -> tuple[str, str | None]:
         """Provider calls for one task (outside any transaction).
         Returns (remote_event_id, new_etag). Duplicate-safe: before a
         create, an existing event carrying our task id in its private
         extended properties is adopted instead of duplicated."""
         client = self._client()
-        body = _event_body(task, rrule)
+        body = _event_body(task, rrule, exceptions)
         if record is not None and record.remote_event_id:
             updated = await client.update_event(
                 access_token=access, calendar_id=calendar_id,
@@ -963,8 +1052,9 @@ class CalendarService:
                     TaskRecurrenceRule.user_id == _uid(user_id),
                     TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
                 work.append((task.id, task.start_at is None and task.due_at is None,
-                             recurrence.rrule if recurrence is not None else None))
-        for task_id, unschedulable, rrule in work:
+                             recurrence.rrule if recurrence is not None else None,
+                             list(recurrence.exceptions or []) if recurrence is not None else None))
+        for task_id, unschedulable, rrule, exceptions in work:
             if unschedulable:
                 async with self._factory() as session:
                     record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
@@ -1009,7 +1099,8 @@ class CalendarService:
             try:
                 remote_id, new_etag = await self._push_one(
                     access, calendar_id, task_snapshot,
-                    _RecordShim(remote_id=record_remote, etag=record_etag), rrule=rrule)
+                    _RecordShim(remote_id=record_remote, etag=record_etag), rrule=rrule,
+                    exceptions=exceptions)
             except GoogleApiError as exc:
                 async with self._factory() as session:
                     record = await repo.get_record_by_task(session, user_id, conn.id, task_id)
@@ -1130,6 +1221,7 @@ class CalendarService:
                     TaskRecurrenceRule.user_id == _uid(user_id),
                     TaskRecurrenceRule.task_id == task.id))).scalar_one_or_none()
                 rrule = rule.rrule if rule is not None else None
+                rule_exceptions = list(rule.exceptions or []) if rule is not None else None
             if remote_id:
                 # keep_local is an explicit user decision to win: push
                 # against the CURRENT remote ETag, not the stale one
@@ -1138,7 +1230,8 @@ class CalendarService:
                 etag = fresh.get("etag") or etag
             new_remote, new_etag = await self._push_one(
                 access, calendar_id, task_snapshot,
-                _RecordShim(remote_id=remote_id, etag=etag), rrule=rrule)
+                _RecordShim(remote_id=remote_id, etag=etag), rrule=rrule,
+                exceptions=rule_exceptions)
             async with self._factory() as session:
                 record = await repo.get_record(session, user_id, connection_id, rec_id)
                 record.remote_event_id = new_remote

@@ -93,6 +93,10 @@ class RoomPlannerLocalStore(
         }
     }
 
+    override suspend fun putOutboxOnly(operation: SyncOutboxOperation) {
+        io { sync.insert(operation.toEntity(clock.nowEpochMs())) }
+    }
+
     override suspend fun putReminder(reminder: PlannerReminder) {
         io { tasks.upsertReminder(reminder.toEntity()) }
     }

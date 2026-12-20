@@ -9,6 +9,8 @@ import app.hamsafar.android.core.network.HamsafarApiTransport
 import app.hamsafar.android.core.model.SyncCursor
 
 import java.util.UUID
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 import app.hamsafar.android.feature.planner.PlannerJson
 import app.hamsafar.android.feature.planner.PlannerWireTime
@@ -52,6 +54,9 @@ class PlannerRepository(
     private val idFactory: () -> String = { UUID.randomUUID().toString() },
     private val deviceIdProvider: () -> DeviceId = { deviceId },
 ) {
+    /** Serializes durable recurrence-create identity allocation. */
+    private val recurrenceCreateMutex = Mutex()
+
     private fun remoteUnavailable(action: String): AppError = AppError(
         code = "remote_unavailable",
         message = "Remote $action unavailable: no authenticated transport configured. " +
@@ -63,6 +68,9 @@ class PlannerRepository(
     suspend fun tasks(): AppResult<List<PlannerTask>> = AppResult.Success(store.tasks())
     suspend fun proposals(): AppResult<List<PlanningProposal>> = AppResult.Success(store.proposals())
     suspend fun conflicts(): AppResult<List<PlannerConflict>> = AppResult.Success(store.conflicts())
+
+    suspend fun remindersFor(taskId: String): AppResult<List<PlannerReminder>> =
+        AppResult.Success(store.remindersFor(taskId))
 
     // ---- local writes (entity + outbox atomically) ------------------------
 
@@ -335,7 +343,12 @@ class PlannerRepository(
 
     private suspend fun pushPending() {
         val activeTransport = transport ?: return
-        val pending = store.pendingOutbox().filter { it.state == OutboxState.PENDING }
+        // Only sync-push entity types are pushed here. Direct-server
+        // operations (e.g. durable recurrence-create identity rows) stay
+        // local until their own endpoint completes them.
+        val pending = store.pendingOutbox().filter {
+            it.state == OutboxState.PENDING && it.entityType in setOf("task", "task_reminder")
+        }
         if (pending.isEmpty()) return
         val wireOps = pending.map { op ->
             mapOf<String, Any?>(
@@ -602,10 +615,50 @@ class PlannerRepository(
     ): AppResult<RecurrenceRule> {
         val transport = transport
             ?: return AppResult.Failure(remoteUnavailable("create recurrence"))
-        // Each logical create gets a unique stable operation id. Callers
-        // that retry the same logical create must pass the same key;
-        // a new independent create must not reuse a key.
-        val key = idempotencyKey ?: "create:${idFactory()}"
+        // Durable operation identity: a logical create (same task +
+        // same payload fingerprint) reuses one persisted outbox row's
+        // operation_id as its Idempotency-Key across retries and
+        // process restarts. A separate payload (or a new create after
+        // the previous one completed) allocates a new row/key. An
+        // explicit caller key always wins (caller owns its lifecycle).
+        // The backend (scope planner.recurrence.create:{task_id})
+        // replays same-key/same-payload and conflicts on
+        // same-key/changed-payload.
+        val fingerprint = PlannerJson.write(data.toSortedMap())
+        val key: String
+        var persistedOpId: String? = null
+        if (idempotencyKey != null) {
+            key = idempotencyKey
+        } else {
+            recurrenceCreateMutex.withLock {
+                val pending = store.pendingOutbox().firstOrNull { op ->
+                    op.entityType == "task_recurrence_rule" &&
+                        op.entityId == taskId &&
+                        op.operation == "create_recurrence" &&
+                        op.state == OutboxState.PENDING &&
+                        op.payload["_fingerprint"] == fingerprint
+                }
+                if (pending != null) {
+                    key = pending.operationId
+                    persistedOpId = pending.operationId
+                } else {
+                    val opId = idFactory()
+                    store.putOutboxOnly(
+                        SyncOutboxOperation(
+                            operationId = opId,
+                            deviceId = deviceIdProvider(),
+                            entityType = "task_recurrence_rule",
+                            entityId = taskId,
+                            operation = "create_recurrence",
+                            baseVersion = null,
+                            payload = data + mapOf("_fingerprint" to fingerprint),
+                        )
+                    )
+                    key = opId
+                    persistedOpId = opId
+                }
+            }
+        }
         val request = ApiRequest(
             method = "POST",
             path = "/api/v1/planner/tasks/$taskId/recurrence",
@@ -613,6 +666,13 @@ class PlannerRepository(
             bodyJson = PlannerJson.write(data),
         )
         val response = transport.execute(request)
+        // Finalize only on a confirmed 2xx; failures keep the pending
+        // row so the retry reuses exactly this key.
+        if (persistedOpId != null && response is AppResult.Success &&
+            response.value.statusCode in 200..299
+        ) {
+            store.updateOutbox(persistedOpId) { it.copy(state = OutboxState.COMPLETED) }
+        }
         return when (response) {
             is AppResult.Failure -> response
             is AppResult.Success -> {

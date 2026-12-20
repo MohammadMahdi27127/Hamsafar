@@ -40,6 +40,15 @@ interface PlannerLocalStore {
     /** Entity + outbox append in one atomic step (offline-first write path). */
     suspend fun putTaskWithOutbox(task: PlannerTask, operation: SyncOutboxOperation?)
 
+    /**
+     * Persist an outbox-only operation (durable operation identity for
+     * direct server mutations such as recurrence creation). The row must
+     * survive process restart so a retry reuses the same operation_id /
+     * Idempotency-Key. Such rows are NOT pushed by the sync coordinator
+     * (their entity types are not sync-push types).
+     */
+    suspend fun putOutboxOnly(operation: SyncOutboxOperation)
+
     suspend fun putReminder(reminder: PlannerReminder)
     suspend fun putProposal(proposal: PlanningProposal)
     suspend fun putConflict(conflict: PlannerConflict, serverPayload: Map<String, Any?>?)
@@ -105,6 +114,15 @@ class InMemoryPlannerLocalStore : PlannerLocalStore {
                 }
                 outbox[operation.operationId] = operation
             }
+        }
+    }
+
+    override suspend fun putOutboxOnly(operation: SyncOutboxOperation) {
+        mutex.withLock {
+            check(!outbox.containsKey(operation.operationId)) {
+                "operation_id must be stable and unique per logical operation"
+            }
+            outbox[operation.operationId] = operation
         }
     }
 

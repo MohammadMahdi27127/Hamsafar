@@ -41,6 +41,7 @@ Scanner/storage/sync/ops: `scanner_reports`, `scanner_findings`, `storage_quotas
 - `ETag: "<resource-id>:<version>"` / `resource_version` returned on reads; PATCH/DELETE require `If-Match` or `expected_version`; mismatch → `412 PRECONDITION_FAILED` or domain `409`.
 - Sync writes carry `base_version`; stale base → conflict path, never silent overwrite. Last-Write-Wins is prohibited as a general policy.
 - `sync_changes.entity_version` mirrors the resource `version` at change time.
+- `task_recurrence_rules` additionally carries `version BIGINT NOT NULL DEFAULT 1` and `updated_at` (maintained on update) from migration `0006_recurrence_version` (chained after `0005_identity_missing_tables`; migrations `0001`–`0005` are unchanged). Recurrence `PATCH` requires `expected_version` in the body and `DELETE` requires it as a query parameter; a mismatch returns `412 PRECONDITION_FAILED` and never overwrites a newer rule. `exceptions` is a JSON list of `{occurrence_id, starts_at, action (cancel|reschedule), new_start_at?, new_due_at?}`; occurrence identity is `"{rule_id}:{starts_at UTC compact}"`, stable across expansion and repeated sync. `task_recurrence_rules.task_id` is unique (one rule per task).
 
 ## 5. Lifecycle and retention (locked values only)
 

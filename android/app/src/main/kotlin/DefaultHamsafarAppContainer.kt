@@ -26,6 +26,10 @@ import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
 import app.hamsafar.android.feature.planner.PlannerController
+import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.common.AppResult
+import app.hamsafar.android.core.network.ApiRequest
+import app.hamsafar.android.feature.calendar.CalendarRepository
 import app.hamsafar.android.feature.calendar.LocalCalendarRepository
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
@@ -172,6 +176,14 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             clock = { clock.nowEpochMs() },
             questionAnswerDao = database.questionAnswers(),
         )
+
+    /** Backend-mediated Google Calendar client over the authenticated transport. */
+    val googleCalendarRepository: CalendarRepository = CalendarRepository(
+        transport = apiTransport ?: object : HamsafarApiTransport {
+            override suspend fun execute(request: ApiRequest): AppResult<app.hamsafar.android.core.network.ApiResponse> =
+                AppResult.Failure(AppError("remote_unavailable", "No authenticated backend transport configured. Nothing was sent."))
+        },
+    )
 
     // Local attachment metadata (URI-only; no byte copies, no upload).
     val attachmentRepository: AttachmentRepository =

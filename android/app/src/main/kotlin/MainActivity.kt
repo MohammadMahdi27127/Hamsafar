@@ -99,6 +99,8 @@ import app.hamsafar.android.feature.calendar.SmartCalendarScreen
 import app.hamsafar.android.feature.mytasks.TaskItem
 import app.hamsafar.android.feature.mytasks.TaskPriority as MyTasksPriority
 import app.hamsafar.android.feature.mytasks.TaskStatus as MyTasksStatus
+import app.hamsafar.android.feature.calendar.GoogleCalendarScreen
+import app.hamsafar.android.feature.planner.PlannerScreen
 import app.hamsafar.android.feature.planner.PlannerScreenState
 import app.hamsafar.android.feature.planner.PlannerTask
 import app.hamsafar.android.feature.planner.TaskListUiState
@@ -468,6 +470,14 @@ private fun HamsafarAppHost(
                         onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
                     )
                     AppRoutes.CALENDAR -> CalendarRouteHost(container, navigator)
+                    AppRoutes.PLANNER_SCREEN -> PlannerScreen(
+                        repository = container.plannerRepository,
+                        onBack = { navigator.goHome() },
+                    )
+                    AppRoutes.GOOGLE_CALENDAR -> GoogleCalendarScreen(
+                        repository = container.googleCalendarRepository,
+                        onBack = { navigator.navigateTo(AppRoutes.CALENDAR) },
+                    )
                     AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.goHome() })
                     AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
                     else               -> WorkspaceRouteHost(container, navigator)
@@ -598,7 +608,14 @@ private fun CalendarRouteHost(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    SmartCalendarScreen(
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Button(onClick = { navigator.navigateTo(AppRoutes.PLANNER_SCREEN) }) { Text("Planner") }
+            Spacer(modifier = Modifier.width(8.dp))
+            Button(onClick = { navigator.navigateTo(AppRoutes.GOOGLE_CALENDAR) }) { Text("Google Calendar") }
+        }
+        Box(modifier = Modifier.weight(1f)) {
+        SmartCalendarScreen(
         repository = container.localCalendarRepository,
         onBack = { navigator.goHome() },
         onOpenDrawer = { navigator.openDrawer() },
@@ -614,7 +631,9 @@ private fun CalendarRouteHost(
         // The chat workspace has no prompt-injection channel yet; the
         // assistant entry opens chat and the user prompt stays theirs.
         onAskAssistant = { navigator.navigateTo(AppRoutes.CHAT) },
-    )
+        )
+        }
+    }
 }
 
 @SuppressLint("ProduceStateDoesNotAssignValue")
