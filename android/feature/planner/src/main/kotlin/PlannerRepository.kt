@@ -595,13 +595,21 @@ class PlannerRepository(
 
     // ---- recurrence (server-backed via transport) --------------------------
 
-    suspend fun createRecurrence(taskId: String, data: Map<String, Any?>): AppResult<RecurrenceRule> {
+    suspend fun createRecurrence(
+        taskId: String,
+        data: Map<String, Any?>,
+        idempotencyKey: String? = null,
+    ): AppResult<RecurrenceRule> {
         val transport = transport
             ?: return AppResult.Failure(remoteUnavailable("create recurrence"))
+        // Each logical create gets a unique stable operation id. Callers
+        // that retry the same logical create must pass the same key;
+        // a new independent create must not reuse a key.
+        val key = idempotencyKey ?: "create:${idFactory()}"
         val request = ApiRequest(
             method = "POST",
             path = "/api/v1/planner/tasks/$taskId/recurrence",
-            headers = mapOf("Idempotency-Key" to "create:$taskId"),
+            headers = mapOf("Idempotency-Key" to key),
             bodyJson = PlannerJson.write(data),
         )
         val response = transport.execute(request)

@@ -25,19 +25,20 @@ fun GoogleCalendarScreen(
     var selectedCalendar by remember { mutableStateOf<GoogleCalendarOption?>(null) }
     var authUrl by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var loadingConnections by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    // Load connection state on entry.
+    // Load connection state on entry (with retry support).
     LaunchedEffect(repository) {
-        if (repository != null) {
-            scope.launch {
-                val result = repository.listConnections()
-                when (result) {
-                    is AppResult.Success -> connection = result.value.firstOrNull()
-                    is AppResult.Failure -> error = result.error.message
-                }
+        loadingConnections = true
+        scope.launch {
+            val result = repository.listConnections()
+            when (result) {
+                is AppResult.Success -> connection = result.value.firstOrNull()
+                is AppResult.Failure -> error = result.error.message
             }
+            loadingConnections = false
         }
     }
 
@@ -59,7 +60,9 @@ fun GoogleCalendarScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (connection == null) {
+                if (loadingConnections) {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
+                } else if (connection == null) {
                     Text(
                         text = "No connection. Use \"Connect\" to start.",
                         style = MaterialTheme.typography.bodyLarge,
@@ -77,6 +80,9 @@ fun GoogleCalendarScreen(
                         }
                     }) {
                         Text("Connect Google Calendar")
+                    }
+                    error?.let { msg ->
+                        Text("Error: $msg", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                     }
                 } else {
                     val conn = connection
@@ -173,8 +179,19 @@ fun GoogleCalendarScreen(
                             items(calendars) { calendar ->
                                 CalendarOptionItem(
                                     calendar = calendar,
-                                    isSelected = false,
-                                    onSelect = { selectedCalendar = calendar },
+                                    isSelected = conn?.calendarId == calendar.id,
+                                    onSelect = {
+                                        selectedCalendar = calendar
+                                        if (conn != null) {
+                                            scope.launch {
+                                                val result = repository.selectCalendar(conn.id, calendar.id)
+                                                when (result) {
+                                                    is AppResult.Success -> connection = result.value
+                                                    is AppResult.Failure -> error = result.error.message
+                                                }
+                                            }
+                                        }
+                                    },
                                 )
                             }
                         }

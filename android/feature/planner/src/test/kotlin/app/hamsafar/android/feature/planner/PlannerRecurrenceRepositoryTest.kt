@@ -81,9 +81,57 @@ class PlannerRecurrenceRepositoryTest {
         val request = transport.requests.single()
         assertEquals("POST", request.method)
         assertEquals("/api/v1/planner/tasks/task-1/recurrence", request.path)
-        assertEquals("create:task-1", request.headers["Idempotency-Key"])
+        assertNotNull(request.headers["Idempotency-Key"])
+        assertTrue(!request.headers["Idempotency-Key"]!!.startsWith("create:task-1"))
         val body = PlannerJson.readObject(request.bodyJson)!!
         assertEquals("FREQ=DAILY", body["rrule"])
+    }
+
+    @Test
+    fun createRecurrence_generatesUniqueKeyForEachIndependentCreate() = runBlocking {
+        val transport = FakeTransport { request ->
+            if (request.path.endsWith("/recurrence") && request.method == "POST") {
+                AppResult.Success(ApiResponse(201, RECURRENCE_RULE_JSON))
+            } else {
+                AppResult.Failure(AppError("unexpected", request.path))
+            }
+        }
+        val repo = newRepo(transport)
+        val data = mapOf(
+            "rrule" to "FREQ=DAILY",
+            "starts_at" to "2026-01-01T00:00:00Z",
+            "timezone" to "UTC",
+        )
+
+        repo.createRecurrence("task-1", data)
+        repo.createRecurrence("task-1", data)
+
+        val keys = transport.requests.map { it.headers["Idempotency-Key"] }
+        assertEquals(2, keys.size)
+        assertTrue(keys[0] != keys[1])
+    }
+
+    @Test
+    fun createRecurrence_withExplicitIdempotencyKey_reusesKey() = runBlocking {
+        val transport = FakeTransport { request ->
+            if (request.path.endsWith("/recurrence") && request.method == "POST") {
+                AppResult.Success(ApiResponse(201, RECURRENCE_RULE_JSON))
+            } else {
+                AppResult.Failure(AppError("unexpected", request.path))
+            }
+        }
+        val repo = newRepo(transport)
+        val data = mapOf(
+            "rrule" to "FREQ=DAILY",
+            "starts_at" to "2026-01-01T00:00:00Z",
+            "timezone" to "UTC",
+        )
+
+        repo.createRecurrence("task-1", data, "custom-key-1")
+        repo.createRecurrence("task-1", data, "custom-key-1")
+
+        val keys = transport.requests.map { it.headers["Idempotency-Key"] }
+        assertEquals(listOf("custom-key-1", "custom-key-1"), keys)
     }
 
     @Test
