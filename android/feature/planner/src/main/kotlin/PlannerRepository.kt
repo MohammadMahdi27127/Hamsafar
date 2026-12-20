@@ -592,4 +592,174 @@ class PlannerRepository(
                 ?: ValidationStatus.INVALID,
         )
     }
+
+    // ---- recurrence (server-backed via transport) --------------------------
+
+    suspend fun createRecurrence(taskId: String, data: Map<String, Any?>): AppResult<RecurrenceRule> {
+        val transport = transport
+            ?: return AppResult.Failure(remoteUnavailable("create recurrence"))
+        val request = ApiRequest(
+            method = "POST",
+            path = "/api/v1/planner/tasks/$taskId/recurrence",
+            headers = mapOf("Idempotency-Key" to "create:$taskId"),
+            bodyJson = PlannerJson.write(data),
+        )
+        val response = transport.execute(request)
+        return when (response) {
+            is AppResult.Failure -> response
+            is AppResult.Success -> {
+                val parsed = PlannerJson.readObject(response.value.bodyJson)
+                if (response.value.statusCode !in 200..299 || parsed == null) {
+                    AppResult.Failure(
+                        AppError(code = "invalid_response", message = "Malformed recurrence response.")
+                    )
+                } else {
+                    parseRecurrenceRule(parsed)?.let { AppResult.Success(it) }
+                        ?: AppResult.Failure(
+                            AppError(code = "invalid_response", message = "Malformed recurrence payload.")
+                        )
+                }
+            }
+        }
+    }
+
+    suspend fun getRecurrence(taskId: String): AppResult<RecurrenceRule> {
+        val transport = transport
+            ?: return AppResult.Failure(remoteUnavailable("get recurrence"))
+        val request = ApiRequest(
+            method = "GET",
+            path = "/api/v1/planner/tasks/$taskId/recurrence",
+        )
+        val response = transport.execute(request)
+        return when (response) {
+            is AppResult.Failure -> response
+            is AppResult.Success -> {
+                val parsed = PlannerJson.readObject(response.value.bodyJson)
+                if (response.value.statusCode !in 200..299 || parsed == null) {
+                    AppResult.Failure(
+                        AppError(code = "invalid_response", message = "Malformed recurrence response.")
+                    )
+                } else {
+                    parseRecurrenceRule(parsed)?.let { AppResult.Success(it) }
+                        ?: AppResult.Failure(
+                            AppError(code = "invalid_response", message = "Malformed recurrence payload.")
+                        )
+                }
+            }
+        }
+    }
+
+    suspend fun updateRecurrence(taskId: String, ruleVersion: Long, data: Map<String, Any?>): AppResult<RecurrenceRule> {
+        val transport = transport
+            ?: return AppResult.Failure(remoteUnavailable("update recurrence"))
+        val request = ApiRequest(
+            method = "PATCH",
+            path = "/api/v1/planner/tasks/$taskId/recurrence",
+            bodyJson = PlannerJson.write(data + mapOf("expected_version" to ruleVersion)),
+        )
+        val response = transport.execute(request)
+        return when (response) {
+            is AppResult.Failure -> response
+            is AppResult.Success -> {
+                val parsed = PlannerJson.readObject(response.value.bodyJson)
+                if (response.value.statusCode !in 200..299 || parsed == null) {
+                    AppResult.Failure(
+                        AppError(code = "invalid_response", message = "Malformed recurrence response.")
+                    )
+                } else {
+                    parseRecurrenceRule(parsed)?.let { AppResult.Success(it) }
+                        ?: AppResult.Failure(
+                            AppError(code = "invalid_response", message = "Malformed recurrence payload.")
+                        )
+                }
+            }
+        }
+    }
+
+    suspend fun deleteRecurrence(taskId: String, ruleVersion: Long): AppResult<Unit> {
+        val transport = transport
+            ?: return AppResult.Failure(remoteUnavailable("delete recurrence"))
+        val request = ApiRequest(
+            method = "DELETE",
+            path = "/api/v1/planner/tasks/$taskId/recurrence?expected_version=$ruleVersion",
+        )
+        val response = transport.execute(request)
+        return when (response) {
+            is AppResult.Failure -> response
+            is AppResult.Success -> {
+                if (response.value.statusCode in 200..299) {
+                    AppResult.Success(Unit)
+                } else {
+                    AppResult.Failure(
+                        AppError(code = "invalid_response", message = "Malformed delete response.")
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun getOccurrences(taskId: String, fromEpochMs: Long, toEpochMs: Long): AppResult<Map<String, Any?>> {
+        val transport = transport
+            ?: return AppResult.Failure(remoteUnavailable("get occurrences"))
+        val fromWire = PlannerWireTime.epochMsToWire(fromEpochMs)
+        val toWire = PlannerWireTime.epochMsToWire(toEpochMs)
+        if (fromWire == null || toWire == null) {
+            return AppResult.Failure(
+                AppError(code = "invalid_request", message = "Invalid occurrence window.")
+            )
+        }
+        val path = "/api/v1/planner/tasks/$taskId/recurrence/occurrences?from=$fromWire&to=$toWire"
+        val request = ApiRequest(method = "GET", path = path)
+        val response = transport.execute(request)
+        return when (response) {
+            is AppResult.Failure -> response
+            is AppResult.Success -> {
+                val parsed = PlannerJson.readObject(response.value.bodyJson)
+                if (response.value.statusCode !in 200..299 || parsed == null) {
+                    AppResult.Failure(
+                        AppError(code = "invalid_response", message = "Malformed occurrences response.")
+                    )
+                } else {
+                    AppResult.Success(parsed)
+                }
+            }
+        }
+    }
+
+    private fun parseRecurrenceRule(map: Map<String, Any?>): RecurrenceRule? {
+        val id = map["id"] as? String ?: return null
+        val taskId = map["task_id"] as? String ?: return null
+        val rrule = map["rrule"] as? String ?: return null
+        val timezone = map["timezone"] as? String ?: return null
+        val startsAt = PlannerWireTime.wireToEpochMs(map["starts_at"] as? String)
+            ?: return null
+        val endsAt = PlannerWireTime.wireToEpochMs(map["ends_at"] as? String)
+        val version = (map["version"] as? Number)?.toLong() ?: 1L
+        @Suppress("UNCHECKED_CAST")
+        val exceptionsRaw = (map["exceptions"] as? List<Map<String, Any?>>) ?: emptyList()
+        val exceptions = exceptionsRaw.mapNotNull { e ->
+            val occurrenceId = e["occurrence_id"] as? String ?: return@mapNotNull null
+            val startsAt = PlannerWireTime.wireToEpochMs(e["starts_at"] as? String) ?: return@mapNotNull null
+            val action = e["action"] as? String ?: "cancel"
+            val newStartAt = e["new_start_at"]?.let { PlannerWireTime.wireToEpochMs(it as? String) }
+            val newDueAt = e["new_due_at"]?.let { PlannerWireTime.wireToEpochMs(it as? String) }
+            RecurrenceException(
+                occurrenceId = occurrenceId,
+                startsAtEpochMs = startsAt,
+                action = action,
+                newStartAtEpochMs = newStartAt,
+                newDueAtEpochMs = newDueAt,
+            )
+        }
+        return RecurrenceRule(
+            id = id,
+            taskId = taskId,
+            rrule = rrule,
+            timezone = timezone,
+            startsAtEpochMs = startsAt,
+            endsAtEpochMs = endsAt,
+            exceptions = exceptions,
+            version = version,
+        )
+    }
 }
