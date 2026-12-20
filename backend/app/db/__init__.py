@@ -1,1 +1,1 @@
-"""Database integration boundary. No models/migrations in scaffold (C-01 phase)."""
+"""Database integration boundary; models live in ``app.db.models`` and migrations in ``migrations/``."""

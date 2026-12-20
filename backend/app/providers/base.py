@@ -6,8 +6,9 @@ anything — authorization is the Policy Engine's job (§62) and tool execution
 goes through the Tool Registry/Dispatcher only.
 
 No provider-specific protocol (Arvan or otherwise) lives here. The Arvan
-adapter stays isolated in ``app.providers.arvan`` until its actual model
-identifier and protocol details are confirmed (BLOCKED B-04).
+adapter stays isolated in ``app.providers.arvan`` and is configured from
+server-side settings; upstream tool-calling support remains off by default
+until verified (B-04).
 """
 from __future__ import annotations
 

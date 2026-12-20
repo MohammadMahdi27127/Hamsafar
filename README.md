@@ -1,35 +1,70 @@
 # Hamsafar
 
-Android Personal AI Agent (see `Hamsafar_Technical_Architecture_v2_FA.md`, the
-single authoritative architecture document). This repository currently contains
-only the **initial project scaffold** — no product features are implemented.
+Android personal AI agent with a FastAPI modular-monolith backend. The
+authoritative architecture document is `Hamsafar_Technical_Architecture_v2_FA.md`.
 
-## Structure
+## Current state
 
-- `backend/` — Python + FastAPI **Modular Monolith** (Architecture §26.1).
-  Package root `backend/app/` (`main.py` app factory, `core/`, `api/v1/`,
-  `db/`, `domains/`, `agent/`, `providers/`, `workers/`). Domain/Agent/
-  Provider packages are boundaries with docstrings only — no business logic,
-  no external connections, no migrations.
-- `android/` — Kotlin + Jetpack Compose modular app (Appendix D):
-  `:app`, `:core:*`, `:feature:*`. Each module is currently a README boundary;
-  Gradle build files are intentionally absent because namespace/applicationId
-  and Kotlin/AGP/Gradle/Compose versions are **BLOCKED/TBD** (F.12 #5) and
-  must not be invented.
-- `docs/architecture/` — Phase Zero audit artifacts (decision register,
-  contract traceability C-01..C-12, conflicts/blockers, implementation plan).
+Implemented in this repository:
 
-## How the parts will relate (target, not implemented)
+- Backend identity, device registration, provisional session/refresh-token
+  rotation, and authenticated API transport (B-12 policy remains provisional).
+- One backend **Central Agent** with a provider-neutral gateway and the Arvan
+  adapter (OpenAI-compatible chat completions; API key stays server-side).
+- Backend conversation list/create/message endpoints and agent-run endpoints.
+- Planner (proposals, tasks, reminders, sync) and Scanner domain features, with
+  Planner/Scanner exposed to the Central Agent as tools rather than agents.
+- Google Calendar OAuth/two-way sync backend plus local-first Android Calendar.
+- Android modular app with Room persistence, Keystore token storage, authenticated
+  backend transport, Planner, Calendar, Scanner, and Chat.
 
-Android (Chat/Planner/Scanner UI + Room + local tool executors) talks to the
-FastAPI backend by HTTPS + SSE. A single **Central Agent** in the backend
-coordinates; Planner/Scanner/Memory are domain capabilities/tools, never
-independent agents. The backend never accesses the device directly; local
-tools execute only on Android after OS-permission/policy/confirmation checks.
+Known boundaries and gaps:
 
-## Next step (not done here)
+- Android Chat routes through the backend Central Agent (`BackendChatCompletionProvider`)
+  by starting a run, polling its status, and reading the resulting assistant message;
+  it does not yet consume incremental token streaming.
+- Agent runs execute via FastAPI `BackgroundTasks`; there is no durable Redis/Celery
+  worker, so process restarts can interrupt an in-flight run.
+- Production hosting, managed PostgreSQL/backups, final B-12 auth policy, and
+  true end-to-end physical-device validation remain deployment/closeout items.
+- Canonical architecture: Android talks only to the backend; the backend is the
+  single orchestration/policy authority; Android executes local tools after OS
+  permission and policy/confirmation checks.
 
-Wait for architect review of this scaffold, then finalize blocked decisions
-(F.12: Arvan slug, hosting/DB/Redis/storage plans, Android namespace/versions,
-token policy, ...) before creating build files, contracts (Phase 1) or any
-feature code.
+## Layout
+
+- `backend/` — FastAPI modular monolith: `app/core`, `app/api/v1`, `app/db`
+  (SQLAlchemy models + Alembic migrations `0001`–`0005`), `app/domains`,
+  `app/agent`, `app/providers`, `app/workers`, `tests/`. See `backend/README.md`.
+- `android/` — Kotlin/Jetpack Compose app: `:app`, `:core:*`, `:feature:*`
+  (including `chat`, `planner`, `calendar`, `scanner`, `mytasks`, `addtask`,
+  `settings`, `extensions`). See `android/README.md`.
+- `docs/architecture/` — decision register, contract traceability, conflicts and
+  blockers, and the canonical contracts under `docs/architecture/contracts/`.
+
+## Backend quick start
+
+```bash
+cd backend
+py -3.12 -m pip install -e ".[dev]"
+py -3.12 -m app.main          # http://127.0.0.1:8000
+py -3.12 -m pytest -q
+```
+
+Copy `backend/.env.example` to `backend/.env` for local configuration. AI chat
+requires `AI_BASE_URL`, `AI_MODEL`, and `AI_API_KEY` on the backend; never place
+provider keys in Android, Git, docs, or logs. PostgreSQL is configured through
+`DATABASE_URL`; schema changes use Alembic migrations, not `create_all`.
+
+## Android build and tests
+
+```bash
+cd android
+gradlew.bat :core:network:testDebugUnitTest :feature:chat:testDebugUnitTest
+gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin
+```
+
+Set `hamsafarBackendBaseUrl` in `android/local.properties` (for example
+`http://10.0.2.2:8000` on an emulator) and `hamsafarDevAuthEnabled=true` only
+for a local debug backend. Android requires an authenticated session for backend
+chat and never stores an AI provider key.

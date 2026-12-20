@@ -1,13 +1,9 @@
 """ORM models package.
 
-Phase 4 imports the Agent Runtime subset models so ``Base.metadata`` is
-populated for test ``create_all`` and future migrations. Phase 5 adds
-Planner/Sync models; the approved migration strategy is Alembic
-(migrations/). ``create_all`` remains test-only.
-
-Note: New tables for identity, memory, storage, calendar extensions,
-outbox, usage and audit domains are added via migrations 0005+. Import
-them here so ``Base.metadata`` includes them for test/create_all usage.
+Agent, identity, planner/sync, scanner, calendar, storage, outbox, usage and
+audit models are imported here so ``Base.metadata`` is complete for
+test ``create_all`` checks and Alembic autogenerate review. Production
+schema changes go through Alembic migrations; ``create_all`` is test-only.
 """
 from app.db.models.agent import (  # noqa: F401
     AgentRun,

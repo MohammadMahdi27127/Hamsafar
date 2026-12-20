@@ -140,6 +140,13 @@ class SqlAlchemyAgentRepository:
                 continue
         raise RuntimeError("append_message: sequence contention")
 
+    async def get_message(self, *, user_id: str, message_id: str) -> dict | None:
+        async with self._factory() as session:
+            row = await session.get(ConversationMessage, _uid(message_id))
+            if row is None or str(row.user_id) != str(_uid(user_id)) or row.deleted_at is not None:
+                return None
+            return _dict(row)
+
     async def list_messages(self, *, user_id: str, conversation_id: str, limit: int = 100,
                             before_sequence: int | None = None) -> list[dict]:
         async with self._factory() as session:

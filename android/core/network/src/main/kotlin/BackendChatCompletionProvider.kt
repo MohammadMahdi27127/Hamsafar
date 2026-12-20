@@ -1,5 +1,6 @@
 package app.hamsafar.android.core.network
 
+import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
 import java.util.UUID
 import kotlinx.coroutines.delay
@@ -28,9 +29,10 @@ class BackendChatCompletionProvider(
             ?.takeIf { it.isNotBlank() }
             ?: return ChatCompletionOutcome.Failure(ChatProviderError.InvalidRequest)
 
+        val clientMessageId = request.clientMessageId ?: UUID.randomUUID().toString()
         val payload = JSONObject()
             .put("message", JSONObject().put("type", "text").put("text", userText))
-            .put("client_message_id", request.clientMessageId ?: UUID.randomUUID().toString())
+            .put("client_message_id", clientMessageId)
         request.conversationId?.takeIf { it.isNotBlank() }?.let {
             payload.put("conversation_id", it)
         }
@@ -39,11 +41,11 @@ class BackendChatCompletionProvider(
             ApiRequest(
                 method = "POST",
                 path = "/api/v1/agent/runs",
-                headers = JSON_HEADERS,
+                headers = JSON_HEADERS + ("Idempotency-Key" to clientMessageId),
                 bodyJson = payload.toString(),
             ),
         )) {
-            is AppResult.Failure -> return failure(ChatProviderError.NetworkError)
+            is AppResult.Failure -> return failure(mapTransportFailure(result.error))
             is AppResult.Success -> result.value
         }
         if (created.statusCode !in 200..299) {
@@ -59,6 +61,7 @@ class BackendChatCompletionProvider(
             .ifBlank { request.conversationId.orEmpty() }
             .takeIf { it.isNotBlank() }
             ?: return failure(ChatProviderError.MalformedResponse)
+        val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
         var transientFailures = 0
         repeat(maxPolls.coerceAtLeast(1)) {
@@ -67,9 +70,12 @@ class BackendChatCompletionProvider(
             )
             val response = when (runResult) {
                 is AppResult.Failure -> {
+                    if (!runResult.error.retryable) {
+                        return failure(mapTransportFailure(runResult.error))
+                    }
                     transientFailures += 1
                     if (transientFailures >= maxTransientFailures) {
-                        return failure(ChatProviderError.NetworkError)
+                        return failure(mapTransportFailure(runResult.error))
                     }
                     sleeper(pollIntervalMs)
                     return@repeat
@@ -92,7 +98,7 @@ class BackendChatCompletionProvider(
                 ?.takeIf { it.isNotBlank() }
                 ?: return failure(ChatProviderError.MalformedResponse)
             when (status) {
-                "completed" -> return fetchAssistantReply(conversationId)
+                "completed" -> return fetchAssistantReply(conversationId, userMessageId)
                 "failed", "cancelled", "timed_out", "rejected", "blocked",
                 "needs_user_input", "awaiting_confirmation", "awaiting_device" ->
                     return failure(ChatProviderError.RunFailed(status))
@@ -112,7 +118,10 @@ class BackendChatCompletionProvider(
         }
     }
 
-    private suspend fun fetchAssistantReply(conversationId: String): ChatCompletionOutcome {
+    private suspend fun fetchAssistantReply(
+        conversationId: String,
+        userMessageId: String?,
+    ): ChatCompletionOutcome {
         val result = transport.execute(
             ApiRequest(
                 method = "GET",
@@ -120,7 +129,7 @@ class BackendChatCompletionProvider(
             ),
         )
         val response = when (result) {
-            is AppResult.Failure -> return failure(ChatProviderError.NetworkError)
+            is AppResult.Failure -> return failure(mapTransportFailure(result.error))
             is AppResult.Success -> result.value
         }
         if (response.statusCode !in 200..299) {
@@ -130,6 +139,24 @@ class BackendChatCompletionProvider(
             ?: return failure(ChatProviderError.MalformedResponse)
         val items = root.optJSONArray("items")
             ?: return failure(ChatProviderError.MalformedResponse)
+        val triggerIndex = if (userMessageId == null) {
+            -1
+        } else {
+            (0 until items.length()).firstOrNull { index ->
+                items.optJSONObject(index)?.optString("id") == userMessageId
+            } ?: -1
+        }
+        if (triggerIndex >= 0) {
+            for (index in triggerIndex + 1 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                if (item.optString("role") != "assistant") continue
+                val content = item.optString("content")
+                if (content.isNotBlank()) {
+                    return ChatCompletionOutcome.Success(content)
+                }
+            }
+            return failure(ChatProviderError.EmptyResponse)
+        }
         for (index in items.length() - 1 downTo 0) {
             val item = items.optJSONObject(index) ?: continue
             if (item.optString("role") != "assistant") continue
@@ -149,6 +176,12 @@ class BackendChatCompletionProvider(
 
     private fun failure(error: ChatProviderError): ChatCompletionOutcome =
         ChatCompletionOutcome.Failure(error)
+
+    private fun mapTransportFailure(error: AppError): ChatProviderError = when (error.code) {
+        "UNAUTHENTICATED" -> ChatProviderError.Unauthorized
+        "FORBIDDEN" -> ChatProviderError.Forbidden
+        else -> ChatProviderError.NetworkError
+    }
 
     private fun mapHttpError(statusCode: Int): ChatProviderError = when (statusCode) {
         401 -> ChatProviderError.Unauthorized

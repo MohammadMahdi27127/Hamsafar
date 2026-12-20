@@ -1,5 +1,13 @@
 # Hamsafar — Backend Infrastructure Readiness Audit (Phase 0)
 
+> **Historical snapshot (Phase 0, 2026-12-17).** Findings below describe the
+> repository at audit time and have since been partially superseded: the
+> identity/session layer, production Central Agent composition, authenticated
+> Android backend transport, backend conversation API, and Android backend chat
+> provider now exist, and the temporary direct-Arvan Android bridge has been
+> removed. Retain for audit trail; use the current READMEs and Phase 2 closeout
+> report for present status.
+
 - **Audit date:** 2026-12-17
 - **Scope:** Existing `backend/` (FastAPI modular monolith), existing `android/` integration points, repository configuration, and the existing architecture/decision documents.
 - **Authority:** `Hamsafar_Technical_Architecture_v2_FA.md` (primary), plus `docs/architecture/*` and `docs/architecture/contracts/*`.

@@ -1,11 +1,13 @@
-"""FastAPI application factory + lifespan (Backend Foundation).
+"""FastAPI application factory + lifespan.
 
-Lifespan: validates configuration, creates the async DB runtime ONLY if
-DATABASE_URL is configured (engine creation connects nothing), and
-disposes it on shutdown. Health endpoints stay outside /api/v1:
-liveness proves the process is up; readiness proves the DB answers
-SELECT 1 — both deliberately separate (Architecture §27).
-No Agent/Planner/Scanner/Memory/auth logic and no external connections.
+Lifespan validates configuration, creates the async DB runtime when
+DATABASE_URL is configured (bounded, no connection at engine creation),
+wires the identity service against that runtime, and composes the Central
+Agent when both DB runtime and AI configuration are present. The agent
+remains runtime-optional: missing DB or AI configuration leaves its
+endpoints behind the authenticated dependency and answers a safe 503.
+Health endpoints stay outside /api/v1: liveness proves the process is up;
+readiness proves the DB answers SELECT 1 (Architecture §27).
 """
 import asyncio
 import logging
@@ -76,9 +78,8 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
     app.state.settings = settings
     app.state.db_runtime = db_runtime
     app.state.identity_service = None
-    # Phase 4 Central Agent bundle; None -> agent endpoints answer safe 503
-    # (after the fail-closed identity dependency). Wired via DI in tests /
-    # deployment composition, never constructed implicitly here.
+    # Central Agent bundle injected by tests/deployment or built in lifespan;
+    # None -> agent endpoints answer a safe 503 after identity resolution.
     app.state.agent_components = agent_components
 
     @app.get("/health/live", tags=["health"])

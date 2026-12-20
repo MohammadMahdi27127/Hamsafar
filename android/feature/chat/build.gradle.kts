@@ -28,7 +28,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:model"))
     implementation(project(":core:designsystem"))
-    // Provider-neutral chat boundary + temporary Arvan implementation.
+    // Provider-neutral chat boundary (backed by the authenticated backend API).
     implementation(project(":core:network"))
     // Local-first conversation history (Room entities + DAO).
     implementation(project(":core:database"))

@@ -1,5 +1,12 @@
 # Hamsafar — Server Deployment Feasibility Audit (No Docker)
 
+> **Historical snapshot (2026-12-17).** The dependency inventory and code-state
+> observations below predate Phase 2 closeout (for example, `asyncpg` is now
+> selected in `pyproject.toml`, identity/agent composition/Android backend
+> transport are implemented, and the direct-Arvan Android path is removed).
+> Retain for the deployment sizing analysis and audit trail; do not treat the
+> old status statements as current.
+
 **Audit date:** 2026‑12‑17  
 **Scope:** Existing backend (`backend/` FastAPI modular monolith), repository inventory, architecture/decision docs, current server environment (≈3 GB root filesystem, ≈1.4 GB free disk, 2 GiB RAM, 2 CPU cores, Ubuntu‑based Linux container). Docker **must not** be installed or used.
 

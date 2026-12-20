@@ -1,7 +1,13 @@
 # :app
 
-Application/composition root boundary (Architecture Appendix D §D.2.1): Application class, main Activity, DI composition root, top-level navigation graph, Worker registration. No business logic here.
+Application/composition root boundary (Architecture Appendix D §D.2.1):
+`HamsafarApplication`, single `MainActivity`, DI container
+(`DefaultHamsafarAppContainer`), top-level navigation, and startup session
+bootstrap. No business logic here.
 
-**Status:** Foundation source boundary added (`src/main/kotlin/HamsafarApplication.kt`, `MainActivity.kt`, `HamsafarAppContainer.kt`, `TopLevelNavigator.kt`) — no DI graph, navigation graph, or feature wiring yet; no build file.
+**Status:** implemented with build files; composition wires Room, Keystore-backed
+session storage, authenticated backend transport, features, and the
+backend-backed chat provider.
 
-**B-08 approved (architect decision):** namespace/package finalized under `app.hamsafar.android`; versions in `gradle/libs.versions.toml`; module build file present.
+**B-08 approved:** namespace/applicationId `app.hamsafar.android`; versions in
+`gradle/libs.versions.toml`.

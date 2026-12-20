@@ -1,9 +1,11 @@
 # :core/security
 
-Keystore-backed token vault, encryption and redaction boundary. No secrets stored.
+Keystore-backed token vault and device-identity storage. Secrets are never
+logged or stored in plain SharedPreferences.
 
-**Status:** Foundation boundary added (`SecureTokenStore.kt`) — interface only, no Keystore implementation, no tokens stored, no build file.
+**Status:** implemented — `KeystoreSecureTokenStore`, `SecureTokenStore`,
+`DeviceIdentityStore`, and `SharedPreferencesDeviceIdentityStore` (non-secret
+installation identity only). Token policy remains provisional pending B-12.
 
-**B-08 approved (architect decision):** namespace/package finalized under `app.hamsafar.android`; versions in `gradle/libs.versions.toml`; module build file present.
-
-**Architecture:** Appendix D §D.2. Dependency rule: Feature -> Core only; Core never depends on Feature; Features never depend on each other directly.
+**Architecture:** Appendix D §D.2. Dependency rule: Feature -> Core only; Core
+never depends on Feature; Features never depend on each other directly.

@@ -6,10 +6,9 @@ import kotlinx.coroutines.flow.flowOf
 /**
  * Provider-neutral chat completion boundary.
  *
- * Temporary-development note (ADR: TEMPORARY_DIRECT_ARVAN_DECISION): apps
- * must depend on this interface, never on a concrete provider. The future
- * migration replaces the implementation with a Backend-hosted Central
- * Agent client without touching feature/UI code.
+ * Features depend only on this interface. The production implementation is
+ * [BackendChatCompletionProvider], which routes through the authenticated
+ * Hamsafar Central Agent API; Android never holds an AI provider key.
  */
 interface ChatCompletionProvider {
     suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome
@@ -56,61 +55,61 @@ sealed interface ChatProviderError {
 
     data object NotConfigured : ChatProviderError {
         override val code: String = "ai_not_configured"
-        override val safeMessage: String = "AI chat is not configured in this build."
+        override val safeMessage: String = "Chat is unavailable until sign-in and backend configuration are complete."
         override val retryable: Boolean = false
     }
 
     data object Unauthorized : ChatProviderError {
         override val code: String = "ai_unauthorized"
-        override val safeMessage: String = "AI provider rejected the configured credentials."
+        override val safeMessage: String = "Your session is not authorized. Please sign in again."
         override val retryable: Boolean = false
     }
 
     data object Forbidden : ChatProviderError {
         override val code: String = "ai_forbidden"
-        override val safeMessage: String = "AI provider denied access for this configuration."
+        override val safeMessage: String = "You do not have access to this chat request."
         override val retryable: Boolean = false
     }
 
     data class RateLimited(val retryAfterMs: Long?) : ChatProviderError {
         override val code: String = "ai_rate_limited"
-        override val safeMessage: String = "AI provider is rate limiting requests. Please retry later."
+        override val safeMessage: String = "Hamsafar is rate limiting requests. Please retry later."
         override val retryable: Boolean = true
     }
 
     data class ServerError(val statusCode: Int) : ChatProviderError {
         override val code: String = "ai_server_error"
-        override val safeMessage: String = "AI service is temporarily unavailable (HTTP $statusCode)."
+        override val safeMessage: String = "Hamsafar is temporarily unavailable (HTTP $statusCode)."
         override val retryable: Boolean = true
     }
 
     data class ClientError(val statusCode: Int) : ChatProviderError {
         override val code: String = "ai_client_error"
-        override val safeMessage: String = "AI request was rejected (HTTP $statusCode)."
+        override val safeMessage: String = "Hamsafar rejected the chat request (HTTP $statusCode)."
         override val retryable: Boolean = false
     }
 
     data object EmptyResponse : ChatProviderError {
         override val code: String = "ai_empty_response"
-        override val safeMessage: String = "AI provider returned an empty response."
+        override val safeMessage: String = "The assistant returned an empty response."
         override val retryable: Boolean = false
     }
 
     data object MalformedResponse : ChatProviderError {
         override val code: String = "ai_malformed_response"
-        override val safeMessage: String = "AI provider returned a response that could not be read."
+        override val safeMessage: String = "The assistant response could not be read."
         override val retryable: Boolean = false
     }
 
     data object ProviderStreamError : ChatProviderError {
         override val code: String = "ai_stream_error"
-        override val safeMessage: String = "AI provider reported an error while streaming."
+        override val safeMessage: String = "Hamsafar reported an error while streaming."
         override val retryable: Boolean = true
     }
 
     data object NetworkError : ChatProviderError {
         override val code: String = "ai_network_error"
-        override val safeMessage: String = "Network request to the AI provider failed."
+        override val safeMessage: String = "Network request to Hamsafar failed."
         override val retryable: Boolean = true
     }
 
@@ -136,7 +135,7 @@ sealed interface ChatProviderError {
     }
 }
 
-/** Returned when no direct provider is configured (release/unconfigured builds). */
+/** Returned when no authenticated backend transport is configured. */
 object UnavailableChatCompletionProvider : ChatCompletionProvider {
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome =
         ChatCompletionOutcome.Failure(ChatProviderError.NotConfigured)

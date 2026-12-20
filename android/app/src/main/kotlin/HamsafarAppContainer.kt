@@ -41,8 +41,7 @@ interface HamsafarAppContainer {
     /** UI controller over [plannerRepository] + [plannerStore]. */
     val plannerController: PlannerController
 
-    /** Provider-neutral chat completion boundary (temporary direct
-     *  Arvan in debug; unavailable otherwise). */
+    /** Provider-neutral chat boundary backed by the authenticated backlog/agent API. */
     val chatCompletionProvider: ChatCompletionProvider
 
     /** Chat repository over the provider-neutral chat completion boundary. */

@@ -5,11 +5,11 @@ GET /agent/runs/{id}/events (SSE from durable events), POST
 /agent/runs/{id}/cancel, POST /agent/invocations/{id}/confirm|reject,
 POST /agent/devices/{device_id}/results.
 
-Identity still resolves through ``require_authenticated_identity``
-(fail-closed 401 until the identity phase lands, B-12); tests override
-that dependency. ``granted_permissions`` is read from the resolved
-identity (dict key or attribute); absent means "unknown" and the Policy
-Engine fails closed for tools.
+Identity resolves through ``require_authenticated_identity`` (provisional
+B-12 policy); tests override that dependency. Device context comes from
+the authenticated identity. ``granted_permissions`` is read from the
+resolved identity (dict key or attribute); absent means "unknown" and the
+Policy Engine fails closed for tools.
 
 Confirmation token transport (body vs header) has no canonical decision
 yet: the header ``X-Confirmation-Token`` is accepted, falling back to the
@@ -59,7 +59,8 @@ class CreateRunBody(_Body):
     @field_validator("message")
     @classmethod
     def _message_not_blank(cls, value):
-        if isinstance(value, str) and not value.strip():
+        text = value if isinstance(value, str) else value.text
+        if not text.strip():
             raise ValueError("message must not be blank")
         return value
 
@@ -94,6 +95,11 @@ def _permissions(identity) -> frozenset[str] | None:
     return frozenset(raw) if raw is not None else None
 
 
+def _device_id(identity) -> str | None:
+    raw = identity.get("device_id") if isinstance(identity, dict) else getattr(identity, "device_id", None)
+    return str(raw) if raw else None
+
+
 def _jsonable(value):
     if isinstance(value, datetime):
         return value.isoformat()
@@ -124,7 +130,7 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
     user_id = _user_id(identity)
     run = await orchestrator.start_run(
         user_id=user_id, user_text=body.message_text,
-        device_id=str(body.device_id) if body.device_id else None,
+        device_id=_device_id(identity) or (str(body.device_id) if body.device_id else None),
         conversation_id=str(body.conversation_id) if body.conversation_id else None,
         client_message_id=body.client_message_id,
         prompt_version=body.prompt_version)

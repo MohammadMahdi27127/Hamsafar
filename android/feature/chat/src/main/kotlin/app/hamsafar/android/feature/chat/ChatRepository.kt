@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.flow
 /**
  * Chat-feature repository over the provider-neutral
  * [ChatCompletionProvider]. Maps UI messages to provider inputs and
- * applies the temporary streaming policy: prefer streaming, and fall
+ * applies the chat streaming policy: prefer streaming, and fall
  * back to one non-streaming completion only when streaming failed
  * before any delta was received (never after auth/config rejections
  * such as 401/403/not-configured). Once partial text exists, a stream

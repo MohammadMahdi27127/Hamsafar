@@ -24,7 +24,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:security"))
     implementation(libs.kotlinx.coroutines.android)
-    // ArvanChatCompletionProvider's public constructor exposes
+    // OkHttpHamsafarApiTransport's public constructor exposes
     // OkHttpClient (for test injection), so OkHttp must be part of this
     // module's API for consumers (:app) to resolve that signature.
     api(libs.okhttp)

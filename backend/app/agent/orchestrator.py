@@ -49,7 +49,7 @@ from app.agent.tool_registry import (
     ToolResultEnvelope,
     hash_tool_input,
 )
-from app.core.errors import NotFoundAppError
+from app.core.errors import ConflictAppError, NotFoundAppError
 from app.db.models.agent import _now
 from app.providers.base import ProviderError
 from app.providers.gateway import ProviderGateway
@@ -90,7 +90,17 @@ class CentralAgent:
             existing = await self._repo.get_run_by_client_key(
                 user_id=user_id, client_message_id=client_message_id)
             if existing is not None:
-                return existing  # idempotent create: same client key, same run
+                trigger_id = str(existing.get("trigger_message_id") or "")
+                trigger = (await self._repo.get_message(user_id=user_id, message_id=trigger_id)
+                           if trigger_id else None)
+                if trigger is not None:
+                    same_conversation = conversation_id is None or str(existing["conversation_id"]) == str(conversation_id)
+                    same_prompt = prompt_version is None or existing.get("prompt_version") == prompt_version
+                    if trigger.get("content") != user_text or not same_conversation or not same_prompt:
+                        raise ConflictAppError(
+                            "Idempotency key was reused with a different request.",
+                            code="IDEMPOTENCY_KEY_REUSED")
+                return existing  # idempotent replay: same client key, same payload
         conversation = await self._conversations.ensure_conversation(
             user_id=user_id, conversation_id=conversation_id, device_id=device_id)
         structured = {"client_message_id": client_message_id} if client_message_id else None
@@ -162,7 +172,10 @@ class CentralAgent:
             run = await self._must_get_run(run["id"], user_id)
             if is_terminal(run["status"]):
                 return run
-            await self._transition(run, "parsing_model_output", "run.progress", {"status": "parsing_model_output"})
+            response_fields = {"model_name": response.model_ref} if response.model_ref else None
+            await self._transition(
+                run, "parsing_model_output", "run.progress", {"status": "parsing_model_output"},
+                fields=response_fields)
             outcome = response.primary_outcome()
             if outcome == "clarification":
                 return await self._handle_clarification_hold(run, response.clarification or "")
@@ -508,9 +521,10 @@ def build_central_agent(*, repository, provider, registry: ToolRegistry,
 
     Returns the components bundle stored on ``app.state.agent_components``
     and consumed by ``app.api.v1.deps.get_agent_components``. The provider
-    is injected (MockProvider locally/tests; Arvan stays isolated until
-    B-04). Grant checking defaults to the tool_grants-table boundary
-    (empty by default — no grant policy invented, B-10).
+    is injected by tests (MockProvider) or production composition
+    (``provider_from_settings`` -> Arvan adapter). Grant checking defaults
+    to the tool_grants-table boundary (empty by default; no grant policy
+    invented, B-10).
     """
     from app.agent.context_builder import ContextBuilder
     from app.agent.conversation_manager import ConversationManager

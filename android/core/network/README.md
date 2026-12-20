@@ -1,9 +1,12 @@
 # :core/network
 
-Retrofit/OkHttp boundary: transport DTOs, auth interceptor, error mapping, SSE transport. No endpoints called.
+Transport and session-aware API boundary over relative `/api/v1` paths.
 
-**Status:** Foundation transport boundary added (`ApiTransport.kt`) — interface only, no Retrofit/OkHttp implementation, no connections, no build file.
+**Status:** implemented — `OkHttpHamsafarApiTransport`, `AuthenticatedApiTransport`
+(access token + refresh rotation), `SessionManager`, and the provider-neutral
+chat contract. `BackendChatCompletionProvider` starts backend agent runs, polls
+their status, and reads the completed assistant reply; Android contains no AI
+provider endpoint or key.
 
-**B-08 approved (architect decision):** namespace/package finalized under `app.hamsafar.android`; versions in `gradle/libs.versions.toml`; module build file present.
-
-**Architecture:** Appendix D §D.2. Dependency rule: Feature -> Core only; Core never depends on Feature; Features never depend on each other directly.
+**Architecture:** Appendix D §D.2. Dependency rule: Feature -> Core only; Core
+never depends on Feature; Features never depend on each other directly.

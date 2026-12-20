@@ -13,6 +13,7 @@ from app.core.config import ConfigurationError, Settings
 from app.core.security import require_authenticated_identity
 from app.db.base import Base
 from app.db.models import agent as _models  # noqa: F401
+from app.db.models.agent import Device
 from app.main import create_app
 from app.providers.base import ProviderResponse
 from app.providers.mock import MockProvider
@@ -62,7 +63,7 @@ def test_lifespan_composes_agent_and_conversation_api(tmp_path, monkeypatch):
     from app.agent import composition
 
     runtime, engine = _sqlite_runtime(tmp_path)
-    provider = MockProvider([ProviderResponse(text="assistant answer")])
+    provider = MockProvider([ProviderResponse(text="assistant answer", model_ref="mock-model")])
     monkeypatch.setattr(composition, "provider_from_settings", lambda settings: provider)
 
     user_id = str(uuid.uuid4())
@@ -89,6 +90,8 @@ def test_lifespan_composes_agent_and_conversation_api(tmp_path, monkeypatch):
             run = client.get(f"/api/v1/agent/runs/{created.json()['run_id']}")
             assert run.status_code == 200
             assert run.json()["status"] == "completed"
+            assert run.json()["provider_name"] == "mock"
+            assert run.json()["model_name"] == "mock-model"
 
             messages = client.get(f"/api/v1/conversations/{conversation_id}/messages?limit=100")
             assert messages.status_code == 200
@@ -111,6 +114,111 @@ def test_lifespan_composes_agent_and_conversation_api(tmp_path, monkeypatch):
                 "conversation_id": conversation_id,
             })
             assert foreign_run.status_code == 404
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_agent_run_uses_identity_device_and_preserves_followup_context(tmp_path, monkeypatch):
+    from app.agent import composition
+
+    runtime, engine = _sqlite_runtime(tmp_path)
+    provider = MockProvider([
+        ProviderResponse(text="first answer"),
+        ProviderResponse(text="second answer"),
+    ])
+    monkeypatch.setattr(composition, "provider_from_settings", lambda settings: provider)
+
+    user_uuid = uuid.uuid4()
+    device_uuid = uuid.uuid4()
+    other_device_uuid = uuid.uuid4()
+    conversation_id = str(uuid.uuid4())
+
+    async def seed_devices():
+        async with runtime.session_factory() as session:
+            session.add(Device(id=device_uuid, user_id=user_uuid, installation_id=uuid.uuid4()))
+            session.add(Device(id=other_device_uuid, user_id=user_uuid, installation_id=uuid.uuid4()))
+            await session.commit()
+
+    asyncio.run(seed_devices())
+
+    app = create_app(_settings(), db_runtime=runtime)
+    app.dependency_overrides[require_authenticated_identity] = lambda: {
+        "user_id": str(user_uuid),
+        "device_id": str(device_uuid),
+    }
+    try:
+        with TestClient(app) as client:
+            first = client.post("/api/v1/agent/runs", json={
+                "message": {"type": "text", "text": "first message"},
+                "conversation_id": conversation_id,
+                "client_message_id": "client-1",
+                "device_id": str(other_device_uuid),
+            })
+            assert first.status_code == 202, first.text
+            assert first.json()["device_id"] == str(device_uuid)
+            first_run_id = first.json()["run_id"]
+
+            replay = client.post("/api/v1/agent/runs", json={
+                "message": {"type": "text", "text": "first message"},
+                "conversation_id": conversation_id,
+                "client_message_id": "client-1",
+            })
+            assert replay.status_code == 202, replay.text
+            assert replay.json()["run_id"] == first_run_id
+            assert len(provider.requests) == 1
+
+            conflict_text = client.post("/api/v1/agent/runs", json={
+                "message": "different message",
+                "conversation_id": conversation_id,
+                "client_message_id": "client-1",
+            })
+            assert conflict_text.status_code == 409, conflict_text.text
+            assert conflict_text.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+            conflict_conversation = client.post("/api/v1/agent/runs", json={
+                "message": "first message",
+                "conversation_id": str(uuid.uuid4()),
+                "client_message_id": "client-1",
+            })
+            assert conflict_conversation.status_code == 409, conflict_conversation.text
+            assert conflict_conversation.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+            assert len(provider.requests) == 1
+
+            second = client.post("/api/v1/agent/runs", json={
+                "message": {"type": "text", "text": "second message"},
+                "conversation_id": conversation_id,
+                "client_message_id": "client-2",
+            })
+            assert second.status_code == 202, second.text
+            assert len(provider.requests) == 2
+
+            messages = client.get(f"/api/v1/conversations/{conversation_id}/messages?limit=100").json()["items"]
+            assert [(m["role"], m["content"]) for m in messages] == [
+                ("user", "first message"),
+                ("assistant", "first answer"),
+                ("user", "second message"),
+                ("assistant", "second answer"),
+            ]
+            second_request = provider.requests[1].messages
+            non_system = [(m["role"], m["content"]) for m in second_request if m["role"] != "system"]
+            assert non_system == [
+                ("user", "first message"),
+                ("assistant", "first answer"),
+                ("user", "second message"),
+            ]
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize("message", ["   ", {"type": "text", "text": "  "}])
+def test_agent_run_rejects_blank_messages(message, tmp_path):
+    runtime, engine = _sqlite_runtime(tmp_path)
+    app = create_app(_settings(), db_runtime=runtime)
+    app.dependency_overrides[require_authenticated_identity] = lambda: {"user_id": str(uuid.uuid4())}
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/agent/runs", json={"message": message})
+            assert response.status_code == 422
     finally:
         asyncio.run(engine.dispose())
 

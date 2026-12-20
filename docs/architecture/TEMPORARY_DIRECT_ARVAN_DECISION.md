@@ -1,7 +1,16 @@
+> **SUPERSEDED / RETIRED (Phase 2 closeout, 2026-12-20).** The temporary
+> Android direct-Arvan path described below has been removed from the codebase.
+> Android Chat now uses `BackendChatCompletionProvider` through the
+> authenticated backend Central Agent; no Android direct-AI provider or
+> direct-AI release guard remains. This document is retained only as historical
+> decision context. Legacy `hamsafarAi*` entries in ignored `local.properties`
+> files are unused by the current build, should be removed locally, and any key
+> previously placed in Android builds should be rotated.
+
 # TEMPORARY — DEVELOPMENT ONLY — NOT PRODUCTION ARCHITECTURE
 
 **Decision ID:** TEMPORARY_DIRECT_ARVAN_DECISION
-**Status:** TEMPORARY / DEVELOPMENT ONLY
+**Status:** SUPERSEDED / HISTORICAL (formerly TEMPORARY / DEVELOPMENT ONLY)
 **Extends (does not replace):** `Hamsafar_Technical_Architecture_v2_FA.md` §6, §26.2, §28
 
 ## Context

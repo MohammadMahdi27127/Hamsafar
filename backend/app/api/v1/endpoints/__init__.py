@@ -1,1 +1,1 @@
-"""Endpoint modules boundary. Empty by design in scaffold; no endpoints yet."""
+"""API v1 endpoint modules (identity, devices, agent, conversations, planner, scanner, sync, calendar)."""

@@ -1,8 +1,6 @@
-# Hamsafar backend — scaffold only.
-# Dependency *names* are those selected in the architecture (FastAPI,
-# SQLAlchemy 2.x + Alembic proposed, Pydantic). Exact versions are NOT
-# pinned here: the architecture does not finalize them for this scaffold,
-# and inventing/pinning versions is prohibited by the task rules.
+# Hamsafar backend — modular monolith (FastAPI + SQLAlchemy/Alembic + Pydantic).
+# Version constraints remain loose here unless supplied by deployment tooling;
+# tests run against the installed environment, not a lockfile.
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
@@ -10,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hamsafar-backend"
 version = "0.0.0"
-description = "Hamsafar backend (Modular Monolith) — initial scaffold, no features"
+description = "Hamsafar backend (Modular Monolith) — auth, central agent, planner, scanner, calendar"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi",

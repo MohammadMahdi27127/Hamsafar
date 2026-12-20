@@ -6,9 +6,9 @@ endpoint, Arvan slug, Redis/MinIO endpoints, token policy) stay
 BLOCKED/TBD in the architecture (F.12) and are simply absent here —
 see backend/.env.example for the full variable list.
 
-Fail-safe rule: a missing DATABASE_URL is a valid *local scaffold* state
-(health/live works, readiness reports 503), but in a `production`
-environment startup fails fast instead of serving traffic without a DB.
+Fail-safe rule: a missing DATABASE_URL is a valid local state (health/live
+works, readiness reports 503), but in a `production` environment startup
+fails fast instead of serving traffic without a DB.
 """
 import base64
 import os
