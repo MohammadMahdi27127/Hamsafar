@@ -116,17 +116,15 @@ jobs:
           pip install -e "backend[dev]"
       - name: Wait for MinIO ready
         run: |
-          python - <<'PY'
-          import asyncio, os
-          from fastapi.testclient import TestClient
-          from app.main import create_app
-          from app.core.config import Settings
-          client = TestClient(create_app(Settings(environment="test")))
-          token_resp = client.post("/auth/token/refresh", json={})
-          headers = {"Authorization": f"Bearer {token_resp.json()['access_token']}"}
-          resp = client.post("/storage/upload", files={"file": ("test.bin", b"binary data"), "Content-Type":"application/octet-stream"}, headers=headers)
-          print(resp.status_code, resp.text[:100])
-          PY
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9000/minio/health/live > /dev/null 2>&1; then
+              echo "MinIO ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MinIO not ready"
+          exit 1
       - name: Run MinIO integration suite
         working-directory: backend
         env:
@@ -146,10 +144,10 @@ jobs:
           python-version: "3.12"
       - name: Install validators
         run: pip install pyyaml openapi-spec-validator
-      - name: Validate
-        run: |
-          python -c "import yaml; yaml.safe_load(open('docs/architecture/contracts/OPENAPI.yaml', encoding='utf-8')); print('YAML OK')"
-          openapi-spec-validator docs/architecture/contracts/OPENAPI.yaml
+      - name: Validate YAML syntax
+        run: python -c "import yaml; yaml.safe_load(open('docs/architecture/contracts/OPENAPI.yaml', encoding='utf-8')); print('YAML OK')"
+      - name: Run OpenAPI reference validation
+        run: python backend/tools/validate_openapi_drift.py
 
   openapi-drift:
     name: OpenAPI route drift validation
@@ -166,31 +164,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e "backend[dev]"
           pip install pyyaml openapi-spec-validator
-      - name: Generate actual FastAPI schema
-        working-directory: backend
-        run: |
-          python - <<'PY'
-          import json
-          from app.core.config import Settings
-          from app.main import create_app
-          app = create_app(Settings(environment="test", database_url="sqlite+aiosqlite:///:memory:"))
-          print(json.dumps(app.openapi()))
-          PY
-      - name: Validate drift
-        run: |
-          python -c "
-          import json, yaml, pathlib
-          from app.core.config import Settings
-          from app.main import create_app
-          app = create_app(Settings(environment='test', database_url='sqlite+aiosqlite:///:memory:'))
-          actual = app.openapi()
-          # Very small drift check: ensure at least one storage path exists
-          has_storage = any('/storage' in p for p in actual['paths'])
-          if not has_storage:
-              print('Drift: missing /storage routes')
-              raise SystemExit(1)
-          print('OpenAPI drift check passed')
-          "
+      - name: Run drift validation
+        run: python backend/tools/validate_openapi_drift.py
 
   android:
     name: Android compile + unit tests

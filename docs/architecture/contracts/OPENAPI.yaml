@@ -648,6 +648,9 @@ components:
     ScannerSessionId: { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
     FindingId: { name: finding_id, in: path, required: true, schema: { type: string, format: uuid } }
     RecordId: { name: record_id, in: path, required: true, schema: { type: string, format: uuid } }
+    UserId: { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ItemId: { name: item_id, in: path, required: true, schema: { type: string, format: uuid } }
+    StorageId: { name: object_id, in: path, required: true, schema: { type: string, format: uuid } }
   responses:
     NoContent: { description: No content }
     UniformOk: { description: Uniform success (anti-enumeration), content: { application/json: { schema: { type: object, properties: { status: { type: string, example: accepted } } } } } }
@@ -1275,3 +1278,122 @@ components:
         quota_bytes: { type: ["integer", "null"], format: int64, description: optional per-user logical quota; null = no fixed quota (elastic) }
         used_bytes: { type: integer, format: int64 }
         reserved_bytes: { type: integer, format: int64 }
+
+    StorageObjectSummary:
+      type: object
+      x-status: FINAL
+      properties:
+        object_key: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        mime_type: { type: string }
+
+    StorageObjectDetail:
+      type: object
+      x-status: FINAL
+      properties:
+        object_key: { type: string }
+        original_name: { type: string }
+        mime_type: { type: string }
+        checksum_sha256: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+
+    StorageDeleteResult:
+      type: object
+      x-status: FINAL
+      properties:
+        deleted: { type: boolean }
+        id: { type: string }
+        status: { type: string }
+
+    UploadFileBody:
+      type: object
+      x-status: FINAL
+      required: [filename, content_type]
+      properties:
+        filename: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        checksum_sha256: { type: string }
+
+    MemoryProfile:
+      type: object
+      x-status: FINAL
+      properties:
+        user_id: { $ref: '#/components/schemas/Uuid' }
+        active: { type: boolean }
+        activation_mode: { type: string, enum: [explicit, inferred] }
+        confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected] }
+        sensitivity_level: { type: string, enum: [normal, sensitive, restricted] }
+        status: { type: string, enum: [active, candidate, superseded, deleted] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+
+    MemoryItem:
+      type: object
+      x-status: FINAL
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        user_id: { $ref: '#/components/schemas/Uuid' }
+        memory_type: { type: string, enum: [fact, preference, goal, context, constraint] }
+        content: { type: string }
+        structured_value: { type: ["object", "null"] }
+        source_type: { type: string }
+        source_message_id: { $ref: '#/components/schemas/Uuid' }
+        confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+        activation_mode: { type: string, enum: [explicit, inferred] }
+        confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected] }
+        sensitivity_level: { type: string, enum: [normal, sensitive, restricted] }
+        status: { type: string, enum: [active, candidate, superseded, deleted] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+
+    MemoryItemCreate:
+      type: object
+      x-status: FINAL
+      required: [memory_type, content]
+      properties:
+        memory_type: { type: string, enum: [fact, preference, goal, context, constraint] }
+        content: { type: string, minLength: 1, maxLength: 5000 }
+        source_type: { type: string }
+        activation_mode: { type: string, enum: [explicit, inferred] }
+        confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected] }
+        sensitivity_level: { type: string, enum: [normal, sensitive, restricted] }
+        status: { type: string, enum: [active, candidate, superseded, deleted] }
+        structured_value: { type: ["object", "null"] }
+        source_message_id: { $ref: '#/components/schemas/Uuid' }
+        confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+        valid_from: { type: string }
+        expires_at: { type: string }
+
+    MemoryItemPatch:
+      type: object
+      x-status: FINAL
+      properties:
+        memory_type: { type: string, enum: [fact, preference, goal, context, constraint] }
+        content: { type: string, minLength: 1, maxLength: 5000 }
+        source_type: { type: string }
+        activation_mode: { type: string, enum: [explicit, inferred] }
+        confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected] }
+        sensitivity_level: { type: string, enum: [normal, sensitive, restricted] }
+        status: { type: string, enum: [active, candidate, superseded, deleted] }
+        structured_value: { type: ["object", "null"] }
+        source_message_id: { $ref: '#/components/schemas/Uuid' }
+        confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
+        valid_from: { type: string }
+        expires_at: { type: string }
+
+    MemoryItemPage:
+      type: object
+      x-status: FINAL
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/MemoryItem' } }
+        next_cursor: { type: ["string", "null"] }
+
+    LearningRecordPage:
+      type: object
+      x-status: FINAL
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/MemoryItem' } }
+        next_cursor: { type: ["string", "null"] }
