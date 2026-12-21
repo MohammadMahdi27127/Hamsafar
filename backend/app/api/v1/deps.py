@@ -98,12 +98,23 @@ def get_memory_service(request: Request):
 
 
 def get_storage_service(request: Request):
-    """Phase 4 StorageService; built from the configured DB runtime."""
+    """Phase 4 StorageService; built from the configured DB runtime and
+    Settings so the storage provider can be resolved."""
     from app.domains.storage.service import StorageService
     from app.domains.storage.repository import StorageRepository
-    def factory(session_factory):
-        return StorageService(StorageRepository(session_factory))
-    return _service_from_state(request, "storage_service", factory)
+    settings = request.app.state.settings
+    service = getattr(request.app.state, "storage_service", None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    service = StorageService(
+        StorageRepository(runtime.session_factory), settings=settings
+    )
+    setattr(request.app.state, "storage_service", service)
+    return service
 
 
 __all__ = ["get_settings", "get_db_session", "get_identity_service",

@@ -34,6 +34,7 @@ tags:
   - { name: Calendar }
   - { name: Scanner }
   - { name: Storage }
+  - { name: Memory }
 paths:
   /auth/otp/request:
     post:
@@ -561,6 +562,90 @@ paths:
       x-status: PROVISIONAL - only wildcard /storage/* is canonical (line 1378); detailed storage flows BLOCKED by C-11/B-01/B-03
       summary: Quota usage read model (provisional path)
       responses: { '200': { description: Usage, content: { application/json: { schema: { $ref: '#/components/schemas/StorageUsage' } } } } }
+  /storage/upload:
+    post:
+      tags: [Storage]
+      x-idempotency: required (Idempotency-Key header)
+      summary: Upload a file to object storage; backend generates the opaque object key
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 160 } }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UploadFileBody' } } } }
+      responses:
+        '201': { description: Object created, content: { application/json: { schema: { $ref: '#/components/schemas/StorageObjectSummary' } } } }
+        '400': { $ref: '#/components/responses/Validation' }
+        '413': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /storage/{object_id}:
+    get:
+      tags: [Storage]
+      summary: Get object metadata and download URL
+      parameters: [ { $ref: '#/components/parameters/StorageId' } ]
+      responses:
+        '200': { description: Object metadata, content: { application/json: { schema: { $ref: '#/components/schemas/StorageObjectDetail' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Storage]
+      x-idempotency: required
+      summary: Delete object (logical + physical via provider)
+      parameters: [ { $ref: '#/components/parameters/StorageId' } ]
+      responses:
+        '200': { description: Deletion result, content: { application/json: { schema: { $ref: '#/components/schemas/StorageDeleteResult' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /memory/{user_id}/profile:
+    get:
+      tags: [Memory]
+      summary: Get user memory profile
+      parameters: [ { $ref: '#/components/parameters/UserId' } ]
+      responses:
+        '200': { description: Memory profile, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryProfile' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /memory/{user_id}/items:
+    get:
+      tags: [Memory]
+      summary: List user memory items
+      parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      responses:
+        '200': { description: Page of memory items, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItemPage' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Memory]
+      x-idempotency: required
+      summary: Create memory item
+      parameters: [ { $ref: '#/components/parameters/UserId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItemCreate' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '409': { $ref: '#/components/responses/IdempotencyReused' }
+  /memory/{user_id}/items/{item_id}:
+    parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/ItemId' } ]
+    get:
+      tags: [Memory]
+      summary: Get memory item
+      responses:
+        '200': { description: Memory item, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Memory]
+      x-idempotency: required
+      x-concurrency: expected_version required
+      summary: Update memory item
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItemPatch' } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [Memory]
+      x-idempotency: required
+      summary: Delete memory item
+      responses: { '204': { $ref: '#/components/responses/NoContent' }, '404': { $ref: '#/components/responses/NotFound' } }
+  /memory/{user_id}/learning-records:
+    get:
+      tags: [Memory]
+      summary: List learning records for user
+      parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Cursor' } ]
+      responses:
+        '200': { description: Page of learning records, content: { application/json: { schema: { $ref: '#/components/schemas/LearningRecordPage' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
 components:
   securitySchemes:
     bearerAuth:

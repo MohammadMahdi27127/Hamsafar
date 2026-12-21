@@ -64,12 +64,14 @@ NON_TERMINAL = {s.value for s in RunStatus if s not in (
 
 
 class CentralAgent:
-    def __init__(self, *, repository, gateway: ProviderGateway, registry: ToolRegistry,
+    def __init__(self, *, repository, gateway: ProviderRegistry,
+                 registry: ToolRegistry,
                  policy_engine: PolicyEngine, dispatcher: ToolDispatcher,
                  confirmation_manager: ConfirmationManager,
                  conversation_manager: ConversationManager,
                  context_builder: ContextBuilder,
-                 max_model_rounds: int = 8, run_timeout_seconds: float = 300.0):
+                 max_model_rounds: int = 8, run_timeout_seconds: float = 300.0,
+                 memory_repo=None, memory_service=None):
         self._repo = repository
         self._gateway = gateway
         self._registry = registry
@@ -80,6 +82,8 @@ class CentralAgent:
         self._context_builder = context_builder
         self._max_rounds = max_model_rounds
         self._run_timeout = run_timeout_seconds
+        self._memory_repo = memory_repo
+        self._memory_service = memory_service
         self._cancel_events: dict[str, asyncio.Event] = {}
 
     # -- creation ------------------------------------------------------------
@@ -115,8 +119,35 @@ class CentralAgent:
             return run  # waiting on an external decision/result; use resume_*
         return await self._drive(run, granted_permissions=granted_permissions)
 
+    async def _get_memory_items(self, user_id: str) -> list[dict]:
+        """Return bounded memory items for the run context when available.
+
+        Retrieval is routed through ``MemoryService`` (the domain boundary)
+        when one is wired; a bare repository remains supported as a fallback
+        so existing tests/compositions keep working. Only bounded content
+        is returned — memory is untrusted data and never injected verbatim
+        into instructions.
+        """
+        memory_items: list[dict] = []
+        source = self._memory_service or self._memory_repo
+        if source is None:
+            return memory_items
+        try:
+            raw_items = await source.list_items(user_id)
+            for item in raw_items[:50]:
+                content = getattr(item, "content", None)
+                if content:
+                    memory_items.append({
+                        "id": str(getattr(item, "id", "")),
+                        "content": str(content),
+                        "memory_type": getattr(item, "memory_type", ""),
+                    })
+        except Exception:
+            logger.exception("memory_context_fetch_failed user=%s", user_id)
+        return memory_items
+
     async def _drive(self, run: dict, *, granted_permissions: frozenset[str] | None,
-                     tool_results: list[dict] | None = None) -> dict:
+                      tool_results: list[dict] | None = None) -> dict:
         user_id = run["user_id"]
         cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
         deadline = _now() + timedelta(seconds=self._run_timeout)
@@ -152,7 +183,9 @@ class CentralAgent:
             request = self._context_builder.build(
                 manifests=self._registry.list_tools(), history=history,
                 user_message=trigger_text, tool_results=results,
-                prompt_version=run.get("prompt_version"), run_id=run["id"], user_id=user_id)
+                prompt_version=run.get("prompt_version"), run_id=run["id"], user_id=user_id,
+                memory_items=await self._get_memory_items(user_id),
+            )
             results = []
             try:
                 response = await self._gateway.complete(request)
@@ -506,7 +539,8 @@ def build_central_agent(*, repository, provider, registry: ToolRegistry,
                         backend_executors: dict | None = None, device_delivery=None,
                         grant_checker=None, confirmation_ttl_seconds: int = 300,
                         max_model_rounds: int = 8, run_timeout_seconds: float = 300.0,
-                        provider_timeout_seconds: float = 60.0) -> dict:
+                        provider_timeout_seconds: float = 60.0,
+                        memory_service=None) -> dict:
     """Compose the Phase 4 runtime components around one repository.
 
     Returns the components bundle stored on ``app.state.agent_components``
@@ -539,7 +573,7 @@ def build_central_agent(*, repository, provider, registry: ToolRegistry,
         policy_engine=policy, dispatcher=dispatcher,
         confirmation_manager=confirmations, conversation_manager=conversations,
         context_builder=context_builder, max_model_rounds=max_model_rounds,
-        run_timeout_seconds=run_timeout_seconds)
+        run_timeout_seconds=run_timeout_seconds, memory_service=memory_service)
     return {
         "orchestrator": orchestrator,
         "repository": repository,

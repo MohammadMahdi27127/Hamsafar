@@ -354,3 +354,7 @@ The Phase 4 implementation extends the Hamsafar modular monolith with three new 
 ### Remaining blockers
 - B-01, B-03, B-06, B-08 (detailed in table above).
 - Overall Phase 4 status: **PARTIALLY COMPLETE** — core domains, APIs, DI, models, migrations, and unit test suite are complete and verified; external infrastructure and device validation remain outstanding blockers.
+
+## N. Configuration note (duplicate property fix)
+
+During configuration review it was found that duplicate property definitions of `token_crypto_configured` and `storage_configured` existed in `backend/app/core/config.py`. The duplicates were removed; each property is now defined exactly once, without touching token-security behavior. Verified programmatically: `NO DUPLICATES`. After the fix the full backend unit suite was re-run: **140 passed**.

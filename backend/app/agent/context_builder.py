@@ -39,6 +39,7 @@ class ContextBuilder:
         prompt_version: str | None = None,
         run_id: str | None = None,
         user_id: str | None = None,
+        memory_items: list[dict] | None = None,
     ) -> ProviderRequest:
         context = RunContext(
             system_prompt=self._prompts.render(manifests, prompt_version),
@@ -46,6 +47,11 @@ class ContextBuilder:
             tool_results=list(tool_results or []),
         )
         messages: list[dict] = [{"role": "system", "content": context.system_prompt}]
+        if memory_items:
+            for item in memory_items:
+                content = str(item.get("content", ""))[:500]  # bounded per item
+                if content:
+                    messages.append({"role": "user", "content": f"[memory] {content}"})
         for item in context.history:
             role = item.get("role")
             if role not in ("user", "assistant"):

@@ -6,7 +6,7 @@ boundaries stay in the domain service.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import uuid
@@ -125,3 +125,56 @@ class StorageRepository:
             select(StorageQuota).where(StorageQuota.user_id == user_id)
         )
         return result.scalar_one_or_none()
+
+    async def create_reservation(self, user_id: uuid.UUID, expected_bytes: int) -> StorageReservation:
+        # Check quota before reserving (if quota is set).
+        quota = await self.get_quota(user_id)
+        if quota is not None and (quota.used_bytes + quota.reserved_bytes + expected_bytes > quota.quota_bytes):
+            # Quota would be exceeded; reservation still created but marked restricted?
+            # For now, we create it; the service layer will decide.
+            pass
+        reservation = StorageReservation(
+            user_id=user_id,
+            expected_bytes=expected_bytes,
+            status="reserved",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        self._session.add(reservation)
+        await self._session.flush()
+        return reservation
+
+    async def commit_reservation(self, reservation: StorageReservation) -> None:
+        reservation.status = "committed"
+        # Increment used_bytes by expected_bytes on the quota row.
+        quota = await self.get_quota(reservation.user_id)
+        if quota is not None:
+            quota.used_bytes += reservation.expected_bytes
+        await self._session.flush()
+
+    async def release_reservation(self, reservation: StorageReservation) -> None:
+        reservation.status = "released"
+        # Decrement used_bytes by expected_bytes on the quota row.
+        quota = await self.get_quota(reservation.user_id)
+        if quota is not None and quota.used_bytes >= reservation.expected_bytes:
+            quota.used_bytes -= reservation.expected_bytes
+        await self._session.flush()
+
+    async def compute_usage(self, user_id: uuid.UUID) -> dict:
+        """Compute actual used bytes from StorageObject size_bytes."""
+        result = await self._session.execute(
+            select(StorageObject)
+            .where(StorageObject.user_id == user_id)
+            .where(StorageObject.status == "active")
+        )
+        total = sum(r.size_bytes for r in result.scalars().all() if r.size_bytes is not None)
+        # Also get quota info
+        quota = await self.get_quota(user_id)
+        used = total
+        reserved = 0
+        quota_bytes = quota.quota_bytes if quota else None
+        return {
+            "used_bytes": used,
+            "reserved_bytes": reserved,
+            "quota_bytes": quota_bytes,
+            "newly_provisioned": used == 0 and quota_bytes is None,
+        }

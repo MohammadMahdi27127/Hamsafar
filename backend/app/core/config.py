@@ -143,15 +143,6 @@ class Settings:
         return bool(self.storage_provider and self.storage_s3_bucket and
                     self.storage_s3_endpoint and self.storage_s3_region)
 
-    @property
-    def token_crypto_configured(self) -> bool:
-        return bool(self.token_kek)
-
-    @property
-    def storage_configured(self) -> bool:
-        return bool(self.storage_provider and self.storage_s3_bucket and
-                    self.storage_s3_endpoint and self.storage_s3_region)
-
     def validate_for_startup(self) -> None:
         if self.log_level not in ALLOWED_LOG_LEVELS:
             raise ConfigurationError(f"LOG_LEVEL must be one of {sorted(ALLOWED_LOG_LEVELS)}, got {self.log_level!r}.")
