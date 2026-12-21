@@ -19,7 +19,6 @@ import app.db.models  # noqa: F401 - populate Base.metadata
 from app.db.base import Base
 from app.db.session import DatabaseRuntime
 from app.db.models.storage import StorageQuota, StorageObject, StorageReservation
-from app.domains.storage.repository import StorageRepository
 from app.domains.storage.recovery import StorageRecoveryService
 
 
@@ -85,8 +84,7 @@ def test_reconcile_user_accounting_reports_mismatch_and_cleans_stale(tmp_path):
             session.add(_make_reservation(user_id, "reserved", 5, expires_at=expires_past))
             await session.commit()
 
-            repo = StorageRepository(session)
-            service = StorageRecoveryService(repo)
+            service = StorageRecoveryService(runtime.session_factory)
 
             # Cleanup: releases the stale reservation.
             released = await service.cleanup_expired_reservations(user_id)
@@ -116,8 +114,7 @@ def test_audit_orphan_objects_detects_deleted(tmp_path):
             session.add(_make_object(user_id, "obj/b", 3, status="deleted"))
             await session.commit()
 
-            repo = StorageRepository(session)
-            service = StorageRecoveryService(repo)
+            service = StorageRecoveryService(runtime.session_factory)
             result = await service.audit_orphan_objects(user_id)
             assert result["active_object_count"] == 1
             assert result["total_bytes"] == 7

@@ -36,26 +36,6 @@ tags:
   - { name: Storage }
   - { name: Memory }
 paths:
-  /auth/otp/request:
-    post:
-      tags: [Auth]
-      security: []
-      x-idempotency: rate-limited; anti-enumeration (uniform response)
-      summary: Request OTP (values/cooldown TBD - B-07)
-      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequest' } } } }
-      responses:
-        '200': { $ref: '#/components/responses/UniformOk' }
-        '429': { $ref: '#/components/responses/RateLimited' }
-  /auth/otp/verify:
-    post:
-      tags: [Auth]
-      security: []
-      x-idempotency: single-use code; attempt-limited
-      summary: Verify OTP and create device-bound session
-      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpVerify' } } } }
-      responses:
-        '200': { description: Session tokens issued (access short-lived; refresh rotating; final strategy TBD-B12), content: { application/json: { schema: { $ref: '#/components/schemas/TokenPair' } } } }
-        '401': { $ref: '#/components/responses/Unauthenticated' }
   /auth/token/refresh:
     post:
       tags: [Auth]
