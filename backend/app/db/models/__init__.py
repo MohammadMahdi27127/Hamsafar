@@ -47,6 +47,9 @@ from app.db.models.message_attachments import (  # noqa: F401
 from app.db.models.agent_memory_items import (  # noqa: F401
     AgentMemoryItem,
 )
+from app.db.models.memory_profile import (  # noqa: F401
+    MemoryProfile,
+)
 from app.db.models.preference_observations import (  # noqa: F401
     PreferenceObservation,
 )

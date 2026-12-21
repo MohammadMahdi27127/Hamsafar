@@ -88,6 +88,25 @@ def get_scanner_service(request: Request):
     return _service_from_state(request, "scanner_service", ScannerService)
 
 
+def get_memory_service(request: Request):
+    """Phase 4 MemoryService; built from the configured DB runtime."""
+    from app.domains.memory.service import MemoryService
+    from app.domains.memory.repository import MemoryRepository
+    def factory(session_factory):
+        return MemoryService(MemoryRepository(session_factory))
+    return _service_from_state(request, "memory_service", factory)
+
+
+def get_storage_service(request: Request):
+    """Phase 4 StorageService; built from the configured DB runtime."""
+    from app.domains.storage.service import StorageService
+    from app.domains.storage.repository import StorageRepository
+    def factory(session_factory):
+        return StorageService(StorageRepository(session_factory))
+    return _service_from_state(request, "storage_service", factory)
+
+
 __all__ = ["get_settings", "get_db_session", "get_identity_service",
            "get_agent_components", "get_planner_service", "get_sync_service",
-           "get_calendar_service", "get_scanner_service"]
+           "get_calendar_service", "get_scanner_service",
+           "get_memory_service", "get_storage_service"]
