@@ -24,7 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx", "aiosqlite"]
+# pyyaml: test_scanner.py validates the ratified YAML contracts.
+# psycopg2-binary: sync driver used by the PostgreSQL integration test fixtures.
+dev = ["pytest", "httpx", "aiosqlite", "pyyaml", "psycopg2-binary"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

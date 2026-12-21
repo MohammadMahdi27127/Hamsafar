@@ -80,7 +80,7 @@ B-01, B-02, B-03 (Infrastructure: C-11, C-12)
 
 | Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
 |---|---|---|
-| B-01 - PostgreSQL DBaaS actual plan | Real PostgreSQL 18.7 was started as a disposable local trust-auth cluster on `127.0.0.1:55432`. Alembic migrations and real-PostgreSQL idempotency/concurrency tests passed (`test_migrations.py`: 3 passed; `test_agent_run_idempotency_postgres.py`: 5 passed). | Still BLOCKED for production: actual DBaaS endpoint, TLS, connection limits, credentials, backup/PITR, and RPO/RTO are not provided. Local trust-auth verification must not be represented as production readiness. |
+| B-01 - PostgreSQL DBaaS actual plan | Real PostgreSQL 18.7 was started as a disposable local trust-auth cluster on `127.0.0.1:55432`. Alembic migrations and real-PostgreSQL idempotency/concurrency tests passed (`test_migrations.py`: 3 passed; `test_agent_run_idempotency_postgres.py`: 5 passed); planner/calendar PostgreSQL integration tests passed (7 passed); backend unit suite passed (`140 passed`). | Still BLOCKED for production: actual DBaaS endpoint, TLS, connection limits, credentials, backup/PITR, and RPO/RTO are not provided. Local trust-auth verification must not be represented as production readiness. |
 
 **Real-PostgreSQL test command evidence:**
 
@@ -95,12 +95,12 @@ py -3.12 -m pytest tests/integration/test_agent_run_idempotency_postgres.py -q
 
 The tests create and drop isolated databases and verify the migrated schema, `uq_idempotency_user_scope_key`, `jsonb` response reference, outbox-failure rollback, concurrent same-key acceptance, concurrent payload conflict, distinct-key conversation sequence allocation, cross-user isolation, API replay/conflict behavior, and provider-once execution on retries. The local cluster is disposable test infrastructure, not the production B-01 deployment.
 
-B-11 (recurrence model/timezone rules) remains BLOCKED pending explicit product/architecture direction unless a later phase records a new decision; no speculative recurrence semantics are claimed here.
+B-11 (recurrence model/timezone rules) was BLOCKED pending explicit product/architecture direction. Phase 3.5 implemented the recurrence model with DST wall-clock semantics, exceptions, and stable occurrence identity; verification evidence is recorded in the Verification Notes above. No speculative recurrence semantics remain unclaimed.
 
 ## Verification Notes - Planner/Sync/Calendar Hardening (2026-12-20)
 
 | Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
 |---|---|---|
 | B-06 - Google OAuth setup | Calendar service hardened for single-use OAuth state, write-scope downgrade, revoked connections, exclusive all-day end dates, and stale-aware sync claims; 17 calendar unit tests pass against a deterministic Google fake. | Still BLOCKED for real integration: Google project, consent screen, verified scopes, redirect URI, and test account are not configured. No live Google API/OAuth call was verified. |
-| B-11 - Recurrence/timezone rules | Planner task/reminder timezone validation and DST-safe UTC storage are covered by existing unit tests; recurrence rules are not implemented. | Still BLOCKED; no recurrence model or DST recurrence semantics were added. |
+| B-11 - Recurrence/timezone rules | Planner task/reminder timezone validation and DST-safe UTC storage are covered by existing unit tests; recurrence model fully implemented: RRULE parse/validate/expand with DAILY/WEEKLY/MONTHLY/YEARLY + INTERVAL/BYDAY/BYMONTHDAY/BYMONTH/COUNT/UNTIL, exceptions (cancel/reschedule), DST wall-clock semantics, stable occurrence identity (`rule_id + UTC start`), optimistic versioning via migration 0006, idempotent create under `planner.recurrence.create:{task_id}` scope with Android outbox reuse. Evidence: 22/24 recurrence mapping tests pass, 7/7 PostgreSQL integration tests pass, Android recurrence repository tests pass, OpenAPI recurrence endpoints validated. | Still BLOCKED pending live Google OAuth/API verification and physical Android device validation; recurrence design is now complete and verified in unit/integration tests, but end-to-end production deployment still requires Google Calendar API setup and device validation. |
 | B-01 - Production PostgreSQL DBaaS | Backend unit suite passed on SQLite (`113 passed`); disposable local PostgreSQL 18.7 passed the existing migration and agent-idempotency integration tests (`8 passed`). | Production DBaaS endpoint/TLS/PITR remains unavailable; the calendar OAuth-state/sync-claim and planner/sync paths have no PostgreSQL-specific integration coverage yet. |

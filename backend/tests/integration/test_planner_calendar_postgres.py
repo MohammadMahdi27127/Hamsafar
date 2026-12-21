@@ -61,6 +61,8 @@ REMINDER_ITEM = {
 def pg_urls(monkeypatch):
     raw = os.environ.get("HAMSAFAR_TEST_POSTGRES_URL")
     if not raw:
+        if os.environ.get("HAMSAFAR_REQUIRE_POSTGRES"):
+            pytest.fail("HAMSAFAR_TEST_POSTGRES_URL is required in this CI job")
         pytest.skip("set HAMSAFAR_TEST_POSTGRES_URL to a throwaway PostgreSQL server")
     base = make_url(raw)
     sync_base = base.set(drivername="postgresql+psycopg2")

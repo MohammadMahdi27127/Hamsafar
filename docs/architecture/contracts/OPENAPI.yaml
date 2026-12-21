@@ -314,6 +314,56 @@ paths:
       summary: Reschedule task (start/due/timezone)
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TaskReschedule' } } } }
       responses: { '200': { description: Task, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } } }
+  /planner/tasks/{task_id}/recurrence:
+    parameters: [ { $ref: '#/components/parameters/TaskId' } ]
+    post:
+      tags: [Planner]
+      x-idempotency: required (Idempotency-Key; same key+payload replays, changed payload -> 409)
+      summary: Create recurrence rule for own task (one rule per task)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RecurrenceCreate' } } } }
+      responses:
+        '201': { description: Created rule, content: { application/json: { schema: { $ref: '#/components/schemas/RecurrenceRule' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+    get:
+      tags: [Planner]
+      summary: Get recurrence rule for own task
+      responses:
+        '200': { description: Rule, content: { application/json: { schema: { $ref: '#/components/schemas/RecurrenceRule' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Planner]
+      x-concurrency: expected_version required in body
+      summary: Update recurrence (RRULE/timezone/starts/ends/exceptions); version checked
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RecurrenceUpdate' } } } }
+      responses:
+        '200': { description: Updated rule, content: { application/json: { schema: { $ref: '#/components/schemas/RecurrenceRule' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Validation' }
+    delete:
+      tags: [Planner]
+      x-concurrency: expected_version query required
+      parameters: [ { name: expected_version, in: query, required: true, schema: { type: integer, minimum: 1 } } ]
+      summary: Delete recurrence rule (version checked)
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+  /planner/tasks/{task_id}/recurrence/occurrences:
+    get:
+      tags: [Planner]
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: include_cancelled, in: query, required: false, schema: { type: boolean, default: true } }
+      summary: Expanded occurrences in window (max 3660 days); stable occurrence_id
+      responses:
+        '200': { description: Occurrences, content: { application/json: { schema: { $ref: '#/components/schemas/OccurrencePage' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
   /planner/reminders:
     post:
       tags: [Planner]
@@ -540,7 +590,7 @@ components:
     Unauthenticated: { description: Unauthenticated, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     Forbidden: { description: Forbidden, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     Conflict: { description: Domain/version conflict, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
-    IdempotencyReused: { description: IDEMPOTENCY_KEY_REUSED (same key, different payload), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+    IdempotencyReused: { description: "IDEMPOTENCY_KEY_REUSED (same key, different payload)", content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     PreconditionFailed: { description: PRECONDITION_FAILED (ETag/expected_version mismatch), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     Validation: { description: VALIDATION_ERROR / semantic 422, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     RateLimited: { description: RATE_LIMITED with Retry-After header, headers: { 'Retry-After': { schema: { type: integer } } }, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
@@ -826,6 +876,73 @@ components:
         start_at: { type: ["string", "null"], format: date-time }
         due_at: { type: ["string", "null"], format: date-time }
         timezone: { $ref: '#/components/schemas/IanaTimezone' }
+    RecurrenceException:
+      type: object
+      required: [occurrence_id, starts_at, action]
+      properties:
+        occurrence_id: { type: string }
+        starts_at: { type: string, format: date-time }
+        action: { type: string, enum: [cancel, reschedule] }
+        new_start_at: { type: ["string", "null"], format: date-time }
+        new_due_at: { type: ["string", "null"], format: date-time }
+    RecurrenceCreate:
+      type: object
+      required: [rrule]
+      properties:
+        rrule:
+          type: string
+          maxLength: 500
+          description: "FREQ=DAILY|WEEKLY|MONTHLY|YEARLY with INTERVAL/BYDAY/BYMONTHDAY/BYMONTH/COUNT/UNTIL"
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        starts_at: { type: string, format: date-time, description: Defaults to the task start/due instant }
+        ends_at: { type: ["string", "null"], format: date-time }
+        exceptions: { type: array, items: { $ref: '#/components/schemas/RecurrenceException' } }
+    RecurrenceUpdate:
+      type: object
+      required: [expected_version]
+      properties:
+        expected_version: { type: integer, format: int64, minimum: 1 }
+        rrule: { type: string, maxLength: 500 }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: ["string", "null"], format: date-time }
+        exceptions: { type: array, items: { $ref: '#/components/schemas/RecurrenceException' } }
+    RecurrenceRule:
+      type: object
+      required: [id, task_id, rrule, timezone, starts_at, version]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        rrule: { type: string, description: Canonical Hamsafar RRULE }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: ["string", "null"], format: date-time }
+        exceptions: { type: array, items: { $ref: '#/components/schemas/RecurrenceException' } }
+        version: { type: integer, format: int64, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Occurrence:
+      type: object
+      required: [occurrence_id, rule_id, task_id, original_starts_at, starts_at, ends_at, timezone, status]
+      properties:
+        occurrence_id: { type: string, description: "rule_id + UTC start; stable across expansion and sync" }
+        rule_id: { $ref: '#/components/schemas/Uuid' }
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        original_starts_at: { type: string, format: date-time }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        timezone: { $ref: '#/components/schemas/IanaTimezone' }
+        all_day: { type: boolean }
+        status: { type: string, enum: [scheduled, cancelled, rescheduled] }
+    OccurrencePage:
+      type: object
+      required: [task_id, rule, from, to, items]
+      properties:
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        rule: { $ref: '#/components/schemas/RecurrenceRule' }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        items: { type: array, items: { $ref: '#/components/schemas/Occurrence' } }
     VersionedAction:
       type: object
       properties: { expected_version: { type: integer, format: int64 } }

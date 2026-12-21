@@ -40,3 +40,21 @@ Resolution: `POST /sync/conflicts/{id}/resolve {resolution: keep_server|keep_cli
 - 429: honour `Retry-After`. 401: single-flight token refresh, then retry; refresh failure → re-login, outbox kept (`blocked_auth`).
 - 4xx validation/forbidden: recorded, surfaced, not blindly retried (`permanently_failed` after recording).
 - Scheduling respects connectivity/foreground/battery (SyncScheduler, D.7.1); SyncCoordinator serializes push/pull per device so they cannot race.
+
+## 7. Calendar provider synchronization (implemented)
+
+- Claiming: `calendar_sync_state` is claimed per `(connection_id, calendar_id)` with a compare-and-set `UPDATE ... WHERE status = <observed>`. A concurrent claim loses the CAS and returns `409 SYNC_IN_PROGRESS`; two syncs for the same calendar never run in parallel.
+- Stale claim recovery: a `running` claim older than the claim-stale window is reclaimable; the CAS is retried against the stale row. Completion releases the claim to `idle` (or `error` with `last_error_code`).
+- Provider event identity: each pushed Task stores `calendar_sync_records.remote_event_id`, `provider_version` (ETag) and `local_version_at_sync`. Before creating, the backend searches Google events by the private extended property `hamsafar_task_id=<task id>` and adopts an existing event, so retries and partial failures never duplicate events. `remote_event_id` is unique per connection (partial index).
+- Write gating: outbound writes require both `write_enabled` and the write scope; otherwise the record fails/`write_blocked` and no Google write occurs. The backend enforces this on every write.
+- Cursor persistence: the Google sync token is stored in `calendar_sync_state.sync_token_ciphertext` only after the whole page is applied and the session commits. A failure rolls the page back, so the next sync re-fetches instead of skipping changes.
+- External deletions set the record to `deleted` with `error_code=external_deleted`; the local Task is preserved until the user decides.
+- Conflicts: an ETag mismatch marks the record `conflict`. The user resolves through `POST /calendar/connections/{id}/records/{record_id}/resolve` with `keep_local|keep_remote|delete_local|keep_deleted`; `keep_local` requires write enablement. Nothing is overwritten silently.
+- Recurrence mapping: the Hamsafar RRULE is written as `RRULE:<canonical>` plus one `EXDATE` per exception (`TZID` for timed events, `VALUE=DATE` for all-day). Rescheduled occurrences are excluded and the detached-instance limitation is recorded in the `hamsafar_reschedules` private extended property. Unsupported inbound rules are recorded as `unsupported_recurrence`, never silently simplified.
+
+## 8. Recurrence operations and direct-server identity (implemented)
+
+- Recurrence rules are server-owned (`task_recurrence_rule` changes arrive through pull). Android creates/updates/deletes them through the dedicated recurrence endpoints, not `/sync/push`.
+- `POST /planner/tasks/{task_id}/recurrence` requires `Idempotency-Key`. The backend scopes idempotency to `planner.recurrence.create:{task_id}`: same key + same payload replays the recorded response; same key + changed payload returns `409`.
+- Android persists each logical create as an outbox row (`entity_type=task_recurrence_rule`, `operation=create_recurrence`, canonical payload fingerprint in the payload) before the HTTP call. A retry, including after process restart, reuses that row's `operation_id` as the key; a 2xx marks it `completed`; a changed payload allocates a new row/key. These rows are never pushed to `/sync/push`.
+- `PATCH`/`DELETE` recurrence require `expected_version` (body/query); mismatch returns `412 PRECONDITION_FAILED`. Migration `0006_recurrence_version` supplies the rule `version`/`updated_at` used for this check.
