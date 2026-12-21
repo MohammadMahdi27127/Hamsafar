@@ -83,8 +83,18 @@ class Settings:
     storage_s3_access_key: str | None = field(default=None, repr=False)
     storage_s3_secret_key: str | None = field(default=None, repr=False)
     storage_s3_secure: bool = field(default_factory=lambda: (_env("STORAGE_S3_SECURE", "true") or "true").lower() in {"1", "true", "yes"})
-    storage_max_upload_bytes: int | None = field(default_factory=lambda: int(_env("STORAGE_MAX_UPLOAD_BYTES") or "0") if (_env("STORAGE_MAX_UPLOAD_BYTES") or "").isdigit() else None)
-    storage_signed_url_ttl_seconds: int | None = field(default_factory=lambda: int(_env("STORAGE_SIGNED_URL_TTL_SECONDS") or "3600") if (_env("STORAGE_SIGNED_URL_TTL_SECONDS") or "").isdigit() else None)
+    storage_max_upload_bytes: int | None = field(
+        default_factory=lambda: int(_env("STORAGE_MAX_UPLOAD_BYTES") or "104857600")
+    )
+    storage_signed_url_ttl_seconds: int | None = field(
+        default_factory=lambda: int(_env("STORAGE_SIGNED_URL_TTL_SECONDS") or "3600")
+    )
+    storage_connect_timeout_seconds: int = field(
+        default_factory=lambda: int(_env("STORAGE_CONNECT_TIMEOUT_SECONDS") or "10")
+    )
+    storage_read_timeout_seconds: int = field(
+        default_factory=lambda: int(_env("STORAGE_READ_TIMEOUT_SECONDS") or "30")
+    )
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.

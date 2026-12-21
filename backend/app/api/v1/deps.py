@@ -91,18 +91,13 @@ def get_scanner_service(request: Request):
 def get_memory_service(request: Request):
     """Phase 4 MemoryService; built from the configured DB runtime."""
     from app.domains.memory.service import MemoryService
-    from app.domains.memory.repository import MemoryRepository
-    def factory(session_factory):
-        return MemoryService(MemoryRepository(session_factory))
-    return _service_from_state(request, "memory_service", factory)
+    return _service_from_state(request, "memory_service", MemoryService)
 
 
 def get_storage_service(request: Request):
     """Phase 4 StorageService; built from the configured DB runtime and
     Settings so the storage provider can be resolved."""
     from app.domains.storage.service import StorageService
-    from app.domains.storage.repository import StorageRepository
-    settings = request.app.state.settings
     service = getattr(request.app.state, "storage_service", None)
     if service is not None:
         return service
@@ -110,9 +105,8 @@ def get_storage_service(request: Request):
     if runtime is None:
         raise DependencyUnavailableError(
             "Database is not configured (set DATABASE_URL).")
-    service = StorageService(
-        StorageRepository(runtime.session_factory), settings=settings
-    )
+    settings = getattr(request.app.state, "settings", None)
+    service = StorageService(runtime.session_factory, settings=settings)
     setattr(request.app.state, "storage_service", service)
     return service
 

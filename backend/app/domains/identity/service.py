@@ -36,6 +36,7 @@ from app.domains.identity.tokens import (
 )
 from app.domains.memory.repository import MemoryRepository
 from app.domains.memory.service import MemoryService
+from app.domains.storage.repository import StorageRepository
 
 _PHONE_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
@@ -165,6 +166,7 @@ class IdentityService:
                     memory_repo = MemoryRepository(db)
                     memory_service = MemoryService(memory_repo)
                     await memory_service.provision_on_user_creation(user.id)
+                    await StorageRepository(db).ensure_quota(user.id)
                 elif user.status != "active":
                     raise ForbiddenError("User account is not active.")
             else:
@@ -177,6 +179,7 @@ class IdentityService:
                 memory_repo = MemoryRepository(db)
                 memory_service = MemoryService(memory_repo)
                 await memory_service.provision_on_user_creation(user.id)
+                await StorageRepository(db).ensure_quota(user.id)
 
             device = await repo.get_device_by_installation(user.id, installation_id)
             if device is None:

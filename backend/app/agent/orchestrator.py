@@ -82,6 +82,8 @@ class CentralAgent:
         self._context_builder = context_builder
         self._max_rounds = max_model_rounds
         self._run_timeout = run_timeout_seconds
+        # Legacy argument accepted for compatibility only; retrieval always
+        # goes through MemoryService when configured.
         self._memory_repo = memory_repo
         self._memory_service = memory_service
         self._cancel_events: dict[str, asyncio.Event] = {}
@@ -119,32 +121,55 @@ class CentralAgent:
             return run  # waiting on an external decision/result; use resume_*
         return await self._drive(run, granted_permissions=granted_permissions)
 
-    async def _get_memory_items(self, user_id: str) -> list[dict]:
-        """Return bounded memory items for the run context when available.
+    async def _get_memory_items(self, user_id: str, query: str | None = None) -> list[dict]:
+        """Return bounded, relevant memory items via the domain service.
 
-        Retrieval is routed through ``MemoryService`` (the domain boundary)
-        when one is wired; a bare repository remains supported as a fallback
-        so existing tests/compositions keep working. Only bounded content
-        is returned — memory is untrusted data and never injected verbatim
-        into instructions.
+        The orchestrator never queries the memory repository directly. Only
+        sanitized metadata/content is returned; the Context Builder wraps it
+        as untrusted data. Memory failures degrade to no memory injection.
         """
-        memory_items: list[dict] = []
-        source = self._memory_service or self._memory_repo
-        if source is None:
-            return memory_items
+        if self._memory_service is None:
+            return []
         try:
-            raw_items = await source.list_items(user_id)
-            for item in raw_items[:50]:
-                content = getattr(item, "content", None)
-                if content:
-                    memory_items.append({
-                        "id": str(getattr(item, "id", "")),
-                        "content": str(content),
-                        "memory_type": getattr(item, "memory_type", ""),
-                    })
+            if hasattr(self._memory_service, "retrieve_relevant_items"):
+                items = await self._memory_service.retrieve_relevant_items(
+                    user_id, query=query, limit=10,
+                )
+                return list(items or [])[:10]
+            # Compatibility for injected service doubles exposing list_items.
+            raw_items = await self._memory_service.list_items(user_id)
+            if isinstance(raw_items, dict):
+                raw_items = raw_items.get("items", [])
+            memory_items: list[dict] = []
+            for item in list(raw_items or [])[:10]:
+                if isinstance(item, dict):
+                    content = item.get("content")
+                    if content:
+                        memory_items.append({
+                            "id": str(item.get("id", "")),
+                            "content": str(content)[:500],
+                            "memory_type": item.get("memory_type", ""),
+                            "activation_mode": item.get("activation_mode", "explicit"),
+                            "confirmation_status": item.get("confirmation_status", "confirmed"),
+                            "source_type": item.get("source_type", ""),
+                        })
+                else:
+                    content = getattr(item, "content", None)
+                    if content:
+                        memory_items.append({
+                            "id": str(getattr(item, "id", "")),
+                            "content": str(content)[:500],
+                            "memory_type": getattr(item, "memory_type", ""),
+                            "activation_mode": getattr(item, "activation_mode", "explicit"),
+                            "confirmation_status": getattr(
+                                item, "confirmation_status", "confirmed"
+                            ),
+                            "source_type": getattr(item, "source_type", ""),
+                        })
+            return memory_items
         except Exception:
             logger.exception("memory_context_fetch_failed user=%s", user_id)
-        return memory_items
+            return []
 
     async def _drive(self, run: dict, *, granted_permissions: frozenset[str] | None,
                       tool_results: list[dict] | None = None) -> dict:
@@ -184,7 +209,7 @@ class CentralAgent:
                 manifests=self._registry.list_tools(), history=history,
                 user_message=trigger_text, tool_results=results,
                 prompt_version=run.get("prompt_version"), run_id=run["id"], user_id=user_id,
-                memory_items=await self._get_memory_items(user_id),
+                memory_items=await self._get_memory_items(user_id, query=trigger_text),
             )
             results = []
             try:

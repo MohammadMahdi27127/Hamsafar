@@ -7,7 +7,7 @@ service on top of the provider. Provider-specific behavior stays isolated in
 
 Normalized provider error codes — the only codes emitted upward:
 PROVIDER_TIMEOUT, PROVIDER_UNAVAILABLE, PROVIDER_PROTOCOL_ERROR,
-PROVIDER_NOT_CONFIGURED.
+PROVIDER_NOT_CONFIGURED, PROVIDER_NOT_FOUND.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ PROVIDER_TIMEOUT = "PROVIDER_TIMEOUT"
 PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
 PROVIDER_PROTOCOL_ERROR = "PROVIDER_PROTOCOL_ERROR"
 PROVIDER_NOT_CONFIGURED = "PROVIDER_NOT_CONFIGURED"
+PROVIDER_NOT_FOUND = "PROVIDER_NOT_FOUND"
 
 
 class ProviderError(Exception):
@@ -46,13 +47,21 @@ class ProviderUnavailableError(ProviderError):
 class ProviderProtocolError(ProviderError):
     """Provider returned a malformed/unparseable response."""
 
-    def __init__(self, message: str = "Storage provider returned a malformed response."):
-        super().__init__(PROVIDER_PROTOCOL_ERROR, message, retryable=False)
+    def __init__(self, message: str = "Storage provider returned a malformed response.",
+                 *, code: str = PROVIDER_PROTOCOL_ERROR, retryable: bool = False):
+        super().__init__(code, message, retryable=retryable)
 
 
 class ProviderNotConfiguredError(ProviderError):
     def __init__(self, message: str = "Storage provider is not configured."):
         super().__init__(PROVIDER_NOT_CONFIGURED, message, retryable=False)
+
+
+class ProviderNotFoundError(ProviderError):
+    """The requested object does not exist in the provider (not an outage)."""
+
+    def __init__(self, message: str = "Storage object was not found in the provider."):
+        super().__init__(PROVIDER_NOT_FOUND, message, retryable=False)
 
 
 @dataclass(frozen=True)
@@ -118,6 +127,10 @@ class StorageProvider(Protocol):
 
     async def metadata(self, object_key: str) -> ObjectMeta:
         """Retrieve object metadata."""
+        ...
+
+    async def list_objects(self, prefix: str | None = None) -> list[ObjectMeta]:
+        """List provider objects under an optional key prefix."""
         ...
 
     async def generate_upload_url(self, object_key: str, ttl_seconds: int,

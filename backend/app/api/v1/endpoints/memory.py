@@ -1,17 +1,16 @@
-"""Memory API endpoints (Phase 4)."""
+"""Memory API endpoints (Phase 4, canonical tenant-scoped paths)."""
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
-from datetime import timezone
 
-from app.api.v1.deps import get_agent_components, get_db_session
-from app.core.errors import NotFoundAppError, ValidationAppError
+from app.api.v1.deps import get_memory_service
+from app.core.errors import NotFoundAppError
 from app.core.security import require_authenticated_identity
-from app.domains.identity.provider import get_identity_service
+from app.domains.memory.service import MemoryService
 
 router = APIRouter(prefix="/memory", tags=["memory"])
 
@@ -21,78 +20,105 @@ class _Body(BaseModel):
 
 
 class CreateMemoryItemBody(_Body):
-    memory_type: str = Field(..., max_length=32)
-    content: str = Field(..., max_length=5000)
+    memory_type: str = Field(..., max_length=20)
+    content: str = Field(..., min_length=1, max_length=5000)
     source_type: str = Field(..., max_length=32)
     activation_mode: str = Field(..., max_length=24)
     confirmation_status: str = Field(..., max_length=16)
     sensitivity_level: str = Field(..., max_length=16)
     status: str = Field(default="active", max_length=16)
-    structured_value: dict | None = Field(default=None, max_length=500)
-    source_message_id: uuid.UUID | None = Field(default=None, max_length=36)
+    structured_value: dict | None = None
+    source_message_id: uuid.UUID | None = None
     confidence: float | None = Field(default=None, ge=0, le=1)
+    valid_from: str | None = None
+    expires_at: str | None = None
 
 
-def _user_id(identity) -> str:
+class PatchMemoryItemBody(_Body):
+    memory_type: str | None = Field(default=None, max_length=20)
+    content: str | None = Field(default=None, min_length=1, max_length=5000)
+    structured_value: dict | None = None
+    source_type: str | None = Field(default=None, max_length=32)
+    source_message_id: uuid.UUID | None = None
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    activation_mode: str | None = Field(default=None, max_length=24)
+    confirmation_status: str | None = Field(default=None, max_length=16)
+    sensitivity_level: str | None = Field(default=None, max_length=16)
+    status: str | None = Field(default=None, max_length=16)
+    valid_from: str | None = None
+    expires_at: str | None = None
+
+
+def _identity_user_id(identity) -> str:
     if isinstance(identity, dict):
         return str(identity["user_id"])
     return str(getattr(identity, "user_id"))
 
 
-def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc).isoformat()
-    return value.isoformat()
+def _authorized_user_id(path_user_id: str, identity) -> uuid.UUID:
+    caller = _identity_user_id(identity)
+    if str(path_user_id) != caller:
+        # Never disclose whether another user's memory exists.
+        raise NotFoundAppError("Memory resource not found.")
+    try:
+        return uuid.UUID(str(path_user_id))
+    except (TypeError, ValueError) as exc:
+        raise NotFoundAppError("Memory resource not found.") from exc
 
 
-def _wire_memory_item(item: dict) -> dict:
-    return {
-        "id": item.get("id"),
-        "user_id": item.get("user_id"),
-        "memory_type": item.get("memory_type"),
-        "content": item.get("content"),
-        "structured_value": item.get("structured_value"),
-        "source_type": item.get("source_type"),
-        "source_message_id": item.get("source_message_id"),
-        "confidence": item.get("confidence"),
-        "activation_mode": item.get("activation_mode"),
-        "confirmation_status": item.get("confirmation_status"),
-        "sensitivity_level": item.get("sensitivity_level"),
-        "status": item.get("status"),
-        "valid_from": item.get("valid_from"),
-        "expires_at": item.get("expires_at"),
-        "supersedes_memory_id": item.get("supersedes_memory_id"),
-        "created_at": item.get("created_at"),
-        "updated_at": item.get("updated_at"),
-    }
+def _item_id(value: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError) as exc:
+        raise NotFoundAppError("Memory item not found.") from exc
 
 
-@router.get("")
+def _parsed_dt(value: Any) -> Any:
+    if value is None or isinstance(value, str) is False:
+        return value
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        from app.core.errors import ValidationAppError
+        raise ValidationAppError("Invalid timestamp.") from exc
+
+
+@router.get("/{user_id}/profile")
+async def get_memory_profile(
+    user_id: str,
+    identity=Depends(require_authenticated_identity),
+    service: MemoryService = Depends(get_memory_service),
+):
+    owner = _authorized_user_id(user_id, identity)
+    profile = await service.get_profile(owner)
+    if profile is None:
+        raise NotFoundAppError("Memory profile not found.")
+    return profile
+
+
+@router.get("/{user_id}/items")
 async def list_memory_items(
-    limit: int = Query(default=50, ge=1, le=200),
+    user_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
     cursor: str | None = Query(default=None),
     identity=Depends(require_authenticated_identity),
-    components=Depends(get_agent_components),
+    service: MemoryService = Depends(get_memory_service),
 ):
-    user_id = _user_id(identity)
-    repository = components["memory_repository"]
-    items = await repository.list_items(user_id)
-    result = [_wire_memory_item(await repository.get_item(user_id, item.id)) if item else {} for item in items if item]
-    return {"items": result, "next_cursor": None}
+    owner = _authorized_user_id(user_id, identity)
+    return await service.list_items(owner, limit=limit, cursor=cursor)
 
 
-@router.post("", status_code=201)
+@router.post("/{user_id}/items", status_code=201)
 async def create_memory_item(
+    user_id: str,
     body: CreateMemoryItemBody,
     identity=Depends(require_authenticated_identity),
-    components=Depends(get_agent_components),
+    service: MemoryService = Depends(get_memory_service),
 ):
-    user_id = _user_id(identity)
-    repository = components["memory_repository"]
-    item = await repository.create_item(
-        user_id=user_id,
+    owner = _authorized_user_id(user_id, identity)
+    return await service.create_item(
+        owner,
         memory_type=body.memory_type,
         content=body.content,
         source_type=body.source_type,
@@ -103,51 +129,61 @@ async def create_memory_item(
         structured_value=body.structured_value,
         source_message_id=body.source_message_id,
         confidence=body.confidence,
+        valid_from=_parsed_dt(body.valid_from),
+        expires_at=_parsed_dt(body.expires_at),
     )
-    return _wire_memory_item(item)
 
 
-@router.get("/{item_id}")
+@router.get("/{user_id}/items/{item_id}")
 async def get_memory_item(
+    user_id: str,
     item_id: str,
     identity=Depends(require_authenticated_identity),
-    components=Depends(get_agent_components),
+    service: MemoryService = Depends(get_memory_service),
 ):
-    user_id = _user_id(identity)
-    repository = components["memory_repository"]
-    item = await repository.get_item(user_id, uuid.UUID(item_id))
+    owner = _authorized_user_id(user_id, identity)
+    item = await service.get_item(owner, _item_id(item_id))
     if item is None:
         raise NotFoundAppError("Memory item not found.")
-    return _wire_memory_item(item)
+    return item
 
 
-@router.put("/{item_id}")
+@router.patch("/{user_id}/items/{item_id}")
 async def update_memory_item(
+    user_id: str,
     item_id: str,
-    body: CreateMemoryItemBody,
+    body: PatchMemoryItemBody,
     identity=Depends(require_authenticated_identity),
-    components=Depends(get_agent_components),
+    service: MemoryService = Depends(get_memory_service),
 ):
-    user_id = _user_id(identity)
-    repository = components["memory_repository"]
-    item = await repository.get_item(user_id, uuid.UUID(item_id))
-    if item is None:
-        raise NotFoundAppError("Memory item not found.")
-    updated = await repository.update_item(item, **body.model_dump(exclude_unset=True))
-    return _wire_memory_item(updated)
+    owner = _authorized_user_id(user_id, identity)
+    payload = body.model_dump(exclude_unset=True)
+    if "valid_from" in payload:
+        payload["valid_from"] = _parsed_dt(payload["valid_from"])
+    if "expires_at" in payload:
+        payload["expires_at"] = _parsed_dt(payload["expires_at"])
+    return await service.update_item(owner, _item_id(item_id), **payload)
 
 
-@router.delete("/{item_id}", status_code=204)
+@router.delete("/{user_id}/items/{item_id}", status_code=204)
 async def delete_memory_item(
+    user_id: str,
     item_id: str,
     identity=Depends(require_authenticated_identity),
-    components=Depends(get_agent_components),
+    service: MemoryService = Depends(get_memory_service),
 ):
-    user_id = _user_id(identity)
-    repository = components["memory_repository"]
-    item = await repository.get_item(user_id, uuid.UUID(item_id))
-    if item is None:
-        raise NotFoundAppError("Memory item not found.")
-    await repository.delete_item(item)
+    owner = _authorized_user_id(user_id, identity)
+    await service.delete_item(owner, _item_id(item_id))
     return Response(status_code=204)
 
+
+@router.get("/{user_id}/learning-records")
+async def list_learning_records(
+    user_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None),
+    identity=Depends(require_authenticated_identity),
+    service: MemoryService = Depends(get_memory_service),
+):
+    owner = _authorized_user_id(user_id, identity)
+    return await service.list_learning_records(owner, limit=limit, cursor=cursor)

@@ -21,6 +21,7 @@ dependencies = [
   "cryptography",  # AES-256-GCM envelope encryption for OAuth tokens (Phase 6)
   "httpx",  # Google Calendar API client transport (Phase 6)
   "asyncpg",  # selected async PostgreSQL driver (B-01)
+  "minio>=7.2.0,<8.0.0",  # S3-compatible object storage client (Phase 4)
 ]
 
 [project.optional-dependencies]
