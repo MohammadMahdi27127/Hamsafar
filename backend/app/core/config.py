@@ -74,6 +74,17 @@ class Settings:
     # only. token_key_version labels the KEK generation stored per row.
     token_kek: str | None = field(default=None, repr=False)
     token_kek_version: str = field(default_factory=lambda: _env("HAMSAFAR_TOKEN_KEK_VERSION", "v1") or "v1")
+    # Storage provider (Phase 4, C-11). Server environment ONLY; credentials
+    # never ship to clients/Android.
+    storage_provider: str | None = field(default_factory=lambda: _env("STORAGE_PROVIDER"))
+    storage_s3_endpoint: str | None = field(default_factory=lambda: _env("STORAGE_S3_ENDPOINT"))
+    storage_s3_region: str | None = field(default_factory=lambda: _env("STORAGE_S3_REGION"))
+    storage_s3_bucket: str | None = field(default_factory=lambda: _env("STORAGE_S3_BUCKET"))
+    storage_s3_access_key: str | None = field(default=None, repr=False)
+    storage_s3_secret_key: str | None = field(default=None, repr=False)
+    storage_s3_secure: bool = field(default_factory=lambda: (_env("STORAGE_S3_SECURE", "true") or "true").lower() in {"1", "true", "yes"})
+    storage_max_upload_bytes: int | None = field(default_factory=lambda: int(_env("STORAGE_MAX_UPLOAD_BYTES") or "0") if (_env("STORAGE_MAX_UPLOAD_BYTES") or "").isdigit() else None)
+    storage_signed_url_ttl_seconds: int | None = field(default_factory=lambda: int(_env("STORAGE_SIGNED_URL_TTL_SECONDS") or "3600") if (_env("STORAGE_SIGNED_URL_TTL_SECONDS") or "").isdigit() else None)
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.
@@ -83,6 +94,10 @@ class Settings:
             object.__setattr__(self, "google_client_secret", _env("GOOGLE_CLIENT_SECRET"))
         if self.token_kek is None:
             object.__setattr__(self, "token_kek", _env("HAMSAFAR_TOKEN_KEK"))
+        if self.storage_s3_access_key is None:
+            object.__setattr__(self, "storage_s3_access_key", _env("STORAGE_S3_ACCESS_KEY"))
+        if self.storage_s3_secret_key is None:
+            object.__setattr__(self, "storage_s3_secret_key", _env("STORAGE_S3_SECRET_KEY"))
         if self.auth_signing_key is None and self.environment != "production":
             object.__setattr__(
                 self,
@@ -122,6 +137,20 @@ class Settings:
     @property
     def token_crypto_configured(self) -> bool:
         return bool(self.token_kek)
+
+    @property
+    def storage_configured(self) -> bool:
+        return bool(self.storage_provider and self.storage_s3_bucket and
+                    self.storage_s3_endpoint and self.storage_s3_region)
+
+    @property
+    def token_crypto_configured(self) -> bool:
+        return bool(self.token_kek)
+
+    @property
+    def storage_configured(self) -> bool:
+        return bool(self.storage_provider and self.storage_s3_bucket and
+                    self.storage_s3_endpoint and self.storage_s3_region)
 
     def validate_for_startup(self) -> None:
         if self.log_level not in ALLOWED_LOG_LEVELS:

@@ -40,7 +40,7 @@ async def list_storage_objects(
     offset: int = Query(default=0, ge=0),
     components=Depends(get_storage_service),
 ):
-    repo = components["storage_repository"]
+    repo = components["storage_service"]
     result = await repo.list_objects(user_id, limit=limit, offset=offset)
     return {"items": result["items"], "next_cursor": None, "has_more": False}
 
@@ -52,7 +52,7 @@ async def create_storage_object(
     components=Depends(get_storage_service),
 ):
     user_id = _user_id(identity)
-    repo = components["storage_repository"]
+    repo = components["storage_service"]
     obj = await repo.create_object(
         user_id=user_id,
         object_key=body.object_key,
