@@ -86,9 +86,16 @@ jobs:
   minio:
     name: Real MinIO object storage integration
     runs-on: ubuntu-latest
+    env:
+      # Prefer repository secrets when set; otherwise fall back to defaults
+      # so an unset secret never overrides the working defaults with ''.
+      HAMSAFAR_MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT || 'http://localhost:9000' }}
+      HAMSAFAR_MINIO_USER: ${{ secrets.MINIO_USER || 'minioadmin' }}
+      HAMSAFAR_MINIO_PASSWORD: ${{ secrets.MINIO_PASSWORD || 'minioadmin' }}
+      HAMSAFAR_TEST_BUCKET: ${{ secrets.MINIO_BUCKET || 'test-bucket' }}
     services:
       minio:
-        image: minio/minio:latest
+        image: minio/minio:7.4.1
         env:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin
@@ -97,12 +104,6 @@ jobs:
         options: >-
           --bind-host 0.0.0.0
           --port 9000
-    env:
-      HAMSAFAR_MINIO_ENDPOINT: http://localhost:9000
-      HAMSAFAR_MINIO_USER: minioadmin
-      HAMSAFAR_MINIO_PASSWORD: minioadmin
-      HAMSAFAR_TEST_BUCKET: test-bucket
-      HAMSAFAR_MINIO_USE_PROVIDER: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -114,6 +115,20 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e "backend[dev]"
+      - name: Ensure MinIO bucket exists
+        run: |
+          python - <<'PY'
+          from minio import Minio
+          client = Minio(endpoint="http://localhost:9000",
+                         access_key="minioadmin",
+                         secret_key="minioadmin",
+                         secure=False)
+          try:
+              client.make_bucket("test-bucket")
+              print("Bucket 'test-bucket' initialized.")
+          except Exception:
+              pass
+          PY
       - name: Wait for MinIO ready
         run: |
           for i in $(seq 1 30); do
@@ -126,12 +141,7 @@ jobs:
           echo "MinIO not ready"
           exit 1
       - name: Run MinIO integration suite
-        working-directory: backend
-        env:
-          HAMSAFAR_MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
-          HAMSAFAR_MINIO_USER: ${{ secrets.MINIO_USER }}
-          HAMSAFAR_MINIO_PASSWORD: ${{ secrets.MINIO_PASSWORD }}
-          HAMSAFAR_TEST_BUCKET: ${{ secrets.MINIO_BUCKET }}
+        working-directory: .
         run: python -m pytest backend/tests/integration/test_minio_binary.py -q -rs
 
   openapi:

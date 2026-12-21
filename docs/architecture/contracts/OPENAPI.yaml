@@ -555,6 +555,33 @@ paths:
         '400': { $ref: '#/components/responses/Validation' }
         '413': { $ref: '#/components/responses/Validation' }
         '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /storage:
+    get:
+      tags: [Storage]
+      summary: List user's storage objects
+      parameters:
+        - { name: Limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+        - { name: Offset, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Storage object listing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/StorageObjectSummary'
+                  next_cursor:
+                    type: ['string', 'null']
+                  has_more:
+                    type: boolean
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
   /storage/{object_id}:
     get:
       tags: [Storage]
@@ -571,6 +598,14 @@ paths:
       responses:
         '200': { description: Deletion result, content: { application/json: { schema: { $ref: '#/components/schemas/StorageDeleteResult' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
+  /storage/{object_id}/download:
+    get:
+      tags: [Storage]
+      summary: Download storage object content
+      parameters: [ { $ref: '#/components/parameters/StorageId' } ]
+      responses:
+        '200':
+          description: File download stream
   /memory/{user_id}/profile:
     get:
       tags: [Memory]

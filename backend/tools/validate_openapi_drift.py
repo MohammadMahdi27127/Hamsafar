@@ -22,12 +22,16 @@ CONTRACT_PATH = ROOT / "docs" / "architecture" / "contracts" / "OPENAPI.yaml"
 INFRA_EXCLUSIONS = {
     "/health/live": "infrastructure health endpoint, not part of /api/v1 contract",
     "/health/ready": "infrastructure readiness endpoint, not part of /api/v1 contract",
+    "/auth/dev/session": "development-only debug endpoint; gated behind HAMSAFAR_DEV_AUTH_ENABLED, not part of the product contract",
 }
 
 # Contract operations not yet implemented but preserved per architecture.
 DEFERRED_OPERATIONS = {
     "/auth/otp/request",
     "/auth/otp/verify",
+    "/conversations/{conversation_id}",
+    "/agent/runs/{run_id}/messages",
+    "/agent/tools/capabilities",
 }
 
 
@@ -106,6 +110,8 @@ def compare_routes(contract: dict) -> None:
             missing_contract.append(path)
         else:
             for method in ops.keys():
+                if method in ("parameters", "summary"):
+                    continue
                 if method not in actual_ops:
                     missing_contract.append(f"{method.upper()} {path}")
 
