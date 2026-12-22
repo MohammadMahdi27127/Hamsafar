@@ -128,3 +128,15 @@ Local services are disposable test infrastructure only and must not be represent
 | B-12 - Token policy | Operational health endpoints fail closed when the operations token is unset/invalid; tests assert token values are not echoed. | Final user access/refresh token policy and threat model remain pending; operational token is not a substitute. |
 
 All Phase 5 services used local disposable containers as test infrastructure only and must not be represented as production infrastructure.
+
+## Verification Notes - Phase 6 Gmail Integration (2026-12-23)
+
+| Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
+|---|---|---|
+| B-06 - Google OAuth setup | Gmail OAuth hardened the same way as calendar but with provider="gmail": single-use OAuth state carried AES-256-GCM encrypted and bound to the initiating user, PKCE S256, Google identity verified via the `userinfo` endpoint, ensure-connection-first atomic callback, encrypted tokens at rest, refresh resolution, disconnect/revoke, write-scope opt-in requiring explicit reauthorization, initial+incremental sync with durable `history_id` checkpoint, and ownership isolation; `test_gmail.py`: 7 passed against deterministic doubles. | Still BLOCKED for real integration: Google Cloud project, consent screen, verified scopes, redirect URI, and test account are not configured. No live Google OAuth/API call was verified. |
+| B-01 - Production PostgreSQL DBaaS | Fresh disposable PostgreSQL 18 reached `0010_gmail_integration (head)` with `alembic check` reporting no drift; 43 tables (36 canonical + 5 Phase 5 + 2 Phase 6); migrations, schema parity, Memory, worker+Redis, and full `tests/integration` suites pass. | Production DBaaS endpoint, TLS, connection limits, backup/PITR, and RPO/RTO remain unconfigured. Local verification is not production readiness. |
+| B-03 - Object storage | Real pinned local Silo passed the production StorageService storage integration (`test_minio_binary.py`) including unicode/empty/large payloads, idempotency, quota concurrency, failure compensation, and recovery. | Production volume/backup/restore/TLS/lifecycle configuration remains unavailable. |
+| B-07 - SMS provider selection | No SMS provider is used because no backend SMS ingest path exists. The Android sources contain no SMS permission or inbox read/parse/send code, so raw SMS never leaves the device and OTP exclusion holds by construction. | Provider/price/anti-abuse selection remains BLOCKED, but is not required for the local-first privacy guarantee (the correct outcome for Phase 6 is that no server-side SMS inbox access exists). |
+| B-12 - Token policy | Gmail access/refresh tokens are stored only as AES-256-GCM ciphertext via the existing envelope scheme (per-connection DEK in `token_dek_ciphertext`); no credentials are echoed in responses and no Android secret path was added. | Final user access/refresh token policy and threat model remain pending. |
+
+Local PostgreSQL 18, Redis 7.4, and Silo containers were disposable test infrastructure only and must not be represented as production infrastructure.

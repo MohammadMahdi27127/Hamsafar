@@ -32,6 +32,7 @@ tags:
   - { name: Planner }
   - { name: Sync }
   - { name: Calendar }
+  - { name: Gmail }
   - { name: Scanner }
   - { name: Storage }
   - { name: Memory }
@@ -497,6 +498,49 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /gmail/connections:
+    get:
+      tags: [Gmail]
+      summary: List own Gmail connections (no tokens exposed)
+      responses: { '200': { description: Connections, content: { application/json: { schema: { $ref: '#/components/schemas/GmailConnectionPage' } } } } }
+  /gmail/oauth/start:
+    post:
+      tags: [Gmail]
+      x-blocker: B-06 Google OAuth project/scopes/redirect TBD
+      summary: Begin Gmail OAuth linking (read-only initially; write only via enable-write reauthorization)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthStartRequest' } } } }
+      responses: { '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthStartResponse' } } } } }
+  /gmail/oauth/callback:
+    post:
+      tags: [Gmail]
+      x-blocker: B-06
+      summary: Gmail OAuth callback (state single-use, PKCE, identity verified)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthCallbackRequest' } } } }
+      responses: { '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/GmailConnection' } } } } }
+  /gmail/connections/{connection_id}/sync:
+    post:
+      tags: [Gmail]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      summary: Trigger durable incremental Gmail sync for connection (History API checkpoint; internal task model stays canonical)
+      responses: { '202': { description: Sync accepted, content: { application/json: { schema: { $ref: '#/components/schemas/GmailSyncAccepted' } } } } }
+  /gmail/connections/{connection_id}/disconnect:
+    post:
+      tags: [Gmail]
+      x-idempotency: required
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      summary: Disconnect Gmail and revoke stored tokens
+      responses: { '200': { description: Connection, content: { application/json: { schema: { $ref: '#/components/schemas/GmailConnection' } } } } }
+  /gmail/connections/{connection_id}/enable-write:
+    post:
+      tags: [Gmail]
+      summary: Explicit user opt-in to Gmail write scope; returns the reauthorization URL (write is applied only if Google grants the modify scope)
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthStartResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/DependencyUnavailable' }
   /scanner/sessions:
     get:
@@ -1290,6 +1334,47 @@ components:
         connection_id: { $ref: '#/components/schemas/Uuid' }
         status: { type: string, enum: [pending, running] }
         result: { $ref: '#/components/schemas/CalendarSyncSummary' }
+    GmailConnection:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        provider: { type: string, enum: [gmail] }
+        status: { type: string, enum: [connected, expired, revoked, error] }
+        granted_scopes: { type: array, items: { type: string } }
+        connected_at: { type: ["string", "null"], format: date-time }
+        history_id: { type: ["string", "null"], description: 'Durable Gmail History API cursor; NULL until the first sync establishes it' }
+        last_synced_at: { type: ["string", "null"], format: date-time }
+        write_enabled: { type: boolean, description: 'Explicit user opt-in to write; true only after opt-in AND Google grants the modify scope' }
+    GmailConnectionPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: '#/components/schemas/GmailConnection' } } }
+    GmailOAuthStartRequest:
+      type: object
+      properties:
+        write: { type: boolean, default: false, description: 'Only accepted together with connection_id (reauthorization); initial connect is always read-only' }
+        connection_id: { allOf: [ { $ref: '#/components/schemas/Uuid' } ], description: 'Existing connection to reauthorize (write opt-in)' }
+    GmailOAuthStartResponse:
+      type: object
+      properties: { authorization_url: { type: string, description: 'Provider config TBD-B06' } }
+    GmailOAuthCallbackRequest:
+      type: object
+      properties: { code: { type: string }, state: { type: string } }
+    GmailSyncSummary:
+      type: object
+      description: 'Outcome of one inline durable sync run (MVP executes sync inline; no worker phase yet)'
+      properties:
+        mode: { type: string, enum: [initial, incremental] }
+        messages_seen: { type: integer }
+        pages: { type: integer }
+        history_id: { type: ["string", "null"] }
+        status: { type: string, enum: [idle, synced, needs_full_sync, error] }
+        error_code: { type: ["string", "null"] }
+    GmailSyncAccepted:
+      type: object
+      properties:
+        connection_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [pending, running] }
+        result: { $ref: '#/components/schemas/GmailSyncSummary' }
     ScannerSessionCreate:
       type: object
       required: [device_id, report_type]

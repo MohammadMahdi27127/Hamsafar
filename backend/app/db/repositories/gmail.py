@@ -24,9 +24,21 @@ async def get_connection(session: AsyncSession, user_id: uuid.UUID, connection_i
 async def list_connections(session: AsyncSession, user_id: uuid.UUID) -> list[GmailConnection]:
     stmt = select(GmailConnection).where(
         GmailConnection.user_id == _uid(user_id)).order_by(
-        GmailConnection.created_at.desc())
+        GmailConnection.connected_at.desc())
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def find_connection_by_account(session: AsyncSession, user_id: uuid.UUID,
+                                     account_id: str) -> GmailConnection | None:
+    """Look up an existing connection by the verified Google account subject
+    so re-authorization updates the same row instead of creating duplicates."""
+    stmt = select(GmailConnection).where(
+        GmailConnection.user_id == _uid(user_id),
+        GmailConnection.provider == "gmail",
+        GmailConnection.provider_account_id == account_id)
+    result = await session.execute(stmt)
+    return result.scalars().first()
 
 
 async def get_sync_state(session: AsyncSession, user_id: uuid.UUID,

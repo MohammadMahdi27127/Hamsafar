@@ -23,12 +23,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import JSON
+
 from app.db.base import Base
 
 # granted_scopes is TEXT[] on PostgreSQL (canonical); JSON on SQLite (dev/test).
-_TEXT_ARRAY = ARRAY(Text).with_variant(JSON(), "sqlite") if False else ARRAY(Text)
-
-from sqlalchemy.types import JSON  # noqa: E402
+_TEXT_ARRAY = ARRAY(Text).with_variant(JSON(), "sqlite")
 
 
 def _uuid() -> uuid.UUID:
@@ -82,6 +82,8 @@ class GmailSyncState(Base):
         ForeignKeyConstraint(["user_id", "connection_id"],
                                ["gmail_connections.user_id", "gmail_connections.id"],
                                name="fk_gmail_sync_state_user"),
+        UniqueConstraint("connection_id", "calendar_id",
+                         name="uq_gmail_sync_state_connection_calendar"),
         Index("ix_gmail_sync_state_user_id", "user_id"),
     )
 

@@ -1,15 +1,17 @@
 """Gmail provider boundary (Phase 6).
 
-The service layer depends only on the ``GoogleGmailClient`` protocol;
-the deterministic fake in tests implements the same protocol, so
-no test ever touches the real Google API or a real account. The HTTP
+The service layer depends only on the ``GoogleGmailClient`` protocol here;
+the deterministic fake in tests implements the same protocol, so no test
+ever touches the real Google API or a real account. The HTTP
 implementation is used only when server environment configuration
-(GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REDIRECT_URI) exists;
+(GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REDIRECT_URI) exists;
 credentials are never invented or shipped in the repo.
 
 Error codes are normalized (never raw provider payloads, never tokens):
 ``invalid_grant`` (reauthorization required), ``unauthorized``,
-``not_found``, ``rate_limited``, ``unavailable``, ``protocol``.
+``not_found``, ``history_expired`` (HTTP 404 on history.list => the stored
+historyId is too old and a controlled resync is required),
+``rate_limited``, ``unavailable``, ``protocol``.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ GOOGLE_GMAIL_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 GOOGLE_GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 
 SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+SCOPE_GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify"
 SCOPE_OPENID = "openid"
 
 
@@ -47,7 +50,13 @@ class TokenResult:
 class MessagePage:
     items: list[dict]
     next_page_token: str | None = None
-    next_sync_token: str | None = None
+
+
+@dataclass(frozen=True)
+class HistoryPage:
+    items: list[dict]
+    history_id: str | None = None
+    next_page_token: str | None = None
 
 
 @runtime_checkable
@@ -56,10 +65,12 @@ class GoogleGmailClient(Protocol):
     async def refresh_access_token(self, *, refresh_token: str) -> TokenResult: ...
     async def revoke_token(self, *, token: str) -> None: ...
     async def get_userinfo(self, *, access_token: str) -> dict: ...
+    async def get_profile(self, *, access_token: str) -> dict: ...
     async def list_messages(self, *, access_token: str, page_token: str | None = None,
                             include_spam_trash: bool = False) -> MessagePage: ...
     async def get_message(self, *, access_token: str, message_id: str) -> dict: ...
-    async def list_labels(self, *, access_token: str) -> list[dict]: ...
+    async def list_history(self, *, access_token: str, start_history_id: str,
+                           page_token: str | None = None) -> HistoryPage: ...
 
 
 def _map_status(status: int, payload: dict | None) -> GoogleApiError:
@@ -126,11 +137,11 @@ class GoogleHttpGmailClient:
         if resp.status_code not in (200, 204):
             raise _map_status(resp.status_code, {})
 
-    async def _request(self, method, url, *, access_token, params=None, json_body=None) -> httpx.Response:
+    async def _request(self, method, url, *, access_token, params=None) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"}
         try:
             async with self._client() as client:
-                resp = await client.request(method, url, params=params, json=json_body, headers=headers)
+                resp = await client.request(method, url, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise GoogleApiError("unavailable", "gmail endpoint unreachable", retryable=True) from exc
         if resp.status_code >= 400:
@@ -139,11 +150,15 @@ class GoogleHttpGmailClient:
                 payload = resp.json()
             except ValueError:
                 pass
-            raise _map_status(resp.status_code, payload)
+            raise _map_status(resp.status_code, payload if isinstance(payload, dict) else {})
         return resp
 
     async def get_userinfo(self, *, access_token) -> dict:
         resp = await self._request("GET", GOOGLE_GMAIL_USERINFO_URL, access_token=access_token)
+        return resp.json()
+
+    async def get_profile(self, *, access_token) -> dict:
+        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/profile", access_token=access_token)
         return resp.json()
 
     async def list_messages(self, *, access_token: str, page_token: str | None = None,
@@ -153,18 +168,36 @@ class GoogleHttpGmailClient:
             params["pageToken"] = page_token
         if not include_spam_trash:
             params["includeSpamTrash"] = "false"
-        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages", access_token=access_token,
-                                    params=params)
+        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages",
+                                   access_token=access_token, params=params)
         payload = resp.json()
-        items = payload.get("messages", [])
-        next_page_token = payload.get("nextPageToken")
-        # Gmail does not return syncToken in this simplified view; we treat each page as distinct.
-        return MessagePage(items=items, next_page_token=next_page_token)
+        return MessagePage(items=list(payload.get("messages", [])),
+                           next_page_token=payload.get("nextPageToken"))
 
     async def get_message(self, *, access_token: str, message_id: str) -> dict:
-        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{message_id}", access_token=access_token)
+        resp = await self._request(
+            "GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{message_id}",
+            access_token=access_token, params={"format": "metadata"})
         return resp.json()
 
-    async def list_labels(self, *, access_token: str) -> list[dict]:
-        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/labels", access_token=access_token)
-        return resp.json()
+    async def list_history(self, *, access_token: str, start_history_id: str,
+                           page_token: str | None = None) -> HistoryPage:
+        params: dict[str, str] = {"startHistoryId": start_history_id}
+        if page_token:
+            params["pageToken"] = page_token
+        try:
+            resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/history",
+                                       access_token=access_token, params=params)
+        except GoogleApiError as exc:
+            # history.list answers 404 when the stored historyId is older than
+            # the server's retention window: that is a controlled-resync
+            # signal, not a generic not-found.
+            if exc.code == "not_found":
+                raise GoogleApiError(
+                    "history_expired",
+                    "stored historyId is too old; a full resync is required") from exc
+            raise
+        payload = resp.json()
+        return HistoryPage(items=list(payload.get("history", [])),
+                           history_id=payload.get("historyId"),
+                           next_page_token=payload.get("nextPageToken"))

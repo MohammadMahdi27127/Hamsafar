@@ -138,3 +138,16 @@ These tables are owned by the background-worker infrastructure and implemented b
 
 #### job_dead_letters
 - `id UUID NN PK` - `job_id UUID NN` FK to background_jobs.id ON DELETE CASCADE - `job_type VARCHAR(100) NN` - `queue VARCHAR(64) NN` - `correlation_id VARCHAR(100) Y` - `outbox_event_id UUID Y` originating dispatch identity - `failure_code VARCHAR(80) NN` - `failure_message VARCHAR(500) Y` safe only - `attempts SMALLINT NN >=0` - `status VARCHAR(16) NN` open/reprocessed/discarded; one open record per job via partial unique index - `dead_lettered_at NN` - `reprocessed_at TIMESTAMPTZ Y` - `reprocessed_by VARCHAR(120) Y` - `reprocess_count SMALLINT NN` - `created_at NN`
+
+## Phase 6 Gmail extension tables (documented additive extensions; not part of the 36 canonical section 47 tables)
+
+These tables are owned by the Phase 6 Gmail integration and implemented by migration `0010_gmail_integration`. They preserve the canonical 36-table count above, never replace a canonical core table, and are validated separately by `test_schema_parity_postgres.py` (`PHASE6_EXTENSION_TABLES`). Unexpected undocumented tables still fail parity validation.
+
+#### gmail_connections
+- `id UUID NN PK` - `user_id UUID NN` FK→users(id) (`fk_gmail_connections_user`) - `UQ(user_id, id)` composite ownership (locked pattern) - `provider VARCHAR(24) NN default 'gmail'` - `provider_account_id VARCHAR(255) Y` opaque Google account identifier used for ownership uniqueness - `status VARCHAR(16) NN default connected` connected/expired/revoked/error - `access_token_ciphertext BYTEA Y` AES-256-GCM envelope-encrypted, key material outside DB - `refresh_token_ciphertext BYTEA Y` AES-256-GCM envelope-encrypted - `token_dek_ciphertext BYTEA Y` KEK-wrapped per-connection DEK (same envelope scheme as `calendar_connections`) - `token_key_version VARCHAR(40) Y` - `token_expires_at TIMESTAMPTZ Y` - `granted_scopes TEXT[] NN default '{}'` actually granted by Google (JSON on SQLite test via `with_variant`) - `write_enabled BOOLEAN NN default false` explicit user opt-in; true only after opt-in AND Google grants the write scope - `connected_at TIMESTAMPTZ Y` - `revoked_at TIMESTAMPTZ Y` - `history_id VARCHAR(255) Y` last durably persisted Gmail History API checkpoint (advanced only after the associated batch is persisted) - `last_synced_at TIMESTAMPTZ Y` - `last_error_code VARCHAR(80) Y` - index `ix_gmail_connections_user_id`
+- Index: `ix_gmail_connections_user_id` on `(user_id)`. Ownership: one Gmail connection per Google account per user (`provider_account_id`).
+
+#### gmail_sync_state
+- `id UUID NN PK` - `user_id, connection_id UUID NN` composite FK→gmail_connections(user_id, id) (`fk_gmail_sync_state_user`) - `calendar_id VARCHAR(255) NN` label identifying the independent sync cursor this row owns (schema parity with the calendar sync pattern) - `sync_token_ciphertext BYTEA Y` encrypted - `last_synced_at TIMESTAMPTZ Y` - `status VARCHAR(16) NN default idle` idle/running/error/needs_full_sync - `last_error_code VARCHAR(80) Y` last sync failure code; NULL when healthy - `updated_at TIMESTAMPTZ NN` - `UQ(connection_id, calendar_id)` - index `ix_gmail_sync_state_user_id`
+
+(Google OAuth project/consent/scopes/redirect configuration: **TBD, B-06**. Local verification uses deterministic test doubles; no live Google OAuth/API call is claimed.)

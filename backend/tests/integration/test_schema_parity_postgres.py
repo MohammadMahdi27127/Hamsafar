@@ -13,13 +13,21 @@ from sqlalchemy.engine import make_url
 
 ROOT = Path(__file__).resolve().parents[2]
 DICTIONARY = ROOT.parent / "docs" / "architecture" / "contracts" / "DATA_DICTIONARY.md"
-ALLOWED_EXTENSION_TABLES = {
+# Documented additive extensions beyond the canonical 36-table section 47
+# contract. These never replace the core tables and are validated separately
+# (Phase 5 worker infrastructure + Phase 6 Gmail integration).
+PHASE5_EXTENSION_TABLES = {
     "memory_profiles",
     "periodic_schedules",
     "background_jobs",
     "job_attempts",
     "job_dead_letters",
 }
+PHASE6_EXTENSION_TABLES = {
+    "gmail_connections",
+    "gmail_sync_state",
+}
+ALLOWED_EXTENSION_TABLES = PHASE5_EXTENSION_TABLES | PHASE6_EXTENSION_TABLES
 TYPE_MAP = {
     "UUID": "uuid",
     "TEXT": "text",
@@ -350,5 +358,104 @@ def test_contract_minimum_indexes(live_db):
                     assert any(cols[:len(prefix)] == prefix for cols in columns), (
                         f"{table}: no index starting with {prefix}; have {columns}"
                     )
+    finally:
+        engine.dispose()
+
+
+def test_phase6_gmail_extension_tables(live_db):
+    """Phase 6 additive extension: ``gmail_connections`` / ``gmail_sync_state``.
+
+    Validated separately from the canonical 36-table contract so an
+    unexpected/undocumented table still fails
+    ``test_canonical_36_tables_columns_types_nullability_pk`` while the
+    intentional Gmail extensions are asserted explicitly here (schema, PK,
+    types, nullability, defaults, and composite ownership FK).
+    """
+    engine = create_engine(live_db)
+    try:
+        with engine.connect() as conn:
+            tables = set(conn.execute(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+            )).scalars())
+            assert PHASE6_EXTENSION_TABLES <= tables
+
+            columns: dict[str, dict[str, tuple[str, bool]]] = {}
+            rows = conn.execute(text(
+                "SELECT c.table_name, c.column_name, format_type(a.atttypid, a.atttypmod), "
+                "c.is_nullable FROM information_schema.columns c "
+                "JOIN pg_attribute a ON a.attrelid = ("
+                "  quote_ident(c.table_schema) || '.' || quote_ident(c.table_name)"
+                ")::regclass AND a.attname = c.column_name "
+                "WHERE c.table_schema = 'public' AND c.table_name IN "
+                "('gmail_connections','gmail_sync_state')"
+            )).all()
+            for table, column, sql_type, nullable in rows:
+                columns.setdefault(table, {})[column] = (sql_type, nullable == "YES")
+
+            expected = {
+                "gmail_connections": {
+                    "id": ("uuid", False),
+                    "user_id": ("uuid", False),
+                    "provider": ("character varying(24)", False),
+                    "status": ("character varying(16)", False),
+                    "granted_scopes": ("text[]", False),
+                    "write_enabled": ("boolean", False),
+                    "history_id": ("character varying(255)", True),
+                    "last_synced_at": ("timestamp with time zone", True),
+                },
+                "gmail_sync_state": {
+                    "id": ("uuid", False),
+                    "user_id": ("uuid", False),
+                    "connection_id": ("uuid", False),
+                    "calendar_id": ("character varying(255)", False),
+                    "status": ("character varying(16)", False),
+                    "last_error_code": ("character varying(80)", True),
+                },
+            }
+            for table, spec in expected.items():
+                for column, spec_value in spec.items():
+                    assert columns[table][column] == spec_value, (
+                        f"{table}.{column}: expected {spec_value}, got {columns[table].get(column)}"
+                    )
+
+            for table in PHASE6_EXTENSION_TABLES:
+                pk_cols = list(conn.execute(text(
+                    "SELECT a.attname FROM pg_index i "
+                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+                    "WHERE i.indrelid = (:t)::regclass AND i.indisprimary"
+                ), {"t": table}).scalars())
+                assert pk_cols == ["id"], f"{table}: unexpected PK {pk_cols}"
+
+            default = conn.execute(text(
+                "SELECT column_default FROM information_schema.columns "
+                "WHERE table_name='gmail_connections' AND column_name='write_enabled'"
+            )).scalar_one()
+            assert str(default).replace(" ", "") == "false"
+
+            fk_rows = conn.execute(text(
+                "SELECT child.relname, parent.relname, "
+                "array_agg(ca.attname ORDER BY k.ord), array_agg(pa.attname ORDER BY k.ord) "
+                "FROM pg_constraint c "
+                "JOIN pg_class child ON child.oid = c.conrelid "
+                "JOIN pg_class parent ON parent.oid = c.confrelid "
+                "JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true "
+                "JOIN pg_attribute ca ON ca.attrelid = c.conrelid AND ca.attnum = k.attnum "
+                "JOIN LATERAL unnest(c.confkey) WITH ORDINALITY AS rk(attnum, ord) ON rk.ord = k.ord "
+                "JOIN pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = rk.attnum "
+                "WHERE c.contype='f' AND child.relname IN ('gmail_connections','gmail_sync_state') "
+                "GROUP BY c.oid, child.relname, parent.relname"
+            )).all()
+            fks = {
+                (child, parent, frozenset(local), frozenset(remote))
+                for child, parent, local, remote in fk_rows
+            }
+            assert (
+                "gmail_sync_state", "gmail_connections",
+                frozenset({"user_id", "connection_id"}), frozenset({"user_id", "id"}),
+            ) in fks
+            assert (
+                "gmail_connections", "users",
+                frozenset({"user_id"}), frozenset({"id"}),
+            ) in fks
     finally:
         engine.dispose()

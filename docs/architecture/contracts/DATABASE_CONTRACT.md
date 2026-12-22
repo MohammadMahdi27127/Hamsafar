@@ -28,6 +28,8 @@ Scanner/storage/sync/ops: `scanner_reports`, `scanner_findings`, `storage_quotas
 
 Phase 5 additive extensions (documented, migration `0009_worker_infrastructure`; not counted in the canonical 36): `periodic_schedules`, `background_jobs`, `job_attempts`, `job_dead_letters`. `outbox_events` gains lease columns `locked_by` and `lease_expires_at` plus index `(status, lease_expires_at)`. PostgreSQL remains authoritative for all job, attempt, dead-letter, schedule, and outbox state; Redis is broker only.
 
+Phase 6 additive extensions (documented, migration `0010_gmail_integration`; not counted in the canonical 36): `gmail_connections`, `gmail_sync_state`. These mirror the `calendar_connections`/`calendar_sync_state` shape for the Gmail provider and reuse the **locked** envelope-encryption pattern (access/refresh token ciphertexts AES-256-GCM wrapped by a per-connection DEK stored in `token_dek_ciphertext`, key material outside the DB; `granted_scopes` is `TEXT[]` on PostgreSQL and JSON on SQLite test). Gmail is an additive email integration: it never replaces or redefines a canonical core table, and unexpected undocumented tables still fail schema parity validation. PostgreSQL remains the source of truth for all Gmail connection, token, and history-checkpoint state.
+
 ## 3. Keys, constraints, indexes
 
 - PK: `id UUID` on every table except `storage_quotas` (PK = `user_id`).
