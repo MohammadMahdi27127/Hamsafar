@@ -2,8 +2,9 @@
 
 Verifies the approved migration path: upgrade head creates all
 Phase 4 + Phase 5 tables, metadata has no pending diff afterwards,
-downgrade to base drops them, and re-upgrade is clean. SQLite only;
-PostgreSQL remains the production dialect (portable column types).
+downgrade to base drops them, and re-upgrade is clean. SQLite coverage
+runs by default; PostgreSQL-specific identity/JSONB checks run when a
+throwaway PostgreSQL server URL is configured.
 """
 import os
 import sqlite3
@@ -94,7 +95,8 @@ def test_sqlite_change_seq_global_and_checks(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not os.environ.get("HAMSAFAR_TEST_POSTGRES_URL"),
+    not os.environ.get("HAMSAFAR_TEST_POSTGRES_URL")
+    and os.environ.get("HAMSAFAR_REQUIRE_POSTGRES") != "1",
     reason="set HAMSAFAR_TEST_POSTGRES_URL (sync URL to a throwaway server) to run",
 )
 def test_postgres_identity_jsonb_and_checks(tmp_path, monkeypatch):
@@ -107,47 +109,62 @@ def test_postgres_identity_jsonb_and_checks(tmp_path, monkeypatch):
     import app.db.models  # noqa: F401
     from app.db.models.planner import SyncChange
 
-    base = make_url(os.environ["HAMSAFAR_TEST_POSTGRES_URL"])
+    postgres_url = os.environ.get("HAMSAFAR_TEST_POSTGRES_URL")
+    if not postgres_url:
+        pytest.fail("HAMSAFAR_REQUIRE_POSTGRES=1 but HAMSAFAR_TEST_POSTGRES_URL is not set")
+
+    # SQLAlchemy 2.x may select the psycopg (v3) dialect for a bare
+    # postgresql:// URL. CI installs psycopg2-binary, not psycopg, so make
+    # the synchronous driver explicit here and preserve it on the dynamic DB URL.
+    base = make_url(postgres_url).set(drivername="postgresql+psycopg2")
     db_name = "hamsafar_audit_" + os.urandom(4).hex()
     admin = create_engine(base, isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    url = base.set(database=db_name)
-    async_url = url.set(drivername="postgresql+asyncpg")
-    monkeypatch.setenv("ALEMBIC_DATABASE_URL", async_url.render_as_string(hide_password=False))
-    cfg = Config("alembic.ini")
-    cfg.set_main_option("script_location", "migrations")
+    created = False
     try:
+        with admin.connect() as conn:
+            conn.execute(text(f"CREATE DATABASE {db_name}"))
+        created = True
+        url = base.set(database=db_name)
+        async_url = url.set(drivername="postgresql+asyncpg")
+        monkeypatch.setenv("ALEMBIC_DATABASE_URL", async_url.render_as_string(hide_password=False))
+        cfg = Config("alembic.ini")
+        cfg.set_main_option("script_location", "migrations")
         command.upgrade(cfg, "head")
         engine = create_engine(url)
-        with engine.connect() as conn:
-            ident = conn.execute(text(
-                "SELECT is_identity, identity_generation FROM information_schema.columns "
-                "WHERE table_name='sync_changes' AND column_name='change_seq'")).one()
-            assert ident[0] == "YES" and ident[1] == "BY DEFAULT"
-            dtype = conn.execute(text(
-                "SELECT data_type FROM information_schema.columns "
-                "WHERE table_name='sync_changes' AND column_name='payload'")).scalar()
-            assert dtype == "jsonb"
-        import uuid as _uuid
+        try:
+            with engine.connect() as conn:
+                ident = conn.execute(text(
+                    "SELECT is_identity, identity_generation FROM information_schema.columns "
+                    "WHERE table_name='sync_changes' AND column_name='change_seq'")).one()
+                assert ident[0] == "YES" and ident[1] == "BY DEFAULT"
+                dtype = conn.execute(text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_name='sync_changes' AND column_name='payload'")).scalar()
+                assert dtype == "jsonb"
+            import uuid as _uuid
 
-        u1, u2 = _uuid.uuid4(), _uuid.uuid4()
-        with Session(engine) as session:
-            seqs = []
-            for user in (u1, u2, u1):
-                row = SyncChange(user_id=user, entity_type="task", entity_id=_uuid.uuid4(),
-                                 entity_version=1, operation="upsert", payload={})
-                session.add(row)
-                session.flush()
-                seqs.append(row.change_seq)
-            session.commit()
-        assert seqs[0] < seqs[1] < seqs[2]
-        command.downgrade(cfg, "3d9ee3b737d1")
-        command.upgrade(cfg, "head")
-        with engine.connect() as conn:
-            count = conn.execute(text("SELECT count(*) FROM sync_changes")).scalar()
-        assert count == 3  # data preserved across 0002 down/up
+            u1, u2 = _uuid.uuid4(), _uuid.uuid4()
+            with Session(engine) as session:
+                seqs = []
+                for user in (u1, u2, u1):
+                    row = SyncChange(user_id=user, entity_type="task", entity_id=_uuid.uuid4(),
+                                     entity_version=1, operation="upsert", payload={})
+                    session.add(row)
+                    session.flush()
+                    seqs.append(row.change_seq)
+                session.commit()
+            assert seqs[0] < seqs[1] < seqs[2]
+            command.downgrade(cfg, "3d9ee3b737d1")
+            command.upgrade(cfg, "head")
+            with engine.connect() as conn:
+                count = conn.execute(text("SELECT count(*) FROM sync_changes")).scalar()
+            assert count == 3  # data preserved across 0002 down/up
+        finally:
+            engine.dispose()
     finally:
-        with admin.connect() as conn:
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-        admin.dispose()
+        try:
+            if created:
+                with admin.connect() as conn:
+                    conn.execute(text(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
+        finally:
+            admin.dispose()
