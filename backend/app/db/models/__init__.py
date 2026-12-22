@@ -36,6 +36,10 @@ from app.db.models.scanner import (  # noqa: F401
     ScannerFinding,
     ScannerReport,
 )
+from app.db.models.gmail import (  # noqa: F401
+    GmailConnection,
+    GmailSyncState,
+)
 from app.db.models.identity import (  # noqa: F401
     Session,
     SessionTokenHistory,
@@ -117,6 +121,8 @@ __all__ = [
     "PeriodicScheduleState",
     "UsageEvent",
     "AuditEvent",
+    "GmailConnection",
+    "GmailSyncState",
 ]
 
 
