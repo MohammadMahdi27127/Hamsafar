@@ -109,6 +109,12 @@ temp/
 *.swo
 *~
 
+# Local test output artifacts (generated logs)
+backend/pg_out.txt
+backend/test_out.txt
+backend/unit_out.txt
+backend/output.txt
+
 # -------------------------
 # Operating system noise
 # -------------------------
