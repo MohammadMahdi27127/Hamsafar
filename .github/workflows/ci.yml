@@ -81,7 +81,7 @@ jobs:
           PY
       - name: Run PostgreSQL integration suite
         working-directory: backend
-        run: python -m pytest tests/integration/test_planner_calendar_postgres.py -q -rs
+        run: python -m pytest tests/integration/test_planner_calendar_postgres.py tests/integration/test_agent_run_idempotency_postgres.py tests/integration/test_migrations.py -q -rs
 
   minio:
     name: Real MinIO object storage integration
