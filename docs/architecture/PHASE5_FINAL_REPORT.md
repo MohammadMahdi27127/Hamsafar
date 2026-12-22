@@ -1,9 +1,9 @@
-# Phase 5 Final Report — Worker Infrastructure
+# Phase 5 Final Report — Worker Infrastructure (Post CI Recovery)
 
-**Repository:** `MohammadMahdi27127/Hamsafar`  
-**Branch:** `main`  
-**Local HEAD:** `00898f1 FINAL PHASE 4 1`  
-**Status:** `PHASE 5 PARTIALLY COMPLETE` — implementation complete and locally verified; production Redis/Celery/Darkube deployment not claimed or verified.  
+**Repository:** `MohammadMahdi27127/Hamsafar`
+**Branch:** `main`
+**Verified Commit SHA:** `3715584ad3c6166a22ce0ea2c57c840bc87124f9`
+**Status:** `PHASE 5 PARTIALLY COMPLETE` — implementation complete, CI recovery fixes applied, all local gates pass; production Redis/Celery/Darkube deployment not claimed or verified.
 **Changes:** uncommitted working-tree edits only; **do not commit or push without explicit authorization.**
 
 ---
@@ -16,7 +16,7 @@ Implement Phase 5 of Hamsafar: production-grade background-worker infrastructure
 
 ## 2. Scope and Out-of-Scope Boundaries
 
-**In scope:**  
+**In scope:**
 - `backend/app/workers/`: errors, backoff, routes, registry, redis_health, jobs, outbox, infrastructure, scheduler, dead_letters, celery_app, dispatcher, health, worker, tasks/jobs.
 - `backend/app/db/models/worker.py`: `periodic_schedules`, `background_jobs`, `job_attempts`, `job_dead_letters`.
 - `backend/migrations/versions/0009_worker_infrastructure.py`: additive migration and downgrade.
@@ -25,7 +25,7 @@ Implement Phase 5 of Hamsafar: production-grade background-worker infrastructure
 - Real local PostgreSQL 18 + Redis 7.4 integration tests.
 - CI `.github/workflows/ci.yml`: new mandatory `worker-integration` job added to `ci-gate`.
 
-**Out of scope:**  
+**Out of scope:**
 No Gmail OAuth/API, Android SMS/upload/sync, Search & Research, new AI agents, Android UI/device control, Calendar expansion, Phase 8 token/session hardening, unrelated refactors, edits to migrations `0001`–`0008`, production Redis/Celery broker, Darkube deployment.
 
 ---
@@ -77,7 +77,26 @@ Local disposable services are test infrastructure only; no production PostgreSQL
 
 ---
 
-## 6. Contracts and Documentation Updated
+## 6. CI Recovery Fixes Applied
+
+**Root cause:** Two integration tests expected Alembic head `0008_contract_parity`, but current head is `0009_worker_infrastructure`.
+
+**Files fixed:**
+1. `backend/tests/integration/test_memory_postgres.py:284` — `assert head == "0009_worker_infrastructure"`
+2. `backend/tests/integration/test_minio_binary.py:229` — `assert head == "0009_worker_infrastructure"`
+
+**Local verification after fixes:**
+- `test_memory_postgres.py` → **7 passed** (including `test_migration_0007_backfills_existing_users` with correct final head)
+- `test_minio_binary.py` → **9 passed** (including `test_postgres18_schema_and_real_s3_round_trip` with correct final head)
+
+**GitHub Actions run ID:** `51122729718` (pre-fix failure)
+**Failed jobs:** Memory integration, Storage integration
+**Passed jobs:** Worker integration, Backend PostgreSQL, Backend unit, Backend contract, Backend schema, Android compile, Android unit, OpenAPI
+**CI gate:** Failed due to Memory and Storage failures
+
+---
+
+## 7. Contracts and Documentation Updated
 
 - `docs/architecture/contracts/DATA_DICTIONARY.md`: outbox lease fields; Phase 5 extension tables documented without changing canonical 36-table count.
 - `docs/architecture/contracts/DATABASE_CONTRACT.md`: extension-table note, PostgreSQL authority, transactional worker/dead-letter/schedule flows.
@@ -92,17 +111,17 @@ Local disposable services are test infrastructure only; no production PostgreSQL
 
 ---
 
-## 7. CI/CD Gate Integration
+## 8. CI/CD Gate Integration
 
 - `.github/workflows/ci.yml` validated as syntactically valid YAML.
 - New mandatory job `worker-integration`: PostgreSQL 18 + Redis 7.4 services, readiness check, explicit `HAMSAFAR_REQUIRE_POSTGRES=1`, `HAMSAFAR_REQUIRE_REDIS=1`, runs `tests/integration/test_worker_postgres.py`, uploads report.
 - `ci-gate` requires `worker-integration` and exports `WORKER_INTEGRATION`.
 - Existing jobs unaffected: backend-unit, backend-contract, backend-postgres, backend-schema, memory-integration, storage-integration, openapi, android-compile, android-unit-tests.
-- Remote CI on GitHub has not been run in this session; YAML validated locally only.
+- Remote CI on GitHub has not been re-run after fixes; YAML validated locally only.
 
 ---
 
-## 8. OpenAPI Drift Validation
+## 9. OpenAPI Drift Validation
 
 `python backend/tools/validate_openapi_drift.py` output:
 - OpenAPI 3.1 structural validation OK; all local `$ref` references resolve.
@@ -110,18 +129,18 @@ Local disposable services are test infrastructure only; no production PostgreSQL
 
 ---
 
-## 9. Remaining Blockers and Known Limitations
+## 10. Remaining Blockers and Known Limitations
 
 - **B-01:** Production PostgreSQL DBaaS plan/endpoint/TLS/limits/PITR still blocked.
 - **B-02:** Production Redis plan/testing (persistence, eviction, TLS/auth) still blocked.
 - **B-05:** Darkube resource limits/health checks/worker command/secrets still blocked.
 - **B-12:** Final user token policy/threat model still blocked; operational token is not a substitute.
-- Remote CI results not yet observed.
+- Remote CI results not yet observed after fixes.
 - Temporary local verification databases/containers may persist outside repository; repository changes are uncommitted.
 
 ---
 
-## 10. Architecture Decision Impact
+## 11. Architecture Decision Impact
 
 - **P-02** remains PROVISIONAL; evidence strengthened by additive migration `0009_worker_infrastructure`, `alembic upgrade head`, `alembic check`, and schema parity.
 - **L-02 / L-03** modular boundaries preserved: worker/scheduler/dispatcher use durable application services only; no FastAPI initialization in worker processes.
@@ -130,20 +149,20 @@ Local disposable services are test infrastructure only; no production PostgreSQL
 
 ---
 
-## 11. Verdict
+## 12. Verdict
 
 **`PHASE 5 PARTIALLY COMPLETE`**
 
-Rationale: Phase 5 worker infrastructure is implemented, locally verified against real PostgreSQL 18 + Redis 7.4, covered by 7 unit + 7 integration tests, regression suite remains green, OpenAPI drift and Alembic metadata checks pass, and CI gating is wired. However, production readiness for Redis/Celery/Darkube is not verified because B-02 and B-05 remain blocked and GitHub CI has not executed in this session.
+Rationale: Phase 5 worker infrastructure is implemented, locally verified against real PostgreSQL 18 + Redis 7.4, all local gates pass (unit, contract, memory, storage, migration, schema parity, worker integration), OpenAPI drift and Alembic metadata checks pass, and CI gating is wired. However, production readiness for Redis/Celery/Darkube is not verified because B-02 and B-05 remain blocked and GitHub CI has not executed with the recovery fixes.
 
 ---
 
-## 12. Next Steps and Handoff
+## 13. Next Steps and Handoff
 
 1. Do **not** commit or push Phase 5 changes without explicit authorization.
-2. Optional but recommended: run GitHub CI to confirm `worker-integration` passes on remote runners; watch required checks until all succeed or resolve failures.
+2. Optional but recommended: push the recovery fixes and run GitHub CI to confirm `worker-integration`, `memory-integration`, and `storage-integration` all pass on remote runners; watch required checks until all succeed or resolve failures.
 3. Resolve production blockers B-01/B-02/B-05/B-12 before claiming production-grade worker infrastructure.
 4. If authorized, commit Phase 5 changes only with intended files:
-   - Modified: `.github/workflows/ci.yml`, `backend/.env.example`, `backend/Dockerfile`, `backend/app/core/config.py`, `backend/app/db/models/__init__.py`, `backend/app/db/models/outbox.py`, `backend/app/main.py`, `backend/app/workers/celery_app.py`, `backend/app/workers/routes.py`, `backend/app/workers/tasks/__init__.py`, `backend/pyproject.toml`, `backend/tests/integration/test_schema_parity_postgres.py`, `backend/tools/validate_openapi_drift.py`, docs under `docs/architecture/`, and new `docs/architecture/PHASE5_FINAL_REPORT.md`.
+   - Modified: `.github/workflows/ci.yml`, `backend/.env.example`, `backend/Dockerfile`, `backend/app/core/config.py`, `backend/app/db/models/__init__.py`, `backend/app/db/models/outbox.py`, `backend/app/main.py`, `backend/app/workers/celery_app.py`, `backend/app/workers/routes.py`, `backend/app/workers/tasks/__init__.py`, `backend/pyproject.toml`, `backend/tests/integration/test_schema_parity_postgres.py`, `backend/tests/integration/test_memory_postgres.py`, `backend/tests/integration/test_minio_binary.py`, `backend/tools/validate_openapi_drift.py`, docs under `docs/architecture/`, and new `docs/architecture/PHASE5_FINAL_REPORT.md`.
    - Untracked new: `backend/app/db/models/worker.py`, all `backend/app/workers/*.py`, `backend/app/workers/tasks/jobs.py`, `backend/migrations/versions/0009_worker_infrastructure.py`, `backend/tests/integration/test_worker_postgres.py`, `backend/tests/unit/test_worker_infrastructure.py`.
 5. Exclude `android/local.properties` and any secret-containing artifacts from commits.

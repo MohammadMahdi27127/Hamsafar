@@ -226,7 +226,7 @@ def test_postgres18_schema_and_real_s3_round_trip(pg_urls, storage_config):
                     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
                 ))).scalars())
             assert str(version).split(".")[0] == "18"
-            assert head == "0008_contract_parity"
+            assert head == "0009_worker_infrastructure"
             assert {"storage_quotas", "storage_objects", "storage_reservations"} <= tables
 
             provider = _provider(storage_config)
