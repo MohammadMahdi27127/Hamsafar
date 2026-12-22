@@ -1,0 +1,170 @@
+"""Gmail provider boundary (Phase 6).
+
+The service layer depends only on the ``GoogleGmailClient`` protocol;
+the deterministic fake in tests implements the same protocol, so
+no test ever touches the real Google API or a real account. The HTTP
+implementation is used only when server environment configuration
+(GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REDIRECT_URI) exists;
+credentials are never invented or shipped in the repo.
+
+Error codes are normalized (never raw provider payloads, never tokens):
+``invalid_grant`` (reauthorization required), ``unauthorized``,
+``not_found``, ``rate_limited``, ``unavailable``, ``protocol``.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
+
+import httpx
+
+GOOGLE_GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
+GOOGLE_GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_GMAIL_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+GOOGLE_GMAIL_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+GOOGLE_GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+
+SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+SCOPE_OPENID = "openid"
+
+
+class GoogleApiError(Exception):
+    def __init__(self, code: str, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+@dataclass(frozen=True)
+class TokenResult:
+    access_token: str
+    refresh_token: str | None
+    expires_in: int
+    scopes: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MessagePage:
+    items: list[dict]
+    next_page_token: str | None = None
+    next_sync_token: str | None = None
+
+
+@runtime_checkable
+class GoogleGmailClient(Protocol):
+    async def exchange_code(self, *, code: str, code_verifier: str, redirect_uri: str) -> TokenResult: ...
+    async def refresh_access_token(self, *, refresh_token: str) -> TokenResult: ...
+    async def revoke_token(self, *, token: str) -> None: ...
+    async def get_userinfo(self, *, access_token: str) -> dict: ...
+    async def list_messages(self, *, access_token: str, page_token: str | None = None,
+                            include_spam_trash: bool = False) -> MessagePage: ...
+    async def get_message(self, *, access_token: str, message_id: str) -> dict: ...
+    async def list_labels(self, *, access_token: str) -> list[dict]: ...
+
+
+def _map_status(status: int, payload: dict | None) -> GoogleApiError:
+    if status == 400 and payload and "invalid_grant" in str(payload.get("error", "")):
+        return GoogleApiError("invalid_grant", "grant is invalid or revoked; reauthorization required")
+    if status == 401:
+        return GoogleApiError("unauthorized", "access token rejected")
+    if status == 404:
+        return GoogleApiError("not_found", "remote resource not found")
+    if status == 429:
+        return GoogleApiError("rate_limited", "provider rate limit", retryable=True)
+    if status >= 500:
+        return GoogleApiError("unavailable", "provider unavailable", retryable=True)
+    return GoogleApiError("protocol", f"unexpected provider status {status}")
+
+
+class GoogleHttpGmailClient:
+    """Real Gmail API transport. Constructed only with configured
+    credentials; tokens travel in Authorization headers / token POSTs
+    and are never logged."""
+
+    def __init__(self, *, client_id: str, client_secret: str, timeout: float = 30.0):
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._timeout = timeout
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=self._timeout, follow_redirects=False)
+
+    async def _token_post(self, data: dict) -> TokenResult:
+        data = {**data, "client_id": self._client_id, "client_secret": self._client_secret}
+        try:
+            async with self._client() as client:
+                resp = await client.post(GOOGLE_GMAIL_TOKEN_URL, data=data)
+        except httpx.HTTPError as exc:
+            raise GoogleApiError("unavailable", "token endpoint unreachable", retryable=True) from exc
+        payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        if resp.status_code != 200:
+            raise _map_status(resp.status_code, payload)
+        if not payload.get("access_token"):
+            raise GoogleApiError("protocol", "token response missing access_token")
+        return TokenResult(
+            access_token=str(payload["access_token"]),
+            refresh_token=payload.get("refresh_token"),
+            expires_in=int(payload.get("expires_in", 3600)),
+            scopes=str(payload.get("scope", "")).split(),
+        )
+
+    async def exchange_code(self, *, code, code_verifier, redirect_uri) -> TokenResult:
+        return await self._token_post({
+            "grant_type": "authorization_code", "code": code,
+            "code_verifier": code_verifier, "redirect_uri": redirect_uri,
+        })
+
+    async def refresh_access_token(self, *, refresh_token) -> TokenResult:
+        return await self._token_post({"grant_type": "refresh_token", "refresh_token": refresh_token})
+
+    async def revoke_token(self, *, token) -> None:
+        try:
+            async with self._client() as client:
+                resp = await client.post(GOOGLE_GMAIL_REVOKE_URL, data={"token": token})
+        except httpx.HTTPError as exc:
+            raise GoogleApiError("unavailable", "revoke endpoint unreachable", retryable=True) from exc
+        if resp.status_code not in (200, 204):
+            raise _map_status(resp.status_code, {})
+
+    async def _request(self, method, url, *, access_token, params=None, json_body=None) -> httpx.Response:
+        headers = {"Authorization": f"Bearer {access_token}"}
+        try:
+            async with self._client() as client:
+                resp = await client.request(method, url, params=params, json=json_body, headers=headers)
+        except httpx.HTTPError as exc:
+            raise GoogleApiError("unavailable", "gmail endpoint unreachable", retryable=True) from exc
+        if resp.status_code >= 400:
+            payload = {}
+            try:
+                payload = resp.json()
+            except ValueError:
+                pass
+            raise _map_status(resp.status_code, payload)
+        return resp
+
+    async def get_userinfo(self, *, access_token) -> dict:
+        resp = await self._request("GET", GOOGLE_GMAIL_USERINFO_URL, access_token=access_token)
+        return resp.json()
+
+    async def list_messages(self, *, access_token: str, page_token: str | None = None,
+                            include_spam_trash: bool = False) -> MessagePage:
+        params: dict[str, str] = {"maxResults": "500"}
+        if page_token:
+            params["pageToken"] = page_token
+        if not include_spam_trash:
+            params["includeSpamTrash"] = "false"
+        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages", access_token=access_token,
+                                    params=params)
+        payload = resp.json()
+        items = payload.get("messages", [])
+        next_page_token = payload.get("nextPageToken")
+        # Gmail does not return syncToken in this simplified view; we treat each page as distinct.
+        return MessagePage(items=items, next_page_token=next_page_token)
+
+    async def get_message(self, *, access_token: str, message_id: str) -> dict:
+        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{message_id}", access_token=access_token)
+        return resp.json()
+
+    async def list_labels(self, *, access_token: str) -> list[dict]:
+        resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/labels", access_token=access_token)
+        return resp.json()
