@@ -95,6 +95,53 @@ class Settings:
     storage_read_timeout_seconds: int = field(
         default_factory=lambda: int(_env("STORAGE_READ_TIMEOUT_SECONDS") or "30")
     )
+    # Phase 5 background infrastructure. Redis is the Celery broker/transport
+    # only; PostgreSQL remains the durable source of truth for jobs and outbox.
+    redis_url: str | None = field(default_factory=lambda: _env("REDIS_URL"))
+    redis_health_timeout_seconds: float = field(
+        default_factory=lambda: float(_env("HAMSAFAR_REDIS_HEALTH_TIMEOUT_SECONDS", "2") or "2")
+    )
+    operations_token: str | None = field(default=None, repr=False)
+    worker_lease_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_WORKER_LEASE_SECONDS", "120") or "120")
+    )
+    worker_max_attempts: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_WORKER_MAX_ATTEMPTS", "5") or "5")
+    )
+    worker_retry_base_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_WORKER_RETRY_BASE_SECONDS", "30") or "30")
+    )
+    worker_retry_max_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_WORKER_RETRY_MAX_SECONDS", "1800") or "1800")
+    )
+    outbox_lease_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_OUTBOX_LEASE_SECONDS", "60") or "60")
+    )
+    outbox_max_attempts: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_OUTBOX_MAX_ATTEMPTS", "8") or "8")
+    )
+    outbox_retry_base_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_OUTBOX_RETRY_BASE_SECONDS", "10") or "10")
+    )
+    outbox_retry_max_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_OUTBOX_RETRY_MAX_SECONDS", "900") or "900")
+    )
+    outbox_batch_size: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_OUTBOX_BATCH_SIZE", "50") or "50")
+    )
+    scheduler_poll_seconds: float = field(
+        default_factory=lambda: float(_env("HAMSAFAR_SCHEDULER_POLL_SECONDS", "5") or "5")
+    )
+    scheduler_lease_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_SCHEDULER_LEASE_SECONDS", "60") or "60")
+    )
+    scheduler_interval_seconds: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_SCHEDULER_INTERVAL_SECONDS", "1800") or "1800")
+    )
+    periodic_health_check_enabled: bool = field(
+        default_factory=lambda: (_env("HAMSAFAR_PERIODIC_HEALTH_CHECK_ENABLED", "true") or "true").lower()
+        in {"1", "true", "yes"}
+    )
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.
@@ -108,6 +155,8 @@ class Settings:
             object.__setattr__(self, "storage_s3_access_key", _env("STORAGE_S3_ACCESS_KEY"))
         if self.storage_s3_secret_key is None:
             object.__setattr__(self, "storage_s3_secret_key", _env("STORAGE_S3_SECRET_KEY"))
+        if self.operations_token is None:
+            object.__setattr__(self, "operations_token", _env("HAMSAFAR_OPERATIONS_TOKEN"))
         if self.auth_signing_key is None and self.environment != "production":
             object.__setattr__(
                 self,
@@ -152,6 +201,52 @@ class Settings:
     def storage_configured(self) -> bool:
         return bool(self.storage_provider and self.storage_s3_bucket and
                     self.storage_s3_endpoint and self.storage_s3_region)
+
+    @property
+    def redis_configured(self) -> bool:
+        return bool(self.redis_url)
+
+    def _validate_worker_settings(self) -> None:
+        if self.redis_url and any(ch.isspace() for ch in self.redis_url):
+            raise ConfigurationError("REDIS_URL contains whitespace; check the environment configuration.")
+        if not str(self.redis_url or "").lower().startswith(("redis://", "rediss://", "unix://")):
+            if self.redis_url:
+                raise ConfigurationError("REDIS_URL must use redis://, rediss://, or unix://.")
+        positive = {
+            "HAMSAFAR_REDIS_HEALTH_TIMEOUT_SECONDS": self.redis_health_timeout_seconds,
+            "HAMSAFAR_SCHEDULER_POLL_SECONDS": self.scheduler_poll_seconds,
+        }
+        for name, value in positive.items():
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be positive.")
+        integer_positive = {
+            "HAMSAFAR_WORKER_LEASE_SECONDS": self.worker_lease_seconds,
+            "HAMSAFAR_WORKER_MAX_ATTEMPTS": self.worker_max_attempts,
+            "HAMSAFAR_WORKER_RETRY_BASE_SECONDS": self.worker_retry_base_seconds,
+            "HAMSAFAR_WORKER_RETRY_MAX_SECONDS": self.worker_retry_max_seconds,
+            "HAMSAFAR_OUTBOX_LEASE_SECONDS": self.outbox_lease_seconds,
+            "HAMSAFAR_OUTBOX_MAX_ATTEMPTS": self.outbox_max_attempts,
+            "HAMSAFAR_OUTBOX_RETRY_BASE_SECONDS": self.outbox_retry_base_seconds,
+            "HAMSAFAR_OUTBOX_RETRY_MAX_SECONDS": self.outbox_retry_max_seconds,
+            "HAMSAFAR_OUTBOX_BATCH_SIZE": self.outbox_batch_size,
+            "HAMSAFAR_SCHEDULER_LEASE_SECONDS": self.scheduler_lease_seconds,
+            "HAMSAFAR_SCHEDULER_INTERVAL_SECONDS": self.scheduler_interval_seconds,
+        }
+        for name, value in integer_positive.items():
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be a positive integer.")
+        if self.worker_retry_max_seconds < self.worker_retry_base_seconds:
+            raise ConfigurationError("HAMSAFAR_WORKER_RETRY_MAX_SECONDS must be >= HAMSAFAR_WORKER_RETRY_BASE_SECONDS.")
+        if self.outbox_retry_max_seconds < self.outbox_retry_base_seconds:
+            raise ConfigurationError("HAMSAFAR_OUTBOX_RETRY_MAX_SECONDS must be >= HAMSAFAR_OUTBOX_RETRY_BASE_SECONDS.")
+
+    def validate_for_worker_startup(self) -> None:
+        self.validate_for_startup()
+        if not self.database_configured:
+            raise ConfigurationError("DATABASE_URL is required for worker/scheduler processes.")
+        if not self.redis_configured:
+            raise ConfigurationError("REDIS_URL is required for worker/scheduler processes (Celery broker).")
+        self._validate_worker_settings()
 
     def validate_for_startup(self) -> None:
         if self.log_level not in ALLOWED_LOG_LEVELS:
@@ -215,6 +310,7 @@ class Settings:
             raise ConfigurationError(
                 "HAMSAFAR_TOKEN_KEK is required when Google Calendar is configured in production."
             )
+        self._validate_worker_settings()
 
 
 # Documented contract: variables a deployment must provide (values never here).

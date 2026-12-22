@@ -63,3 +63,19 @@ erDiagram
 - `calendar_sync_records.task_id` nullable: remote-only events exist before linking.
 - `sync_changes` is append-only per user, ordered by `change_seq`.
 - `audit_events`/`outbox_events` are server-internal (no tenant FK enforcement beyond nullable `user_id` for system events).
+
+
+## Phase 5 worker extension relationships
+
+```mermaid
+erDiagram
+    users ||--o{ background_jobs : owns_nullable
+    periodic_schedules ||--o{ background_jobs : latest_optional
+    background_jobs ||--o{ job_attempts : ledger
+    background_jobs ||--o{ job_dead_letters : failures
+    background_jobs ||--o| job_dead_letters : one_open_letter
+    outbox_events ||--o| job_dead_letters : dispatch_identity
+    outbox_events ||--o{ background_jobs : job_requested_delivery
+```
+
+Phase 5 extension tables (`periodic_schedules`, `background_jobs`, `job_attempts`, `job_dead_letters`) sit alongside the canonical 36-table model and do not alter canonical ownership edges. `background_jobs.user_id` is nullable for system jobs; `background_jobs.schedule_name` is nullable; `job_dead_letters.job_id` cascades with the job; a partial unique index enforces at most one `open` dead letter per job. `outbox_events` remains the canonical durable dispatch ledger and now also carries `locked_by` and `lease_expires_at` lease metadata for `FOR UPDATE SKIP LOCKED` claiming.

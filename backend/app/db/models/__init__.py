@@ -64,6 +64,12 @@ from app.db.models.storage import (  # noqa: F401
 from app.db.models.outbox import (  # noqa: F401
     OutboxEvent,
 )
+from app.db.models.worker import (  # noqa: F401
+    BackgroundJob,
+    JobAttempt,
+    JobDeadLetter,
+    PeriodicScheduleState,
+)
 from app.db.models.usage import (  # noqa: F401
     UsageEvent,
 )
@@ -105,6 +111,10 @@ __all__ = [
     "MessageAttachment",
     "AgentMemoryItem",
     "OutboxEvent",
+    "BackgroundJob",
+    "JobAttempt",
+    "JobDeadLetter",
+    "PeriodicScheduleState",
     "UsageEvent",
     "AuditEvent",
 ]

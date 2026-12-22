@@ -22,6 +22,8 @@ CONTRACT_PATH = ROOT / "docs" / "architecture" / "contracts" / "OPENAPI.yaml"
 INFRA_EXCLUSIONS = {
     "/health/live": "infrastructure health endpoint, not part of /api/v1 contract",
     "/health/ready": "infrastructure readiness endpoint, not part of /api/v1 contract",
+    "/health/dependencies": "authenticated operations dependency health endpoint, not part of /api/v1 product contract",
+    "/health/operational": "authenticated operations queue/outbox health endpoint, not part of /api/v1 product contract",
     "/auth/dev/session": "development-only debug endpoint; gated behind HAMSAFAR_DEV_AUTH_ENABLED, not part of the product contract",
 }
 

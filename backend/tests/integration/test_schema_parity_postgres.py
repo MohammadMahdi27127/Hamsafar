@@ -13,7 +13,13 @@ from sqlalchemy.engine import make_url
 
 ROOT = Path(__file__).resolve().parents[2]
 DICTIONARY = ROOT.parent / "docs" / "architecture" / "contracts" / "DATA_DICTIONARY.md"
-ALLOWED_EXTENSION_TABLES = {"memory_profiles"}
+ALLOWED_EXTENSION_TABLES = {
+    "memory_profiles",
+    "periodic_schedules",
+    "background_jobs",
+    "job_attempts",
+    "job_dead_letters",
+}
 TYPE_MAP = {
     "UUID": "uuid",
     "TEXT": "text",

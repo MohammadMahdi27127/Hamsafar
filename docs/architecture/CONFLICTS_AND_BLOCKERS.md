@@ -116,3 +116,15 @@ B-11 (recurrence model/timezone rules) was BLOCKED pending explicit product/arch
 | B-12 - Token policy | No final token policy implemented or reclassified. | Threat modeling/final policy remain pending. |
 
 Local services are disposable test infrastructure only and must not be represented as production infrastructure.
+
+
+## Verification Notes - Phase 5 Worker Infrastructure (2026-12-22)
+
+| Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
+|---|---|---|
+| B-01 - PostgreSQL DBaaS | Disposable local PostgreSQL 18.7 passed migration `0009_worker_infrastructure` upgrade/downgrade/upgrade, `alembic check`, schema parity (36 canonical tables plus allowlisted extensions), atomic job/outbox persistence and rollback, concurrent job/outbox claims, retries/backoff, stale lease recovery, dead letters/reprocessing/discard, scheduler overlap/missed-slot behavior, and operational health collection. | Production endpoint, TLS, connection limits, backup/PITR, and RPO/RTO remain unconfigured. |
+| B-02 - Redis plan/testing | Disposable local Redis 7.4 verified Celery JSON broker publish/consume with a real worker process, outbox delivery state, and Redis ping/readiness behavior, including an unreachable-Redis check. CI adds a mandatory Redis service and worker integration job with aggregate gating. | Production Redis hosting, persistence/eviction policy, TLS/auth, and Darkube network configuration remain unconfirmed. |
+| B-05 - Darkube deployment | Dockerfile and `.env.example` document separate API/Worker/Scheduler/Dispatcher commands and operations token configuration. | Actual Darkube CPU/RAM/disk limits, worker command, health checks, and secret injection remain unverified. |
+| B-12 - Token policy | Operational health endpoints fail closed when the operations token is unset/invalid; tests assert token values are not echoed. | Final user access/refresh token policy and threat model remain pending; operational token is not a substitute. |
+
+All Phase 5 services used local disposable containers as test infrastructure only and must not be represented as production infrastructure.

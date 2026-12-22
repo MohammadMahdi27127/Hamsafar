@@ -26,6 +26,8 @@ Conversation/agent/tools: `conversations`, `conversation_messages`, `message_att
 Memory/planner/calendar: `agent_memory_items`, `preference_observations`, `planning_proposals`, `planning_proposal_items`, `tasks`, `task_reminders`, `task_recurrence_rules`, `calendar_connections`, `calendar_sync_state`, `calendar_sync_records`.
 Scanner/storage/sync/ops: `scanner_reports`, `scanner_findings`, `storage_quotas`, `storage_objects`, `storage_reservations`, `sync_operations`, `sync_changes`, `sync_conflicts`, `idempotency_records`, `outbox_events`, `usage_events`, `audit_events`.
 
+Phase 5 additive extensions (documented, migration `0009_worker_infrastructure`; not counted in the canonical 36): `periodic_schedules`, `background_jobs`, `job_attempts`, `job_dead_letters`. `outbox_events` gains lease columns `locked_by` and `lease_expires_at` plus index `(status, lease_expires_at)`. PostgreSQL remains authoritative for all job, attempt, dead-letter, schedule, and outbox state; Redis is broker only.
+
 ## 3. Keys, constraints, indexes
 
 - PK: `id UUID` on every table except `storage_quotas` (PK = `user_id`).
@@ -64,6 +66,7 @@ Scanner/storage/sync/ops: `scanner_reports`, `scanner_findings`, `storage_quotas
 4. Sync push: apply operation + write `sync_changes` + bump `version` + record `sync_operations` status, one transaction per operation (batch may partially succeed per-operation).
 5. Storage: reserve → commit/release against `storage_quotas` counters in one transaction (C-11; provider behaviour TBD B-03).
 6. Confirmation decision: transition `pending_confirmations` + invocation status + audit, one transaction; decision valid only if `bound_input_hash` == current `input_hash` and not expired.
+7. Worker job creation/enqueue: `background_jobs` row + minimal `job.requested` outbox row in one transaction; retry transitions update the job and add a fresh delivery outbox row in one transaction; scheduler occurrence creation updates `periodic_schedules` + creates job + outbox row in one transaction; dead-letter reprocessing updates dead-letter + job + new outbox row in one transaction.
 
 ## 7. PostgreSQL ↔ Room relationship
 

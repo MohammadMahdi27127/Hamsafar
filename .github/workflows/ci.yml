@@ -196,6 +196,82 @@ jobs:
           path: backend/reports
           if-no-files-found: warn
 
+  worker-integration:
+    name: Background worker integration tests (PostgreSQL 18 + Redis)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      HAMSAFAR_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      HAMSAFAR_REQUIRE_POSTGRES: "1"
+      HAMSAFAR_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      HAMSAFAR_REQUIRE_REDIS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "backend[dev]"
+      - name: Verify PostgreSQL 18 and Redis are reachable
+        run: |
+          python - <<'PY'
+          import asyncio, os
+          import asyncpg
+          import redis.asyncio as redis
+
+          async def main():
+              conn = await asyncpg.connect(os.environ["HAMSAFAR_TEST_POSTGRES_URL"])
+              version = await conn.fetchval("SHOW server_version")
+              await conn.close()
+              print(f"PostgreSQL server_version={version}")
+              assert version.split(".")[0] == "18", version
+              client = redis.from_url(os.environ["HAMSAFAR_TEST_REDIS_URL"])
+              assert await client.ping() is True
+              await client.aclose()
+              print("Redis ready")
+
+          asyncio.run(main())
+          PY
+      - name: Run worker, outbox, scheduler, dead-letter, and real Redis integration suite
+        working-directory: backend
+        run: >-
+          python -m pytest
+          tests/integration/test_worker_postgres.py
+          -q -rs --junitxml=reports/worker.xml
+      - name: Upload worker integration report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-integration-report
+          path: backend/reports
+          if-no-files-found: warn
+
   memory-integration:
     name: Memory integration tests (PostgreSQL 18)
     runs-on: ubuntu-latest
@@ -494,6 +570,7 @@ jobs:
       - backend-contract
       - backend-postgres
       - backend-schema
+      - worker-integration
       - memory-integration
       - storage-integration
       - openapi
@@ -507,6 +584,7 @@ jobs:
           BACKEND_CONTRACT: ${{ needs.backend-contract.result }}
           BACKEND_POSTGRES: ${{ needs.backend-postgres.result }}
           BACKEND_SCHEMA: ${{ needs.backend-schema.result }}
+          WORKER_INTEGRATION: ${{ needs.worker-integration.result }}
           MEMORY_INTEGRATION: ${{ needs.memory-integration.result }}
           STORAGE_INTEGRATION: ${{ needs.storage-integration.result }}
           OPENAPI: ${{ needs.openapi.result }}
@@ -517,8 +595,9 @@ jobs:
           import os, sys
           names = (
               "BACKEND_UNIT", "BACKEND_CONTRACT", "BACKEND_POSTGRES",
-              "BACKEND_SCHEMA", "MEMORY_INTEGRATION", "STORAGE_INTEGRATION",
-              "OPENAPI", "ANDROID_COMPILE", "ANDROID_UNIT_TESTS",
+              "BACKEND_SCHEMA", "WORKER_INTEGRATION", "MEMORY_INTEGRATION",
+              "STORAGE_INTEGRATION", "OPENAPI", "ANDROID_COMPILE",
+              "ANDROID_UNIT_TESTS",
           )
           results = {name: os.environ[name] for name in names}
           failed = {name: value for name, value in results.items() if value != "success"}

@@ -116,3 +116,17 @@ This records local Phase 4 verification; it does not reclassify Phase Zero contr
 | Requirements with IANA timezone | 2 (C-06 for Room sync, C-08 for planner recurrence) |
 | Requirements with TBD version | 2 (C-11, C-12) |
 | Traceability chain entries | 12 (each Requirement → Contract → Module → Acceptance Test) |
+
+## Implementation Evidence - Phase 5 Worker Infrastructure (2026-12-22)
+
+This records local Phase 5 verification and does not reclassify Phase Zero contract statuses or production blockers.
+
+| Area | Contract | Implementation / Evidence | Status |
+|---|---|---|---|
+| Durable worker schema and migration | C-01 | Additive migration `0009_worker_infrastructure`; `docs/architecture/contracts/DATA_DICTIONARY.md`, `DATABASE_CONTRACT.md`, `STATE_MACHINES.md`, `ERD.md` updated; `alembic upgrade head`/`alembic check` clean; schema parity allows documented extension tables | VERIFIED (local PostgreSQL 18.7) |
+| Job lifecycle and idempotency | C-02 | `JobService` persists jobs/attempts/leasing, unique `(job_type, idempotency_key)` with concurrent conflict recovery, bounded retry with jitter, terminal vs retryable classification, unknown-type rejection, stale lease recovery, and safe results/errors; `test_worker_postgres.py` covers all paths | VERIFIED (local PostgreSQL 18.7) |
+| Transactional outbox delivery | C-02 | `OutboxDispatcher` claims routed `job.requested` events only via `FOR UPDATE SKIP LOCKED` with lease ownership; preserves unrelated `run.accepted` rows; publish failure backoff/exhaustion dead-letters the job; stale lease recovery rejects old dispatcher settlement; real Redis/Celery publish verified | VERIFIED (local PostgreSQL 18.7 + Redis 7.4 + real worker process) |
+| Dead letters and controlled reprocessing | C-02 | `DeadLetterService` lists open records, reprocesses while preserving job ID/idempotency key and adding a fresh delivery, rejects non-open transitions, and supports discard; tests cover open/reprocessed/discarded states | VERIFIED (local PostgreSQL 18.7) |
+| Fixed-interval 30-minute scheduling | C-02 / C-08 | `SchedulerService` seeds UTC `infrastructure.health_check` every 1800 seconds, creates job + outbox atomically, prevents overlap with `skipped_overlap`, skips missed slots to the next future slot, and exposes scheduled/queued/running/retry/completed/dead-letter status to operational health | VERIFIED (local PostgreSQL 18.7) |
+| Health and operational visibility | C-02 | `/health/live`, `/health/ready` (DB + configured Redis), `/health/dependencies`, and `/health/operational` implemented; ops endpoints hide 404 without token, reject invalid tokens 401, and expose only safe counts/ages/schedule states; tests cover auth/fail-closed and Redis readiness | VERIFIED (unit + local PostgreSQL 18.7) |
+| Independent worker/scheduler processes and CI | C-02 | `app.workers.worker`, `scheduler`, `dispatcher`, and `dead_letters` entrypoints; Dockerfile command notes; CI mandatory `worker-integration` job with PostgreSQL 18 + Redis 7.4 included in aggregate gate | VERIFIED locally; remote CI not run; production Darkube B-05 still BLOCKED |

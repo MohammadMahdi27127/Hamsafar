@@ -89,3 +89,14 @@ Invocation states (§69, canonical): `queued`, `dispatched`, `accepted`, `runnin
 Terminal: `succeeded`, `failed`, `denied`, `expired`, `cancelled`.
 Attempts (`tool_execution_attempts.outcome`: started/succeeded/failed/timeout/cancelled) are the retry ledger: retry = new attempt on same invocation only where the tool manifest declares idempotent/retryable; non-idempotent tools never auto-retry after `running` uncertainty — result must be reconciled via device result submission or marked failed. Recovery: on restart, `dispatched/accepted` backend invocations are re-driven from DB state; device invocations await result or expire by timeout.
 Invalid: any transition by a non-owning device/user; result submission against terminal invocation → recorded as rejected attempt, state unchanged.
+
+
+## 8. Background jobs, outbox dispatch, dead letters, periodic schedules (Phase 5)
+
+`background_jobs.status`: `pending` -> `queued` (outbox published) -> `running` (worker lease claimed) -> `succeeded` | `retry_wait` | `dead_letter`; `retry_wait` -> `queued` after a new outbox delivery is published; `pending`/`retry_wait`/`queued` may enter `running`; stale `running` lease -> `retry_wait` (bounded attempts remain) or `dead_letter` (attempts exhausted). `cancelled` is terminal from non-terminal states. `succeeded`, `dead_letter`, `cancelled` are terminal. Every transition uses row lock/compare-and-set; late duplicate delivery after terminal state is ignored. Attempts are an append-only ledger: `started` -> `succeeded` | `failed` | `timed_out` | `cancelled`.
+
+`outbox_events.status`: `pending` -> `processing` (leased claim) -> `published` | `pending` (retryable publish failure/lease expiry with backoff) -> `failed` when dispatch attempts are exhausted. Delivery identity is the outbox row; execution identity is the job + attempt; business idempotency is `(job_type, idempotency_key)`. Dispatch and execution state are tracked separately.
+
+`job_dead_letters.status`: `open` -> `reprocessed` (controlled reprocessing keeps original job identity/idempotency and adds a fresh outbox delivery) or `discarded`; only `open` records are reprocessable. A failed reprocess may create a new open record after the previous one leaves `open`.
+
+`periodic_schedules`: fixed-interval UTC schedules (`timezone = UTC`, no local wall-clock/DST ambiguity). At most one occurrence is created per due slot using idempotency key `schedule:{name}:{scheduled_for UTC}`; missed slots after downtime are skipped to avoid backlog storms. When the previous job is still active (`pending`/`queued`/`running`/`retry_wait`), policy `skip` advances `next_run_at` and records `last_status = skipped_overlap` without creating an overlapping job. Observable statuses: `scheduled`, `queued`, `running`, `retry_wait`, `succeeded`, `dead_letter`, `skipped_overlap`.

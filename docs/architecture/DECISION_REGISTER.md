@@ -103,3 +103,17 @@ All decision IDs in this register use canonical numbering L-01 through L-17. Ref
 | P-02 (SQLAlchemy/Alembic) | Migration `0008_contract_schema_parity` added; `alembic upgrade head` + `alembic check` clean on fresh PostgreSQL 18.7; schema parity suite passes. | P-02 remains PROVISIONAL per register; evidence strengthened. |
 | P-04 (MinIO/S3-compatible) | Real local Silo integration suite passes through production adapter/service; CI pins image digest and verifies readiness. | P-04 remains PROVISIONAL; production B-03 remains BLOCKED. |
 | B-01/B-03/B-06/B-08/B-12 | Local disposable PostgreSQL 18 and Silo services were used for tests only; no production DBaaS/S3, Google OAuth, physical Android device, or final token policy was supplied. | Blockers remain BLOCKED for production; local verification is not production readiness. |
+
+
+## Implementation Notes - Phase 5 Worker Infrastructure (2026-12-22)
+
+| Decision | Implementation Evidence | Status Impact |
+|---|---|---|
+| P-02 (SQLAlchemy 2.x + Alembic) | Additive migration `0009_worker_infrastructure` extends `outbox_events` with lease fields and adds documented Phase 5 extension tables. `alembic upgrade head`, `alembic check`, migration downgrade/upgrade, 36-table schema parity plus allowlisted extension tables passed on disposable local PostgreSQL 18.7. | P-02 remains PROVISIONAL per register; evidence strengthened. |
+| L-02 / L-03 (modular boundaries) | Worker, Scheduler, Dispatcher, Dead-letter CLI, and Celery task entrypoints call durable application services only; no FastAPI initialization in worker/scheduler processes, no placeholder Gmail/SMS/business tasks. Real Redis 7.4 + Celery worker process executed the `infrastructure.health_check` task through `app.workers.tasks.execute_job`. | Implementation follows canonical boundaries; no reclassification. |
+| L-15 (durable sync/idempotency semantics) | Job business idempotency is persisted by `(job_type, idempotency_key)` with concurrent insert conflict recovery; delivery identity is the outbox row and execution identity is job + attempt. Outbox dispatch and job execution state are tracked separately; unrelated `run.accepted` outbox rows remain pending. | Implementation extends the same durable idempotency pattern; no reclassification. |
+| B-01 (PostgreSQL DBaaS) | Local disposable PostgreSQL 18.7 verified migrations, schema parity, atomicity/rollback, concurrent claims, retries, stale recovery, dead letters, scheduler behavior, and operational health. | B-01 remains BLOCKED for production endpoint/TLS/backup/PITR. |
+| B-05 (Darkube deployment topology) | Dockerfile documents separate API, Worker, Scheduler, and Dispatcher commands; CI runs a mandatory Redis-backed worker integration job. | B-05 remains BLOCKED pending actual Darkube resource/health/secrets confirmation. |
+| B-12 (token policy) | `/health/dependencies` and `/health/operational` use a dedicated server-side `HAMSAFAR_OPERATIONS_TOKEN` (header or Bearer), return 404 when unset and 401 when invalid, and expose no secrets; this is an operational endpoint guard only, not a final user auth/token policy. | B-12 remains BLOCKED; no user token policy reclassification. |
+
+Local PostgreSQL 18 and Redis containers were disposable test infrastructure only; no production Redis/Celery broker or Darkube deployment is claimed.

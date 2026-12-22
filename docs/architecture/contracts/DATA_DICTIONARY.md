@@ -114,10 +114,27 @@ Invariant: a selected `calendar_id` must have a corresponding `calendar_sync_sta
 `id UUID NN PK` · `user_id UUID NN FK` · `operation_scope VARCHAR(120) NN` endpoint/command scope · `idempotency_key VARCHAR(160) NN` `UQ(user,scope,key)` · `request_hash CHAR(64) NN` canonical request hash · `status VARCHAR(16) NN` processing/completed/failed · `response_reference JSONB Y` safe reference only · `expires_at NN` · `created_at, updated_at NN`
 
 ### outbox_events (server-internal)
-`id UUID NN PK` · `user_id UUID Y` null = system event · `aggregate_type VARCHAR(80) NN` · `aggregate_id UUID NN` · `event_type VARCHAR(100) NN` versioned name · `payload JSONB NN` minimal · `status VARCHAR(16) NN` pending/processing/published/failed · `attempts SMALLINT NN ≥0` · `available_at NN` · `locked_at, published_at Y` · `last_error_code VARCHAR(80) Y` · `created_at NN`
+`id UUID NN PK` · `user_id UUID Y` null = system event · `aggregate_type VARCHAR(80) NN` · `aggregate_id UUID NN` · `event_type VARCHAR(100) NN` versioned name · `payload JSONB NN` minimal · `status VARCHAR(16) NN` pending/processing/published/failed · `attempts SMALLINT NN ≥0` · `available_at NN` · `locked_at, published_at Y` · `locked_by VARCHAR(120) Y` lease owner · `lease_expires_at TIMESTAMPTZ Y` · `last_error_code VARCHAR(80) Y` · `created_at NN`
 
 ### usage_events
 `id UUID NN PK` · `user_id UUID NN FK` · `event_type VARCHAR(80) NN` · `resource VARCHAR(80) Y` · `quantity NUMERIC(20,6) Y ≥0` · `unit VARCHAR(32) Y` · `metadata JSONB Y` no sensitive content · `occurred_at, created_at NN`
 
 ### audit_events
 `id UUID NN PK` · `user_id, actor_id, resource_id, request_id UUID Y` · `actor_type VARCHAR(20) NN` user/agent/system/worker · `action VARCHAR(120) NN` · `resource_type VARCHAR(80) Y` · `result VARCHAR(20) NN` success/denied/failure · `metadata JSONB Y` redacted · `occurred_at NN` append-only
+
+
+## Phase 5 worker extension tables (documented additive extensions; not part of the 36 canonical section 47 tables)
+
+These tables are owned by the background-worker infrastructure and implemented by migration `0009_worker_infrastructure`. They preserve the canonical 36-table count above and never replace `outbox_events` as the durable dispatch ledger.
+
+#### periodic_schedules
+- `name VARCHAR(100) NN PK` - `job_type VARCHAR(100) NN` - `interval_seconds INTEGER NN >0` - `timezone VARCHAR(64) NN default UTC` fixed-interval UTC schedules (no DST wall-clock ambiguity) - `payload JSONB NN` minimal static payload - `enabled BOOLEAN NN default true` - `overlap_policy VARCHAR(16) NN default skip` skip/allow - `next_run_at TIMESTAMPTZ NN` - `last_scheduled_at, last_run_at, last_completed_at TIMESTAMPTZ Y` - `last_job_id UUID Y` pointer to latest `background_jobs.id` - `last_status VARCHAR(24) Y` never/scheduled/queued/running/retry_wait/succeeded/dead_letter/cancelled/skipped_overlap - `lease_owner VARCHAR(120) Y` - `lease_expires_at TIMESTAMPTZ Y` - `created_at, updated_at NN`
+
+#### background_jobs
+- `id UUID NN PK` - `user_id UUID Y` FK to users ON DELETE SET NULL (NULL = system job) - `job_type VARCHAR(100) NN` - `queue VARCHAR(64) NN default default` - `payload JSONB NN` minimal, never secrets/tokens - `status VARCHAR(16) NN` pending/queued/running/retry_wait/succeeded/dead_letter/cancelled - `idempotency_key VARCHAR(200) Y` `UQ(job_type, idempotency_key)` preserving business-operation idempotency - `max_attempts SMALLINT NN >0` - `attempt_count SMALLINT NN >=0` - `available_at TIMESTAMPTZ NN` - `started_at, finished_at TIMESTAMPTZ Y` - `lease_owner VARCHAR(120) Y` - `lease_expires_at TIMESTAMPTZ Y` - `last_error_code VARCHAR(80) Y` - `last_error_message VARCHAR(500) Y` safe message only - `result JSONB Y` minimal safe result summary - `correlation_id VARCHAR(100) Y` - `schedule_name VARCHAR(100) Y` FK to periodic_schedules.name SET NULL - `scheduled_for TIMESTAMPTZ Y` - `created_at, updated_at NN`
+
+#### job_attempts
+- `id UUID NN PK` - `job_id UUID NN` FK to background_jobs.id ON DELETE CASCADE - `attempt_no SMALLINT NN >0` `UQ(job_id, attempt_no)` - `worker_id VARCHAR(120) Y` - `outcome VARCHAR(16) NN` started/succeeded/failed/timed_out/cancelled - `error_code VARCHAR(80) Y` - `error_message VARCHAR(500) Y` safe only - `started_at NN` - `finished_at TIMESTAMPTZ Y` - `created_at NN`
+
+#### job_dead_letters
+- `id UUID NN PK` - `job_id UUID NN` FK to background_jobs.id ON DELETE CASCADE - `job_type VARCHAR(100) NN` - `queue VARCHAR(64) NN` - `correlation_id VARCHAR(100) Y` - `outbox_event_id UUID Y` originating dispatch identity - `failure_code VARCHAR(80) NN` - `failure_message VARCHAR(500) Y` safe only - `attempts SMALLINT NN >=0` - `status VARCHAR(16) NN` open/reprocessed/discarded; one open record per job via partial unique index - `dead_lettered_at NN` - `reprocessed_at TIMESTAMPTZ Y` - `reprocessed_by VARCHAR(120) Y` - `reprocess_count SMALLINT NN` - `created_at NN`

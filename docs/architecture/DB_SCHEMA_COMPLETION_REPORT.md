@@ -154,3 +154,24 @@ All commands below were run locally on PostgreSQL 18.7 at `127.0.0.1:55432` and 
 - Android: all 22 modules `compileDebugKotlin` and fresh all-module `testDebugUnitTest` succeeded; parsed JUnit XML reported 28 suites, 205 tests, 0 failures/errors/skips.
 
 These local disposable services are test infrastructure only and do not resolve B-01/B-03 production infrastructure blockers.
+
+
+## 10. Phase 5 Worker Infrastructure Extensions (Migration 0009)
+
+Migration `backend/migrations/versions/0009_worker_infrastructure.py` (`revision="0009_worker_infrastructure"`, `down_revision="0008_contract_parity"`) is additive and leaves historical migrations `0001`-`0008` untouched:
+
+- Extends canonical `outbox_events` with `locked_by VARCHAR(120)` and `lease_expires_at TIMESTAMPTZ`, plus index `ix_outbox_status_lease (status, lease_expires_at)` for concurrency-safe `FOR UPDATE SKIP LOCKED` claiming and stale-lease recovery.
+- Adds documented Phase 5 extension tables: `periodic_schedules`, `background_jobs`, `job_attempts`, and `job_dead_letters`. These are explicitly listed as non-canonical extension tables in `docs/architecture/contracts/DATA_DICTIONARY.md`; the canonical 36-table count is preserved.
+- `background_jobs` enforces unique `(job_type, idempotency_key)`, check-constrained lifecycle status/max attempts/attempt count, user and schedule foreign keys, and status/available/lease indexes.
+- `job_attempts` is a durable per-attempt ledger with unique `(job_id, attempt_no)`; `job_dead_letters` has a partial unique index allowing at most one `open` letter per job and cascade delete with its job.
+- Downgrade removes the four extension tables and the two outbox lease columns/index cleanly; `alembic check` reports no metadata drift.
+
+### Phase 5 local verification evidence (2026-12-22)
+
+- Disposable local PostgreSQL 18.7 (`127.0.0.1:55432`) + Redis 7.4 (`127.0.0.1:56379`); no production services touched.
+- `python -m pytest tests/unit/test_worker_infrastructure.py -q -rs` -> `7 passed`.
+- `python -m pytest tests/integration/test_worker_postgres.py -q -rs` with `HAMSAFAR_REQUIRE_POSTGRES=1` and `HAMSAFAR_REQUIRE_REDIS=1` -> `7 passed` (migration upgrade/downgrade, atomicity/idempotency, concurrent claims, retries/terminal/unknown/stale recovery, outbox outage/backoff/exhaustion/lease recovery/dead-letter operations, scheduler overlap/missed slots/health, real Redis Celery publish + real worker process + task entrypoint).
+- `python -m alembic upgrade head` + `python -m alembic check` on a fresh database from migration `0009` -> `No new upgrade operations detected.`
+- CI adds mandatory `worker-integration` job (PostgreSQL 18 + Redis 7.4) and includes it in the required aggregate gate.
+
+These local disposable services are test infrastructure only and do not resolve production B-01/B-02/B-05 blockers.

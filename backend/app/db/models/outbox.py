@@ -36,6 +36,7 @@ class OutboxEvent(Base):
         ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_outbox_user", ondelete="SET NULL"),
         CheckConstraint("attempts >= 0", name="ck_outbox_attempts_nonneg"),
         Index("ix_outbox_status_available", "status", "available_at"),
+        Index("ix_outbox_status_lease", "status", "lease_expires_at"),
         Index("ix_outbox_user_id", "user_id"),
     )
 
@@ -51,6 +52,8 @@ class OutboxEvent(Base):
         DateTime(timezone=True), nullable=False, server_default=sa.text("(CURRENT_TIMESTAMP)")
     )
     locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error_code: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

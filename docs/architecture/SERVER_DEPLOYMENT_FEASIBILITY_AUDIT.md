@@ -151,6 +151,16 @@
 
 The backend’s Python process, Uvicorn server, and FastAPI router can start and serve health checks within the 1.4 GB free‑disk and 2 GiB RAM constraints **when PostgreSQL is hosted externally**. Scenarios that attempt to host PostgreSQL or Redis locally are marginally possible but leave very little safety margin; adding MinIO/object storage or running all services locally exceeds the available disk budget. The audit does **not** consider the unresolved architecture blockers (auth fail‑closed placeholder, missing agent composition, Android transport null, etc.) as part of the feasibility verdict; those are reported separately as “must‑not‑install‑yet” dependencies that must be addressed in later phases before the system can be considered production‑ready.
 
+## Phase 5 Worker Infrastructure (2026-12-22) – Audit Note
+
+The Phase 5 worker infrastructure introduces Redis (Celery broker), a background `Worker` process, a `Scheduler`, and a `Dispatcher`. These are **local disposable test infrastructure only** and are documented as such:
+
+- `docker compose` / local containers were used to verify migration `0009_worker_infrastructure`, schema parity, atomic job/outbox persistence, concurrent claims, retries, stale lease recovery, dead letters, and the 30‑minute UTC health‑check schedule via a real worker subprocess (`python -m app.workers.worker --pool=solo`).
+- CI adds a mandatory `worker-integration` job (PostgreSQL 18 + Redis 7.4) to the aggregate gate; all 7 integration tests pass on disposable containers.
+- Production readiness for a Redis/Celery broker remains **blocked** under B‑02 (Redis plan/testing) and B‑05 (Darkube resource limits / worker command / secrets). No production‑grade Redis/Celery deployment is claimed.
+
+This note does not alter the overall feasibility verdict for the no‑Docker, 1.4 GB RAM/1.4 GB disk baseline; it merely records the local verification of Phase 5 services.
+
 ---
 
 *Evidence summary:*  

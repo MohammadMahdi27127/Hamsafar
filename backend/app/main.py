@@ -11,18 +11,20 @@ readiness proves the DB answers SELECT 1 (Architecture §27).
 """
 import asyncio
 import logging
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings
-from app.core.errors import register_error_handlers
+from app.core.errors import NotFoundAppError, UnauthenticatedError, register_error_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestCorrelationMiddleware
 from app.db.session import DatabaseNotConfiguredError, DatabaseRuntime, create_database_runtime, ping_database
+from app.workers.redis_health import ping_redis
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,18 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
     # None -> agent endpoints answer a safe 503 after identity resolution.
     app.state.agent_components = agent_components
 
+    def require_operations_access(request: Request) -> None:
+        if not settings.operations_token:
+            raise NotFoundAppError("Resource not found.")
+        provided = request.headers.get("X-Operations-Token")
+        if not provided:
+            authorization = request.headers.get("Authorization", "")
+            scheme, _, token = authorization.partition(" ")
+            if scheme.lower() == "bearer":
+                provided = token.strip()
+        if not provided or not secrets.compare_digest(str(provided), str(settings.operations_token)):
+            raise UnauthenticatedError("Authentication required.")
+
     @app.get("/health/live", tags=["health"])
     def live() -> dict:
         return {"status": "alive", "service": settings.service_name}
@@ -95,9 +109,80 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
             ok = await asyncio.wait_for(ping_database(runtime), timeout=settings.db_health_timeout_seconds)
         except Exception:
             ok = False
-        if ok:
-            return JSONResponse(status_code=200, content={"status": "ready", "service": settings.service_name})
-        return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "database_unreachable"})
+        if not ok:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "database_unreachable"})
+        if settings.redis_configured:
+            try:
+                redis_ok = await asyncio.wait_for(
+                    ping_redis(settings), timeout=settings.redis_health_timeout_seconds,
+                )
+            except Exception:
+                redis_ok = False
+            if not redis_ok:
+                return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "redis_unreachable"})
+        elif settings.environment == "production":
+            return JSONResponse(status_code=503, content={"status": "not_ready", "reason": "redis_not_configured"})
+        return JSONResponse(status_code=200, content={"status": "ready", "service": settings.service_name})
+
+    @app.get("/health/dependencies", tags=["health"])
+    async def dependencies(request: Request) -> JSONResponse:
+        require_operations_access(request)
+        runtime = getattr(app.state, "db_runtime", None)
+        db_ok = False
+        if runtime is not None:
+            try:
+                db_ok = await asyncio.wait_for(
+                    ping_database(runtime), timeout=settings.db_health_timeout_seconds,
+                )
+            except Exception:
+                db_ok = False
+        redis_status = "not_configured"
+        redis_ok = True
+        redis_required = settings.redis_configured or settings.environment == "production"
+        if settings.redis_configured:
+            try:
+                redis_ok = await asyncio.wait_for(
+                    ping_redis(settings), timeout=settings.redis_health_timeout_seconds,
+                )
+            except Exception:
+                redis_ok = False
+            redis_status = "ok" if redis_ok else "unavailable"
+        required_redis_ok = redis_ok if redis_required else True
+        healthy = bool(db_ok and required_redis_ok)
+        payload = {
+            "status": "ok" if healthy else "degraded",
+            "dependencies": {
+                "postgres": {"status": "ok" if db_ok else "unavailable", "required": True},
+                "redis": {
+                    "status": redis_status,
+                    "required": redis_required,
+                },
+            },
+        }
+        return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+    @app.get("/health/operational", tags=["health"])
+    async def operational(request: Request) -> JSONResponse:
+        require_operations_access(request)
+        from app.workers.health import collect_operational_health
+        from app.workers.jobs import utcnow
+
+        runtime = getattr(app.state, "db_runtime", None)
+        if runtime is None:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable", "reason": "database_not_configured"},
+            )
+        try:
+            async with runtime.session_factory() as session:
+                payload = await collect_operational_health(session, now=utcnow())
+        except Exception as exc:  # noqa: BLE001 - readiness boundary
+            logger.error("operational_health_failed type=%s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable", "reason": "operational_state_unavailable"},
+            )
+        return JSONResponse(status_code=200, content={"status": "ok", **payload})
 
     return app
 

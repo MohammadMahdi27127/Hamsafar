@@ -22,12 +22,14 @@ dependencies = [
   "httpx",  # Google Calendar API client transport (Phase 6)
   "asyncpg",  # selected async PostgreSQL driver (B-01)
   "minio>=7.2.0,<8.0.0",  # S3-compatible object storage client (Phase 4)
+  "celery>=5.4,<6",  # background worker/scheduler task runtime (Phase 5)
+  "redis>=5.0,<7",  # Celery broker/transport + dependency health (Phase 5)
 ]
 
 [project.optional-dependencies]
 # pyyaml: test_scanner.py validates the ratified YAML contracts.
 # psycopg2-binary: sync driver used by the PostgreSQL integration test fixtures.
-dev = ["pytest", "httpx", "aiosqlite", "pyyaml", "psycopg2-binary", "python-multipart", "openapi-spec-validator"]
+dev = ["pytest", "httpx", "aiosqlite", "pyyaml", "psycopg2-binary", "python-multipart", "openapi-spec-validator", "fakeredis"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
