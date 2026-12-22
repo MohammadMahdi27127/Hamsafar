@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import re
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -130,6 +131,37 @@ async def _as_async_chunks(source) -> AsyncIterator[bytes]:
         if not isinstance(chunk, (bytes, bytearray, memoryview)):
             raise ValidationAppError("Upload content must be bytes.")
         yield bytes(chunk)
+
+
+async def _spool_source(source, limit_bytes: int):
+    spool = tempfile.SpooledTemporaryFile(
+        max_size=8 * 1024 * 1024, mode="w+b",
+    )
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        async for chunk in _as_async_chunks(source):
+            total += len(chunk)
+            if limit_bytes and total > limit_bytes:
+                raise ValidationAppError(
+                    f"File exceeds maximum upload size of {limit_bytes} bytes.",
+                    details=[{"field": "file", "type": "too_large"}],
+                )
+            hasher.update(chunk)
+            spool.write(chunk)
+        spool.seek(0)
+    except BaseException:
+        spool.close()
+        raise
+    return spool, total, hasher.hexdigest()
+
+
+async def _spool_chunks(spool):
+    while True:
+        chunk = spool.read(64 * 1024)
+        if not chunk:
+            break
+        yield chunk
 
 
 class _CountingStream:
@@ -425,18 +457,39 @@ class StorageService:
                     "Idempotency-Key must be 1-160 characters.",
                     details=[{"field": "Idempotency-Key", "type": "format"}],
                 )
+        spool = None
+        content_sha256: str | None = None
+        content_size: int | None = None
+        if key is not None:
+            spool, content_size, content_sha256 = await _spool_source(stream, limit)
+            if client_checksum and client_checksum != content_sha256:
+                spool.close()
+                raise ValidationAppError(
+                    "Checksum mismatch: provided checksum does not match uploaded content.",
+                    details=[{"field": "checksum_sha256", "type": "mismatch"}],
+                )
+
         if request_hash is None:
             request_hash = hashlib.sha256(json.dumps({
                 "filename": safe_filename,
                 "content_type": safe_content_type,
                 "checksum_sha256": client_checksum,
                 "size_hint": size_hint,
+                "content_sha256": content_sha256,
+                "content_size": content_size,
             }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
         record_id: uuid.UUID | None = None
         if key is not None:
-            record_id, replay = await self._claim_idempotency(user_id, key, request_hash)
+            try:
+                record_id, replay = await self._claim_idempotency(
+                    user_id, key, request_hash,
+                )
+            except BaseException:
+                spool.close()
+                raise
             if replay is not None:
+                spool.close()
                 return replay
 
         object_key = f"obj/{user_id.hex}/{uuid.uuid4().hex}"
@@ -471,7 +524,8 @@ class StorageService:
             # Compute the server-side limit lazily above even when size hint is
             # zero; the counting stream below is authoritative in all cases.
             limit = self.max_upload_bytes
-            counter = _CountingStream(_as_async_chunks(stream), limit)
+            source = _spool_chunks(spool) if spool is not None else _as_async_chunks(stream)
+            counter = _CountingStream(source, limit)
             try:
                 provider_may_have_object = True
                 result = await provider.upload(
@@ -558,6 +612,12 @@ class StorageService:
                 raise self._map_app_error(exc) from exc
             logger.error("storage_upload_failed type=%s", type(exc).__name__)
             raise DependencyUnavailableError("Storage upload could not be completed.") from exc
+        finally:
+            if spool is not None:
+                try:
+                    spool.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _compensate_upload(self, provider: StorageProvider | None, object_key: str,
                                  provider_may_have_object: bool,

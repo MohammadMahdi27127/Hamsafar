@@ -309,18 +309,39 @@ class MemoryService:
         new_confirmation_status: str = "corrected",
         new_sensitivity_level: str | None = None,
     ) -> dict:
-        """Correct an inferred memory item (explicit user override)."""
-        existing = await self.get_item(user_id, item_id)
-        if existing is None:
-            raise NotFoundAppError("Memory item not found.")
-        payload = {
-            "content": new_content,
-            "activation_mode": new_activation_mode,
-            "confirmation_status": new_confirmation_status,
-        }
-        if new_sensitivity_level is not None:
-            payload["sensitivity_level"] = new_sensitivity_level
-        return await self.update_item(user_id, item_id, **payload)
+        """Correct a memory item without overwriting the historical record."""
+        user_id = _as_uuid(user_id)
+        item_id = _as_uuid(item_id)
+        _validate_content(new_content)
+        async with self._scope() as repo:
+            old = await repo.get_item(user_id, item_id)
+            if old is None or old.status == "deleted":
+                raise NotFoundAppError("Memory item not found.")
+            sensitivity = (
+                new_sensitivity_level
+                if new_sensitivity_level is not None
+                else old.sensitivity_level
+            )
+            _validate_common(
+                memory_type=old.memory_type,
+                activation_mode=new_activation_mode,
+                confirmation_status=new_confirmation_status,
+                sensitivity_level=sensitivity,
+                status="active",
+            )
+            await repo.update_item(old, status="superseded", updated_at=_now())
+            created = await repo.create_item(
+                user_id=user_id, memory_type=old.memory_type,
+                content=new_content, structured_value=old.structured_value,
+                source_type="user_correction",
+                source_message_id=old.source_message_id,
+                confidence=old.confidence,
+                activation_mode=new_activation_mode,
+                confirmation_status=new_confirmation_status,
+                sensitivity_level=sensitivity,
+                status="active", supersedes_memory_id=old.id,
+            )
+            return _wire_item(created)
 
     async def reject_item(self, user_id: uuid.UUID, item_id: uuid.UUID) -> dict:
         """Reject an inferred memory item."""

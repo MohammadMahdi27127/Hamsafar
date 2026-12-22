@@ -48,39 +48,56 @@ def load_yaml(path: Path) -> dict:
         fail(f"contract file not found: {path}")
 
 
+def _collect_refs(node, refs: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            refs.add(ref)
+        for value in node.values():
+            _collect_refs(value, refs)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_refs(value, refs)
+
+
+def _resolve_local_ref(doc: dict, ref: str):
+    if not ref.startswith("#/"):
+        fail(f"external or non-local $ref is not allowed: {ref}")
+    node = doc
+    for raw_token in ref[2:].split("/"):
+        token = raw_token.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list):
+            try:
+                node = node[int(token)]
+            except (ValueError, IndexError):
+                fail(f"dangling OpenAPI reference: {ref}")
+        else:
+            fail(f"dangling OpenAPI reference: {ref}")
+    return node
+
+
 def check_yaml_and_refs(doc: dict) -> None:
-    """Validate YAML structure and resolve all local $ref references."""
+    """Validate OpenAPI 3.1 structure and resolve every local ``$ref``."""
     if not isinstance(doc, dict):
         fail("OpenAPI document root is not a mapping")
-    if doc.get("openapi", "").split(".")[0] != "3":
-        fail(f"unsupported OpenAPI version: {doc.get('openapi')}")
+    if not str(doc.get("openapi", "")).startswith("3.1."):
+        fail(f"unsupported OpenAPI version (expected 3.1.x): {doc.get('openapi')}")
 
-    components = doc.get("components", {})
-    schemas = components.get("schemas", {})
-    params = components.get("parameters", {})
-    responses = components.get("responses", {})
+    try:
+        from openapi_spec_validator import validate
 
-    text = CONTRACT_PATH.read_text(encoding="utf-8")
-    import re
+        validate(doc)
+    except Exception as exc:  # noqa: BLE001 - validation boundary
+        fail(f"invalid OpenAPI 3.1 structure: {exc}")
 
-    schema_refs = set(re.findall(r"\$ref: '#/components/schemas/([A-Za-z0-9_]+)'", text))
-    param_refs = set(re.findall(r"\$ref: '#/components/parameters/([A-Za-z0-9_]+)'", text))
-    response_refs = set(re.findall(r"\$ref: '#/components/responses/([A-Za-z0-9_]+)'", text))
+    refs: set[str] = set()
+    _collect_refs(doc, refs)
+    for ref in sorted(refs):
+        _resolve_local_ref(doc, ref)
 
-    missing = []
-    for ref in sorted(schema_refs):
-        if ref not in schemas:
-            missing.append(f"schema {ref}")
-    for ref in sorted(param_refs):
-        if ref not in params:
-            missing.append(f"parameter {ref}")
-    for ref in sorted(response_refs):
-        if ref not in responses:
-            missing.append(f"response {ref}")
-
-    if missing:
-        fail("dangling OpenAPI references: " + ", ".join(missing))
-    print("YAML parse OK; all local $ref references resolve")
+    print("OpenAPI 3.1 structural validation OK; all local $ref references resolve")
 
 
 def compare_routes(contract: dict) -> None:
@@ -115,12 +132,19 @@ def compare_routes(contract: dict) -> None:
                 if method not in actual_ops:
                     missing_contract.append(f"{method.upper()} {path}")
 
-    # Every implemented route should be documented (or explicitly excluded).
+    # Every implemented route and method should be documented (or explicitly excluded).
     for path, ops in actual_paths.items():
         if path in INFRA_EXCLUSIONS:
             continue
         if path not in contract_paths:
             undocumented_implemented.append(path)
+            continue
+        contract_ops = contract_paths[path]
+        for method in ops:
+            if method in ("parameters", "summary"):
+                continue
+            if method not in contract_ops:
+                undocumented_implemented.append(f"{method.upper()} {path}")
 
     if missing_contract:
         fail("contract operations not implemented: " + ", ".join(missing_contract))

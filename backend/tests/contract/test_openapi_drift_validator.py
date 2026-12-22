@@ -54,9 +54,9 @@ def test_unexpected_method_is_detected():
         compare_routes(contract)
 
 
-def test_unresolved_nested_reference_is_detected(monkeypatch, tmp_path):
-    """A dangling $ref in the contract YAML fails check_yaml_and_refs."""
-    bad_yaml = """openapi: 3.0.0
+def test_unresolved_nested_reference_is_detected():
+    """A dangling $ref anywhere in the contract fails check_yaml_and_refs."""
+    bad_yaml = """openapi: 3.1.0
 info:
   title: Test
   version: "0.1.0"
@@ -75,11 +75,36 @@ components:
     RealSchema:
       type: object
 """
-    f = tmp_path / "bad_contract.yaml"
-    f.write_text(bad_yaml, encoding="utf-8")
-    monkeypatch.setattr(vod, "CONTRACT_PATH", f)
+    bad_doc = vod.yaml.safe_load(bad_yaml)
     with pytest.raises(SystemExit):
-        vod.check_yaml_and_refs(load_yaml(f))
+        vod.check_yaml_and_refs(bad_doc)
+
+
+def test_invalid_openapi_structure_is_detected():
+    """A structurally invalid OpenAPI 3.1 document fails validation."""
+    bad_doc = {
+        "openapi": "3.1.0",
+        "info": {"title": "Missing Version"},
+        "paths": {},
+    }
+    with pytest.raises(SystemExit):
+        vod.check_yaml_and_refs(bad_doc)
+
+
+def test_openapi_31_requirement_is_enforced():
+    """The contract must remain OpenAPI 3.1.x."""
+    doc = _load_contract()
+    doc["openapi"] = "3.0.3"
+    with pytest.raises(SystemExit):
+        vod.check_yaml_and_refs(doc)
+
+
+def test_extra_implemented_method_is_detected():
+    """An extra implemented method on a documented path is drift."""
+    contract = _load_contract()
+    del contract["paths"]["/memory/{user_id}/items/{item_id}/reject"]["put"]
+    with pytest.raises(SystemExit):
+        compare_routes(contract)
 
 
 def test_deferred_operations_are_skipped():

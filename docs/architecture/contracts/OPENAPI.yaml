@@ -653,6 +653,35 @@ paths:
       x-idempotency: required
       summary: Delete memory item
       responses: { '204': { $ref: '#/components/responses/NoContent' }, '404': { $ref: '#/components/responses/NotFound' } }
+  /memory/{user_id}/items/{item_id}/correct:
+    parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/ItemId' } ]
+    put:
+      tags: [Memory]
+      x-idempotency: required
+      summary: Correct a memory item while preserving history
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItemCorrect' } } } }
+      responses:
+        '200': { description: Corrected replacement item, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /memory/{user_id}/items/{item_id}/reject:
+    parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/ItemId' } ]
+    put:
+      tags: [Memory]
+      x-idempotency: required
+      summary: Reject an inferred memory item
+      responses:
+        '200': { description: Rejected item, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /memory/{user_id}/items/{item_id}/supersede:
+    parameters: [ { $ref: '#/components/parameters/UserId' }, { $ref: '#/components/parameters/ItemId' } ]
+    put:
+      tags: [Memory]
+      x-idempotency: required
+      summary: Supersede a memory item while preserving history
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItemSupersede' } } } }
+      responses:
+        '200': { description: New superseding item, content: { application/json: { schema: { $ref: '#/components/schemas/MemoryItem' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
   /memory/{user_id}/learning-records:
     get:
       tags: [Memory]
@@ -1418,6 +1447,24 @@ components:
         confidence: { type: ["number", "null"], minimum: 0, maximum: 1 }
         valid_from: { type: string }
         expires_at: { type: string }
+
+    MemoryItemCorrect:
+      type: object
+      required: [new_content]
+      properties:
+        new_content: { type: string, minLength: 1, maxLength: 5000 }
+        new_activation_mode: { type: string, enum: [explicit, inferred_low_risk], default: explicit }
+        new_confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected], default: corrected }
+        new_sensitivity_level: { type: ["string", "null"], enum: [normal, sensitive, restricted, null] }
+
+    MemoryItemSupersede:
+      type: object
+      required: [new_content]
+      properties:
+        new_content: { type: string, minLength: 1, maxLength: 5000 }
+        new_activation_mode: { type: string, enum: [explicit, inferred_low_risk], default: explicit }
+        new_confirmation_status: { type: string, enum: [confirmed, inferred, corrected, rejected], default: confirmed }
+        new_sensitivity_level: { type: string, enum: [normal, sensitive, restricted], default: normal }
 
     MemoryItemPage:
       type: object

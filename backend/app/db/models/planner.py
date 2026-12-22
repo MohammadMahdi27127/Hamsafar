@@ -20,14 +20,15 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CHAR,
     CheckConstraint,
     DateTime,
-    ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
     JSON,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -36,7 +37,8 @@ from sqlalchemy import (
     func,
     select,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -50,16 +52,41 @@ def _uuid() -> uuid.UUID:
     return uuid.uuid4()
 
 
+class _ColumnListSetNullForeignKey(ForeignKeyConstraint):
+    """Composite ownership FK using PostgreSQL's column-list SET NULL.
+
+    SQLite does not support ``ON DELETE SET NULL (column)``; its DDL compiler
+    omits the cascade so test/dev ``create_all`` remains portable.
+    """
+
+
+@compiles(_ColumnListSetNullForeignKey, "sqlite")
+def _compile_sqlite_column_list_fk(constraint, compiler, **kw):
+    text = compiler.define_constraint_preamble(constraint, **kw)
+    text += compiler.define_foreign_key_body(constraint, **kw)
+    text += compiler.define_constraint_match(constraint)
+    text += compiler.define_constraint_deferrability(constraint)
+    return text
+
+
 class PlanningProposal(Base):
     __tablename__ = "planning_proposals"
-    __table_args__ = (UniqueConstraint("user_id", "id", name="uq_proposals_user_id_id"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_proposals_user_id_id"),
+        _ColumnListSetNullForeignKey(
+            ["agent_run_id", "user_id"], ["agent_runs.id", "agent_runs.user_id"],
+            name="fk_proposals_agent_run", ondelete="SET NULL (agent_run_id)"),
+        _ColumnListSetNullForeignKey(
+            ["source_message_id", "user_id"],
+            ["conversation_messages.id", "conversation_messages.user_id"],
+            name="fk_proposals_source_message", ondelete="SET NULL (source_message_id)"),
+        Index("ix_planning_proposals_user_updated_at", "user_id", "updated_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    agent_run_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True)
-    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("conversation_messages.id", ondelete="SET NULL"), nullable=True)
+    agent_run_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    source_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending_approval", index=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
@@ -99,6 +126,7 @@ class Task(Base):
             "due_at IS NULL OR start_at IS NULL OR due_at >= start_at",
             name="ck_tasks_due_after_start"),
         Index("ix_tasks_user_status_due", "user_id", "status", "due_at"),
+        Index("ix_tasks_user_updated_at", "user_id", "updated_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -106,7 +134,7 @@ class Task(Base):
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
-    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    priority: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=3)
     start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -127,6 +155,7 @@ class TaskReminder(Base):
             ["user_id", "task_id"], ["tasks.user_id", "tasks.id"],
             name="fk_reminders_task", ondelete="CASCADE"),
         Index("ix_reminders_task_remind", "task_id", "remind_at"),
+        Index("ix_task_reminders_user_updated_at", "user_id", "updated_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -172,7 +201,10 @@ class SyncChange(Base):
     """Outbound per-user monotonic change log (pull stream)."""
 
     __tablename__ = "sync_changes"
-    __table_args__ = (UniqueConstraint("user_id", "change_seq", name="uq_sync_changes_user_seq"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "change_seq", name="uq_sync_changes_user_seq"),
+        Index("ix_sync_changes_user_change_seq", "user_id", "change_seq"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
@@ -218,7 +250,10 @@ class SyncConflict(Base):
     base_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     server_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
     client_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    conflicting_fields: Mapped[list] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=list)
+    conflicting_fields: Mapped[list] = mapped_column(
+        JSON().with_variant(ARRAY(Text), "postgresql"),
+        nullable=False, default=list,
+    )
     server_snapshot: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=dict)
     client_snapshot: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="open", index=True)
@@ -234,13 +269,14 @@ class IdempotencyRecord(Base):
     __tablename__ = "idempotency_records"
     __table_args__ = (
         UniqueConstraint("user_id", "operation_scope", "idempotency_key", name="uq_idempotency_user_scope_key"),
+        Index("ix_idempotency_records_status_expires_at", "status", "expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     operation_scope: Mapped[str] = mapped_column(String(120), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
-    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="processing")
     response_reference: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

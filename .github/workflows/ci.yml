@@ -31,7 +31,39 @@ jobs:
           pip install -e "backend[dev]"
       - name: Run unit suite
         working-directory: backend
-        run: python -m pytest tests/unit -q
+        run: python -m pytest tests/unit -q -rs --junitxml=reports/unit.xml
+      - name: Upload unit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-report
+          path: backend/reports
+          if-no-files-found: warn
+
+  backend-contract:
+    name: Backend contract tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "backend[dev]"
+      - name: Run contract suite
+        working-directory: backend
+        run: python -m pytest tests/contract -q -rs --junitxml=reports/contract.xml
+      - name: Upload contract report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-contract-report
+          path: backend/reports
+          if-no-files-found: warn
 
   backend-postgres:
     name: Backend PostgreSQL 18 integration tests
@@ -65,7 +97,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e "backend[dev]"
-      - name: Verify PostgreSQL is reachable
+      - name: Verify PostgreSQL 18 is reachable
         run: |
           python - <<'PY'
           import asyncio, os
@@ -81,31 +113,39 @@ jobs:
           PY
       - name: Run PostgreSQL integration suite
         working-directory: backend
-        run: python -m pytest tests/integration/test_planner_calendar_postgres.py tests/integration/test_agent_run_idempotency_postgres.py tests/integration/test_migrations.py -q -rs
+        run: >-
+          python -m pytest
+          tests/integration/test_planner_calendar_postgres.py
+          tests/integration/test_agent_run_idempotency_postgres.py
+          -q -rs --junitxml=reports/postgres.xml
+      - name: Upload PostgreSQL report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-postgres-report
+          path: backend/reports
+          if-no-files-found: warn
 
-  minio:
-    name: Real MinIO object storage integration
+  backend-schema:
+    name: Migrations + 36-table schema parity (PostgreSQL 18)
     runs-on: ubuntu-latest
-    env:
-      # Prefer repository secrets when set; otherwise fall back to defaults
-      # so an unset secret never overrides the working defaults with ''.
-      HAMSAFAR_MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT || 'http://localhost:9000' }}
-      HAMSAFAR_MINIO_USER: ${{ secrets.MINIO_USER || 'minioadmin' }}
-      HAMSAFAR_MINIO_PASSWORD: ${{ secrets.MINIO_PASSWORD || 'minioadmin' }}
-      HAMSAFAR_TEST_BUCKET: ${{ secrets.MINIO_BUCKET || 'test-bucket' }}
     services:
-      minio:
-        image: minio/minio:RELEASE.2023-12-04T23-16-19Z
+      postgres:
+        image: postgres:18
         env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
         ports:
-          - 9000:9000
+          - 5432:5432
         options: >-
-          --health-cmd "curl -sf http://localhost:9000/minio/health/live || exit 1"
+          --health-cmd "pg_isready -U postgres"
           --health-interval 5s
-          --health-timeout 3s
+          --health-timeout 5s
           --health-retries 20
+    env:
+      HAMSAFAR_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      HAMSAFAR_REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -117,43 +157,197 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e "backend[dev]"
-      - name: Ensure MinIO bucket exists
+      - name: Verify PostgreSQL 18 is reachable
         run: |
           python - <<'PY'
-          import os
-          from minio import Minio
-          from minio.error import S3Error
-          client = Minio(endpoint="http://localhost:9000",
-                         access_key="minioadmin",
-                         secret_key="minioadmin",
-                         secure=False)
-          bucket = os.environ.get("HAMSAFAR_TEST_BUCKET", "test-bucket")
-          try:
-              client.make_bucket(bucket)
-              print(f"Bucket '{bucket}' initialized.")
-          except S3Error as exc:
-              if exc.code == "BucketAlreadyOwnedByYou":
-                  print(f"Bucket '{bucket}' already exists.")
-              else:
-                  raise
+          import asyncio, os
+          import asyncpg
+          async def main():
+              url = os.environ["HAMSAFAR_TEST_POSTGRES_URL"]
+              conn = await asyncpg.connect(url)
+              version = await conn.fetchval("SHOW server_version")
+              await conn.close()
+              print(f"PostgreSQL server_version={version}")
+              assert version.split(".")[0] == "18", version
+          asyncio.run(main())
           PY
-      - name: Wait for MinIO ready
+      - name: Run migration and schema parity suites
+        working-directory: backend
+        run: >-
+          python -m pytest
+          tests/integration/test_migrations.py
+          tests/integration/test_schema_parity_postgres.py
+          -q -rs --junitxml=reports/schema.xml
+      - name: Verify Alembic metadata matches migrations (alembic check)
+        working-directory: backend
+        env:
+          PGPASSWORD: postgres
+          ALEMBIC_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/hamsafar_check
         run: |
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:9000/minio/health/live > /dev/null 2>&1; then
-              echo "MinIO ready"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "MinIO not ready"
-          exit 1
-      - name: Run MinIO integration suite
-        working-directory: .
-        run: python -m pytest backend/tests/integration/test_minio_binary.py -q -rs
+          set -euo pipefail
+          psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE hamsafar_check"
+          python -m alembic upgrade head
+          python -m alembic check
+      - name: Upload schema/migration report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-schema-report
+          path: backend/reports
+          if-no-files-found: warn
+
+  memory-integration:
+    name: Memory integration tests (PostgreSQL 18)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      HAMSAFAR_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      HAMSAFAR_REQUIRE_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "backend[dev]"
+      - name: Verify PostgreSQL 18 is reachable
+        run: |
+          python - <<'PY'
+          import asyncio, os
+          import asyncpg
+          async def main():
+              url = os.environ["HAMSAFAR_TEST_POSTGRES_URL"]
+              conn = await asyncpg.connect(url)
+              version = await conn.fetchval("SHOW server_version")
+              await conn.close()
+              print(f"PostgreSQL server_version={version}")
+              assert version.split(".")[0] == "18", version
+          asyncio.run(main())
+          PY
+      - name: Run Memory integration suite
+        working-directory: backend
+        run: python -m pytest tests/integration/test_memory_postgres.py -q -rs --junitxml=reports/memory.xml
+      - name: Upload Memory report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-integration-report
+          path: backend/reports
+          if-no-files-found: warn
+
+  storage-integration:
+    name: Real S3/Silo + PostgreSQL 18 storage integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      HAMSAFAR_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      HAMSAFAR_REQUIRE_POSTGRES: "1"
+      HAMSAFAR_MINIO_ENDPOINT: 127.0.0.1:9000
+      HAMSAFAR_MINIO_USER: minioadmin
+      HAMSAFAR_MINIO_PASSWORD: minioadmin
+      HAMSAFAR_TEST_BUCKET: hamsafar-test
+      HAMSAFAR_REQUIRE_STORAGE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "backend[dev]"
+      - name: Start pinned S3-compatible Silo
+        run: |
+          set -euo pipefail
+          docker run -d --name hamsafar-silo \
+            -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            pgsty/silo@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f \
+            server /data
+      - name: Verify PostgreSQL 18 and S3-compatible Silo readiness
+        run: |
+          python - <<'PY'
+          import asyncio, os, time
+          import asyncpg
+          from minio import Minio
+          async def check_postgres():
+              url = os.environ["HAMSAFAR_TEST_POSTGRES_URL"]
+              conn = await asyncpg.connect(url)
+              version = await conn.fetchval("SHOW server_version")
+              await conn.close()
+              print(f"PostgreSQL server_version={version}")
+              assert version.split(".")[0] == "18", version
+          asyncio.run(check_postgres())
+          client = Minio(
+              endpoint=os.environ["HAMSAFAR_MINIO_ENDPOINT"],
+              access_key=os.environ["HAMSAFAR_MINIO_USER"],
+              secret_key=os.environ["HAMSAFAR_MINIO_PASSWORD"],
+              secure=False,
+              region="us-east-1",
+          )
+          last = None
+          for _ in range(30):
+              try:
+                  client.list_buckets()
+                  print("Silo ready")
+                  break
+              except Exception as exc:  # noqa: BLE001 - readiness loop
+                  last = exc
+                  time.sleep(2)
+          else:
+              raise SystemExit(f"Silo not ready: {last}")
+          PY
+      - name: Run real storage integration suite
+        working-directory: backend
+        run: python -m pytest tests/integration/test_minio_binary.py -q -rs --junitxml=reports/storage.xml
+      - name: Capture Silo logs on failure
+        if: failure()
+        run: docker logs hamsafar-silo > backend/silo.log 2>&1 || true
+      - name: Upload storage reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-integration-report
+          path: |
+            backend/reports
+            backend/silo.log
+          if-no-files-found: warn
 
   openapi:
-    name: Validate OpenAPI (YAML + structure)
+    name: OpenAPI 3.1 structural + route drift validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -163,32 +357,16 @@ jobs:
           cache: pip
           cache-dependency-path: backend/pyproject.toml
       - name: Install backend dev dependencies
-        run: pip install -e "backend[dev]"
-      - name: Validate YAML syntax
-        run: python -c "import yaml; yaml.safe_load(open('docs/architecture/contracts/OPENAPI.yaml', encoding='utf-8')); print('YAML OK')"
-      - name: Run OpenAPI reference validation
-        run: python backend/tools/validate_openapi_drift.py
-
-  openapi-drift:
-    name: OpenAPI route drift validation
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/pyproject.toml
-      - name: Install backend and OpenAPI tooling
         run: |
           python -m pip install --upgrade pip
           pip install -e "backend[dev]"
-          pip install pyyaml openapi-spec-validator
-      - name: Run drift validation
+      - name: Validate YAML syntax
+        run: python -c "import yaml; yaml.safe_load(open('docs/architecture/contracts/OPENAPI.yaml', encoding='utf-8')); print('YAML OK')"
+      - name: Validate OpenAPI 3.1 structure, refs, and route drift
         run: python backend/tools/validate_openapi_drift.py
 
-  android:
-    name: Android compile + unit tests
+  android-compile:
+    name: Android compile (all modules)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -197,9 +375,6 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Configure Android SDK
-        # Use the SDK preinstalled on the runner instead of setup-android
-        # (that action failed on this runner). Install the packages the
-        # build needs explicitly and accept licenses.
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -218,15 +393,139 @@ jobs:
           echo "sdk.dir=$SDK_ROOT" > local.properties
         working-directory: android
       - uses: gradle/actions/setup-gradle@v4
-      - name: Gradle compile + unit tests
+      - name: Gradle compile all Android modules
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon \
+          ./gradlew --no-daemon --console=plain \
+            :app:compileDebugKotlin \
+            :core:common:compileDebugKotlin \
+            :core:model:compileDebugKotlin \
+            :core:designsystem:compileDebugKotlin \
+            :core:database:compileDebugKotlin \
+            :core:datastore:compileDebugKotlin \
+            :core:network:compileDebugKotlin \
+            :core:security:compileDebugKotlin \
+            :core:sync:compileDebugKotlin \
+            :core:notifications:compileDebugKotlin \
+            :core:tool-api:compileDebugKotlin \
+            :core:tool-runtime:compileDebugKotlin \
+            :core:permissions:compileDebugKotlin \
+            :core:testing:compileDebugKotlin \
+            :feature:chat:compileDebugKotlin \
             :feature:planner:compileDebugKotlin \
             :feature:calendar:compileDebugKotlin \
+            :feature:scanner:compileDebugKotlin \
+            :feature:extensions:compileDebugKotlin \
+            :feature:settings:compileDebugKotlin \
+            :feature:addtask:compileDebugKotlin \
+            :feature:mytasks:compileDebugKotlin
+
+  android-unit-tests:
+    name: Android unit tests (all modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Configure Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "No preinstalled Android SDK found" >&2
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          SDKMANAGER="$(find "$SDK_ROOT" -type f -name sdkmanager | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          echo "sdk.dir=$SDK_ROOT" > local.properties
+        working-directory: android
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Gradle unit tests all Android modules
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain \
+            :app:testDebugUnitTest \
+            :core:common:testDebugUnitTest \
+            :core:model:testDebugUnitTest \
+            :core:designsystem:testDebugUnitTest \
+            :core:database:testDebugUnitTest \
+            :core:datastore:testDebugUnitTest \
+            :core:network:testDebugUnitTest \
+            :core:security:testDebugUnitTest \
+            :core:sync:testDebugUnitTest \
+            :core:notifications:testDebugUnitTest \
+            :core:tool-api:testDebugUnitTest \
+            :core:tool-runtime:testDebugUnitTest \
+            :core:permissions:testDebugUnitTest \
+            :core:testing:testDebugUnitTest \
+            :feature:chat:testDebugUnitTest \
             :feature:planner:testDebugUnitTest \
             :feature:calendar:testDebugUnitTest \
-            :core:network:testDebugUnitTest \
-            :feature:chat:testDebugUnitTest \
-            :app:compileDebugKotlin --console=plain
+            :feature:scanner:testDebugUnitTest \
+            :feature:extensions:testDebugUnitTest \
+            :feature:settings:testDebugUnitTest \
+            :feature:addtask:testDebugUnitTest \
+            :feature:mytasks:testDebugUnitTest
+      - name: Upload Android test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-reports
+          path: |
+            android/**/build/test-results
+            android/**/build/reports/tests
+          if-no-files-found: warn
+
+  ci-gate:
+    name: Required CI gate
+    runs-on: ubuntu-latest
+    needs:
+      - backend-unit
+      - backend-contract
+      - backend-postgres
+      - backend-schema
+      - memory-integration
+      - storage-integration
+      - openapi
+      - android-compile
+      - android-unit-tests
+    if: always()
+    steps:
+      - name: Fail unless every mandatory job succeeded
+        env:
+          BACKEND_UNIT: ${{ needs.backend-unit.result }}
+          BACKEND_CONTRACT: ${{ needs.backend-contract.result }}
+          BACKEND_POSTGRES: ${{ needs.backend-postgres.result }}
+          BACKEND_SCHEMA: ${{ needs.backend-schema.result }}
+          MEMORY_INTEGRATION: ${{ needs.memory-integration.result }}
+          STORAGE_INTEGRATION: ${{ needs.storage-integration.result }}
+          OPENAPI: ${{ needs.openapi.result }}
+          ANDROID_COMPILE: ${{ needs.android-compile.result }}
+          ANDROID_UNIT_TESTS: ${{ needs.android-unit-tests.result }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          names = (
+              "BACKEND_UNIT", "BACKEND_CONTRACT", "BACKEND_POSTGRES",
+              "BACKEND_SCHEMA", "MEMORY_INTEGRATION", "STORAGE_INTEGRATION",
+              "OPENAPI", "ANDROID_COMPILE", "ANDROID_UNIT_TESTS",
+          )
+          results = {name: os.environ[name] for name in names}
+          failed = {name: value for name, value in results.items() if value != "success"}
+          for name, value in results.items():
+              print(f"{name}={value}")
+          if failed:
+              print(f"Mandatory CI jobs did not succeed: {failed}", file=sys.stderr)
+              sys.exit(1)
+          print("All mandatory CI jobs succeeded.")
+          PY

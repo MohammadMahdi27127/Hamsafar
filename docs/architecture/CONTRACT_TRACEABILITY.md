@@ -5,7 +5,7 @@
 | Req ID | Description | Source in Main Doc | Contract ID | Responsible Module | Expected Input | Expected Output | Acceptance Test | Dependencies | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | R-01 | PostgreSQL DDL and ERD final design | بخش‌های ۳۳ تا ۵۳ | C-01 | Database design | Schema specification | DDL statements | DB schema validation test | C-01 data types, constraints | LOCKED | Evidence from sections 33-53 |
-| R-02 | OpenAPI 3.x specification and HTTP DTOs | طراحی API و ضمیمه A | C-02 | API design | API specification | OpenAPI YAML/JSON, DTO classes | OpenAPI validation, code generation test, route parity | C-02 endpoint/method/schema | COMPLETE | OPENAPI.yaml passes openapi-spec-validator (54 paths); live FastAPI route comparison shows every /api/v1 route documented (except pre-Phase-3 auth/OTP/conversation/agent-messages/storage paths outside scope); recurrence endpoints added (POST/PATCH/DELETE /planner/tasks/{task_id}/recurrence, GET .../recurrence/occurrences). |
+| R-02 | OpenAPI 3.x specification and HTTP DTOs | طراحی API و ضمیمه A | C-02 | API design | API specification | OpenAPI YAML/JSON, DTO classes | OpenAPI validation, code generation test, route parity | C-02 endpoint/method/schema | COMPLETE | OPENAPI.yaml passes OpenAPI 3.1 structural validation and all local $ref checks (63 paths / 76 operations); route/method drift validation passes in both directions; recurrence and Memory correct/reject/supersede endpoints documented. |
 | R-03 | Tool manifest and JSON Schema input/output | بخش‌های ۵۵ تا ۷۶ و الحاقیه B | C-03 | Tool registry | Tool definitions | JSON Schema input/output | Schema validation, dispatch test | C-03 tool_name, version, risk_level | LOCKED | Evidence from sections 55-76 |
 | R-04 | Agent Run and Tool Invocation state machine | بخش‌های ۵۵ تا ۷۶ | C-04 | Agent runtime | Run state, tool status | State transitions, event sequence | State transition test, recovery test | C-04 status, timeout, attempt_count | LOCKED | Evidence from sections 55-76 |
 | R-05 | SSE event envelope, sequence, replay and gap recovery | بخش‌های ۲۵، ۶۸ و طراحی API | C-05 | SSE layer | Event data | Event envelope with sequence, replay | SSE client test, replay gap test | C-05 event_type, sequence, replay_gap | LOCKED | Evidence from sections 25, 68 |
@@ -89,6 +89,19 @@ This records verified Phase 3 hardening evidence; it is not a formal phase closu
 - `HAMSAFAR_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:55432/postgres py -3.12 -m pytest tests/integration/test_migrations.py tests/integration/test_agent_run_idempotency_postgres.py -q` -> `8 passed` (disposable local PostgreSQL 18.7).
 - `.\gradlew.bat testDebugUnitTest --console=plain` -> `BUILD SUCCESSFUL` (Android JVM tests).
 - Not yet verified: live Google OAuth/API, physical Android device, production PostgreSQL DBaaS (B-01), PostgreSQL-specific execution of the new calendar OAuth-state/sync-claim paths.
+
+## Implementation Evidence - Phase 4 Local Closure (2026-12-22)
+
+This records local Phase 4 verification; it does not reclassify Phase Zero contract statuses above.
+
+| Area | Contract | Implementation / Evidence | Status |
+|---|---|---|---|
+| Schema parity | C-01 | Additive migration `0008_contract_schema_parity` (down_revision `0007_memory_profile`); `backend/tests/integration/test_schema_parity_postgres.py` checks 36 canonical tables plus allowlisted `memory_profiles` against PostgreSQL 18; `alembic check` reports no new upgrade operations | VERIFIED (local PostgreSQL 18.7) |
+| Memory lifecycle | C-02, L-09 | `test_memory_postgres.py` covers profile provisioning/backfill/rollback, explicit/inferred/learning lifecycle, correction history, tenant isolation, lifecycle-aware retrieval, and API correct/reject/supersede ownership | VERIFIED (local PostgreSQL 18.7) |
+| Storage lifecycle | C-11, L-10 | `test_minio_binary.py` exercises production StorageService against PostgreSQL 18 and real pinned Silo (upload/download/delete, unicode/empty/large payloads, idempotency, concurrency, quota/accounting, failure compensation, recovery) | VERIFIED (local real S3-compatible + PostgreSQL 18.7; production B-03 still BLOCKED) |
+| OpenAPI validation | C-02 | `backend/tools/validate_openapi_drift.py` enforces OpenAPI 3.1 structure, recursive local refs, and bidirectional route/method drift; 63 paths / 76 operations; contract validator tests `9 passed` | VERIFIED |
+| CI and Android | C-02/C-06/C-08 | CI workflow covers mandatory backend, PG18, schema parity, Memory, real storage, OpenAPI, Android compile/unit jobs plus aggregate gate; local Android all-module tests: 28 suites, 205 tests, 0 failures | VERIFIED locally; remote re-run not performed |
+| Backend tests | C-01..C-11 | `146` unit passed; `9` contract passed; `38` integration passed with real PostgreSQL 18 and Silo | VERIFIED locally |
 
 ## Summary Statistics
 

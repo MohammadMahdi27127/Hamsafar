@@ -61,11 +61,12 @@ class ScannerReport(Base):
         _enum_check("ck_scanner_reports_type", "report_type", REPORT_TYPES),
         _enum_check("ck_scanner_reports_status", "status", REPORT_STATUSES),
         Index("ix_scanner_reports_user_created", "user_id", "created_at"),
+        Index("ix_scanner_reports_user_status_created", "user_id", "status", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    device_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     report_type: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     summary: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)

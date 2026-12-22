@@ -16,7 +16,6 @@ from sqlalchemy import (
     DateTime,
     ForeignKeyConstraint,
     Index,
-    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -34,7 +33,6 @@ class MemoryProfile(Base):
     __tablename__ = "memory_profiles"
     __table_args__ = (
         ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_mp_user"),
-        UniqueConstraint("user_id", name="uq_memory_profile_user"),
         Index("ix_memory_profiles_user_id", "user_id"),
     )
 

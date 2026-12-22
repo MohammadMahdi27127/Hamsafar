@@ -34,6 +34,20 @@ class CreateMemoryItemBody(_Body):
     expires_at: str | None = None
 
 
+class CorrectMemoryItemBody(_Body):
+    new_content: str = Field(..., min_length=1, max_length=5000)
+    new_activation_mode: str = Field(default="explicit", max_length=24)
+    new_confirmation_status: str = Field(default="corrected", max_length=16)
+    new_sensitivity_level: str | None = Field(default=None, max_length=16)
+
+
+class SupersedeMemoryItemBody(_Body):
+    new_content: str = Field(..., min_length=1, max_length=5000)
+    new_activation_mode: str = Field(default="explicit", max_length=24)
+    new_confirmation_status: str = Field(default="confirmed", max_length=16)
+    new_sensitivity_level: str = Field(default="normal", max_length=16)
+
+
 class PatchMemoryItemBody(_Body):
     memory_type: str | None = Field(default=None, max_length=20)
     content: str | None = Field(default=None, min_length=1, max_length=5000)
@@ -163,6 +177,55 @@ async def update_memory_item(
     if "expires_at" in payload:
         payload["expires_at"] = _parsed_dt(payload["expires_at"])
     return await service.update_item(owner, _item_id(item_id), **payload)
+
+
+@router.put("/{user_id}/items/{item_id}/correct")
+async def correct_memory_item(
+    user_id: str,
+    item_id: str,
+    body: CorrectMemoryItemBody,
+    identity=Depends(require_authenticated_identity),
+    service: MemoryService = Depends(get_memory_service),
+):
+    owner = _authorized_user_id(user_id, identity)
+    return await service.correct_item(
+        owner,
+        _item_id(item_id),
+        new_content=body.new_content,
+        new_activation_mode=body.new_activation_mode,
+        new_confirmation_status=body.new_confirmation_status,
+        new_sensitivity_level=body.new_sensitivity_level,
+    )
+
+
+@router.put("/{user_id}/items/{item_id}/reject")
+async def reject_memory_item(
+    user_id: str,
+    item_id: str,
+    identity=Depends(require_authenticated_identity),
+    service: MemoryService = Depends(get_memory_service),
+):
+    owner = _authorized_user_id(user_id, identity)
+    return await service.reject_item(owner, _item_id(item_id))
+
+
+@router.put("/{user_id}/items/{item_id}/supersede")
+async def supersede_memory_item(
+    user_id: str,
+    item_id: str,
+    body: SupersedeMemoryItemBody,
+    identity=Depends(require_authenticated_identity),
+    service: MemoryService = Depends(get_memory_service),
+):
+    owner = _authorized_user_id(user_id, identity)
+    return await service.supersede_item(
+        owner,
+        _item_id(item_id),
+        new_content=body.new_content,
+        new_activation_mode=body.new_activation_mode,
+        new_confirmation_status=body.new_confirmation_status,
+        new_sensitivity_level=body.new_sensitivity_level,
+    )
 
 
 @router.delete("/{user_id}/items/{item_id}", status_code=204)

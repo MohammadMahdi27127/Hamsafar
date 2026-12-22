@@ -21,12 +21,15 @@ from sqlalchemy import (
     CHAR,
     DateTime,
     ForeignKeyConstraint,
-    Integer,
+    Index,
     JSON,
     String,
+    SmallInteger,
     Text,
     UniqueConstraint,
     Uuid,
+    func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -44,12 +47,26 @@ def _uuid() -> uuid.UUID:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index(
+            "uq_users_email_lower", func.lower(text("email")), unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+            sqlite_where=text("email IS NOT NULL"),
+        ),
+        Index(
+            "uq_users_phone_e164_norm", "phone_e164", unique=True,
+            postgresql_where=text("phone_e164 IS NOT NULL"),
+            sqlite_where=text("phone_e164 IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     phone_e164: Mapped[str | None] = mapped_column(String(20), nullable=True, unique=True)
     email: Mapped[str | None] = mapped_column(String(254), nullable=True, unique=True)
     display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    timezone: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="UTC", server_default="UTC",
+    )
     locale: Mapped[str | None] = mapped_column(String(16), nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
@@ -79,7 +96,14 @@ class Device(Base):
 
 class Conversation(Base):
     __tablename__ = "conversations"
-    __table_args__ = (UniqueConstraint("user_id", "id", name="uq_conversations_user_id_id"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_conversations_user_id_id"),
+        ForeignKeyConstraint(
+            ["user_id", "device_id"], ["devices.user_id", "devices.id"],
+            name="fk_conversations_device",
+        ),
+        Index("ix_conversations_user_updated_at", "user_id", "updated_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
@@ -122,6 +146,7 @@ class AgentRun(Base):
         ForeignKeyConstraint(["user_id", "conversation_id"], ["conversations.user_id", "conversations.id"], name="fk_runs_conversation"),
         ForeignKeyConstraint(["user_id", "trigger_message_id"], ["conversation_messages.user_id", "conversation_messages.id"], name="fk_runs_trigger_message"),
         ForeignKeyConstraint(["user_id", "device_id"], ["devices.user_id", "devices.id"], name="fk_runs_device"),
+        Index("ix_agent_runs_user_updated_at", "user_id", "updated_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -198,7 +223,7 @@ class ToolExecutionAttempt(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     invocation_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_no: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     executor_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     outcome: Mapped[str] = mapped_column(String(20), nullable=False, default="started")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
@@ -213,6 +238,7 @@ class PendingConfirmation(Base):
     __table_args__ = (
         ForeignKeyConstraint(["user_id", "invocation_id"], ["tool_invocations.user_id", "tool_invocations.id"], name="fk_confirmations_invocation"),
         UniqueConstraint("invocation_id", name="uq_confirmations_invocation"),
+        Index("ix_pending_confirmations_status_expires_at", "status", "expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -229,6 +255,9 @@ class PendingConfirmation(Base):
 
 class ToolGrant(Base):
     __tablename__ = "tool_grants"
+    __table_args__ = (
+        Index("ix_tool_grants_status_expires_at", "status", "expires_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
