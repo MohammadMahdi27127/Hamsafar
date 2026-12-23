@@ -229,30 +229,38 @@ interface SyncOutboxDao {
  * `exportSchema = false` until the architect enables schema export
  * (room.schemaLocation) in the Version Catalog (B-08).
  */
-@Database(
-    entities = [
-        PlannerTaskEntity::class,
-        PlannerReminderEntity::class,
-        PlanningProposalEntity::class,
-        ProposalItemEntity::class,
-        OutboxOperationEntity::class,
-        LocalSyncConflictEntity::class,
-        AppliedChangeEntity::class,
-        SyncCursorEntity::class,
-        ScannerSessionEntity::class,
-        ScannerJobEntity::class,
-        ScannerFindingEntity::class,
-        ScannerPermissionStateEntity::class,
-        ScannerOutboxEntity::class,
-        ConversationEntity::class,
-        ChatMessageEntity::class,
-        ChatAttachmentEntity::class,
-        QuestionAnswerEntity::class,
-        CalendarEventEntity::class,
-    ],
-    version = 7,
-    exportSchema = false,
-)
+    @Database(
+        entities = [
+            PlannerTaskEntity::class,
+            PlannerReminderEntity::class,
+            PlanningProposalEntity::class,
+            ProposalItemEntity::class,
+            OutboxOperationEntity::class,
+            LocalSyncConflictEntity::class,
+            AppliedChangeEntity::class,
+            SyncCursorEntity::class,
+            ScannerSessionEntity::class,
+            ScannerJobEntity::class,
+            ScannerFindingEntity::class,
+            ScannerPermissionStateEntity::class,
+            ScannerOutboxEntity::class,
+            ConversationEntity::class,
+            ChatMessageEntity::class,
+            ChatAttachmentEntity::class,
+            QuestionAnswerEntity::class,
+            CalendarEventEntity::class,
+            // SMS intelligence (Phase 8):
+            SmsMessageEntity::class,
+            SmsRuleEntity::class,
+            SmsRuleExecutionEntity::class,
+            SmsMatchEntity::class,
+            SmsNotificationDeliveryEntity::class,
+            SmsPendingProposalEntity::class,
+            SmsFeedbackEntity::class,
+        ],
+        version = 8,
+        exportSchema = false,
+    )
 abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun plannerTasks(): PlannerTaskDao
     abstract fun scannerDao(): ScannerDao
@@ -262,4 +270,5 @@ abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun attachments(): AttachmentDao
     abstract fun questionAnswers(): QuestionAnswerDao
     abstract fun calendarEvents(): CalendarEventDao
+    abstract fun smsDao(): SmsDao
 }

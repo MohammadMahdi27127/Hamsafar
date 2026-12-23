@@ -143,6 +143,31 @@ These tables are owned by the background-worker infrastructure and implemented b
 
 These tables are owned by the Phase 6 Gmail integration and implemented by migration `0010_gmail_integration`. They preserve the canonical 36-table count above, never replace a canonical core table, and are validated separately by `test_schema_parity_postgres.py` (`PHASE6_EXTENSION_TABLES`). Unexpected undocumented tables still fail parity validation.
 
+## SMS Intelligence extension tables (local-only; not part of the 36 canonical section 47 tables)
+
+These tables are owned by the SMS Intelligence feature and implemented by migration `0011_sms_intelligence` (following migration `0010_gmail_integration`). They are **local-only**: raw SMS body never leaves the Android device, no backend tables for raw SMS text exist, and the canonical 36-table count is preserved. They are validated separately by `test_schema_parity_postgres.py` (`PHASE6_EXTENSION_TABLES`). Unexpected undocumented tables still fail parity validation.
+
+#### sms_messages
+- `id UUID NN PK` - `user_id UUID NN FK` - `sender VARCHAR(120) Y` sanitized (sender address only, never raw body) - `direction VARCHAR(16) NN` incoming/outgoing - `content_hash CHAR(64) Y` SHA-256 of body (fingerprint only; never stored in full) - `body_fingerprint VARCHAR(120) Y` truncated fingerprint for matching - `body_ttl_at TIMESTAMPTZ Y` TTL expiry (retention-limited) - `received_at TIMESTAMPTZ Y` - `created_at, updated_at NN`
+
+#### sms_rules
+- `id UUID NN PK` - `user_id UUID NN FK` - `name VARCHAR(120) NN` - `status VARCHAR(20) NN` proposed/active/paused/deleted - `sender_condition JSONB Y` sender filter (normalized, may be empty for "all senders") - `content_conditions JSONB Y` extraction conditions (discount keywords, dates, amounts, semantic intents) - `schedule JSONB Y` active windows, quiet hours - `actions JSONB Y` notification/planner/reminder actions - `version BIGINT NN >0` optimistic lock - `created_at, updated_at NN`
+
+#### sms_rule_executions
+- `id UUID NN PK` - `user_id UUID NN FK` - `rule_id UUID NN FK` - `message_id UUID NN FK` - `outcome VARCHAR(20) NN` matched/not_matched/skipped_sensitive/error - `matched_at TIMESTAMPTZ Y` - `extracted_data JSONB Y` structured extraction result (discount, date, amount, intent) - `notification_sent BOOLEAN NN default false` - `proposal_created BOOLEAN NN default false` - `created_at NN`
+
+#### sms_matches
+- `id UUID NN PK` - `user_id UUID NN FK` - `rule_id UUID NN FK` - `message_id UUID NN FK` - `match_score NUMERIC(4,3) Y` confidence score - `extraction_result JSONB Y` deterministic extraction output - `matched_at TIMESTAMPTZ Y` - `feedback_status VARCHAR(16) NN default pending useful/not_relevant/wrong_sender/wrong_classification/threshold_correction`
+
+#### sms_notification_deliveries
+- `id UUID NN PK` - `user_id UUID NN FK` - `match_id UUID NN FK` - `notification_channel VARCHAR(32) NN default sms_monitoring_default` - `notified_at TIMESTAMPTZ Y` - `delivery_status VARCHAR(16) NN default pending posted dismissed failed` - `dismissed_at Y` - `tapped BOOLEAN NN default false`
+
+#### sms_pending_proposals
+- `id UUID NN PK` - `user_id UUID NN FK` - `rule_id UUID NN FK` - `match_id UUID NN FK` - `proposal_summary TEXT NN` - `proposal_status VARCHAR(16) NN default pending approved/rejected/expired` - `created_at NN` - `approved_at Y`
+
+#### sms_feedback
+- `id UUID NN PK` - `user_id UUID NN FK` - `match_id UUID NN FK` - `feedback_type VARCHAR(32) NN useful/not_relevant/wrong_sender/wrong_classification/threshold_correction` - `feedback_note TEXT Y` - `created_at NN`
+
 #### gmail_connections
 - `id UUID NN PK` - `user_id UUID NN` FK→users(id) (`fk_gmail_connections_user`) - `UQ(user_id, id)` composite ownership (locked pattern) - `provider VARCHAR(24) NN default 'gmail'` - `provider_account_id VARCHAR(255) Y` opaque Google account identifier used for ownership uniqueness - `status VARCHAR(16) NN default connected` connected/expired/revoked/error - `access_token_ciphertext BYTEA Y` AES-256-GCM envelope-encrypted, key material outside DB - `refresh_token_ciphertext BYTEA Y` AES-256-GCM envelope-encrypted - `token_dek_ciphertext BYTEA Y` KEK-wrapped per-connection DEK (same envelope scheme as `calendar_connections`) - `token_key_version VARCHAR(40) Y` - `token_expires_at TIMESTAMPTZ Y` - `granted_scopes TEXT[] NN default '{}'` actually granted by Google (JSON on SQLite test via `with_variant`) - `write_enabled BOOLEAN NN default false` explicit user opt-in; true only after opt-in AND Google grants the write scope - `connected_at TIMESTAMPTZ Y` - `revoked_at TIMESTAMPTZ Y` - `history_id VARCHAR(255) Y` last durably persisted Gmail History API checkpoint (advanced only after the associated batch is persisted) - `last_synced_at TIMESTAMPTZ Y` - `last_error_code VARCHAR(80) Y` - index `ix_gmail_connections_user_id`
 - Index: `ix_gmail_connections_user_id` on `(user_id)`. Ownership: one Gmail connection per Google account per user (`provider_account_id`).

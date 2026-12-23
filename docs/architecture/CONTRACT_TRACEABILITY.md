@@ -16,6 +16,7 @@
 | R-10 | Auth/session/device contract | بخش‌های ۳۵، ۵۹ و طراحی API | C-10 | Auth system | Token, session data | Auth decision, session binding | Auth test, token validation, device binding | C-10 token, session, binding | LOCKED | Evidence from sections 35, 59 |
 | R-11 | Storage/quota/reservation contract | بخش‌های ۳۵، ۴۰، ۴۱ و ۴۷ | C-11 | Storage system | Quota bytes, reservation | Storage operations, quota check | Quota test, reservation commit test | C-11 bytes, reservation, used | BLOCKED | TBD for field details (B-01, B-02, B-03); no speculative values |
 | R-12 | Deployment/operations contract | بخش‌های ۲۷، ۲۹ و ۳۲ | C-12 | Infrastructure | Topology config | Deployment status, restore test | Deployment test, restore test, monitoring | C-12 limits, restore, monitoring | BLOCKED | TBD for field details (B-01 through B-12); no speculative values |
+| R-13 | SMS Intelligence local-only monitoring, extraction, notification, proposal | بخش‌های ۰، ۱۹، ۵۲ (SMS Intelligence feature spec, Phase 8) | C-01, C-02, C-06, C-07, C-08, C-09 | SMS Intelligence (Android `feature/sms` module + backend Central Agent tools) | User natural-language rule instruction | Proposed rule spec → user approval → active rule → local rule engine execution → sanitized match/proposal records | SMS rule lifecycle test, extraction validation test, notification dedup test, proposal approval test | C-06 Room schema for SMS tables, C-07 Central Agent tool manifests, C-08 Planner proposal workflow, C-01 SMS backend tables | COMPLETE | Stage 1-5 implemented; raw SMS body never leaves device; deterministic local extraction; Central Agent tools registered; rule lifecycle via Central Agent with explicit user approval |
 
 ## Traceability Rules
 
@@ -107,7 +108,7 @@ This records local Phase 4 verification; it does not reclassify Phase Zero contr
 
 | Metric | Count |
 |---|---|
-| Total requirements/traceability entries | 12 (R-01 through R-12) |
+| Total requirements/traceability entries | 13 (R-01 through R-13) |
 | Valid Contract IDs used | C-01 through C-12 (12 contracts) |
 | Invalid Contract IDs excluded | C-19, C-21 (excluded per instructions) |
 | C-09 entries (Scanner only) | 1 (R-09; C-09 exclusively for scanner capability/permission/report) |

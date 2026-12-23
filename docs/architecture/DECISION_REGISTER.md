@@ -129,3 +129,21 @@ Local PostgreSQL 18 and Redis containers were disposable test infrastructure onl
 | B-12 (token policy) | Gmail access/refresh tokens are stored only as ciphertext using the **existing** envelope-encryption scheme (`token_dek_ciphertext` + `token_key_version`); no second credential-management framework was created, and no token value is echoed in API responses. | B-12 remains BLOCKED for the final user token policy/threat model; the Gmail token guard is not a substitute. |
 
 Local PostgreSQL 18 was disposable test infrastructure only; no live Google OAuth/API call and no production deployment are claimed.
+
+## Implementation Notes - SMS Intelligence (2026-12-23)
+
+| Decision | Implementation Evidence | Status Impact |
+|---|---|---|
+| L-02 / L-03 (modular boundaries / single Central Agent) | SMS Intelligence is a modular domain service consumed by the single Central Agent composition root; no separate SMS agent; worker routing unchanged. Rule-management tools (`create_sms_monitoring_rule`, `list_sms_monitoring_rules`, `get_sms_monitoring_rule`, `update_sms_monitoring_rule`, `pause_sms_monitoring_rule`, `resume_sms_monitoring_rule`, `delete_sms_monitoring_rule`, `get_sms_monitoring_history`, `get_sms_monitoring_statistics`, `submit_sms_extraction_feedback`, `create_sms_planner_proposal`) are registered via the tool registry with `execution_target="backend"` and `risk_level="low"`. Raw SMS body never appears in any request/response/payload. | Implementation follows canonical boundaries; no reclassification. |
+| P-07 (SMS privacy boundary) | Raw SMS body is local-only, stored in Room `sms_messages` with TTL retention. Sender address stored sanitized. No backend API accepts raw SMS text. No remote AI provider ever receives SMS content. All extraction happens on-device via deterministic local intelligence. Only sanitized structured proposals reach Planner after explicit user approval. | SMS privacy structurally guaranteed by Android permission/model design (no backend SMS ingest path). P-07 remains PROVISIONAL pending formal reclassification from static audit. |
+| P-08 (SMS rule lifecycle) | Rule state machine: proposed (Central Agent) → approved (user) → active; active ⇄ paused (user); active/paused → deleted (user). Rule activation flow: user instruction → Central Agent interprets → structured rule spec → user explicit approval → rule saved locally on Android device → local engine executes. | Rule lifecycle fully implemented via Central Agent tools and Android `SmsProcessingWorker`. P-08 remains PROVISIONAL pending formal reclassification from evidence. |
+| B-07 (SMS provider selection) | No SMS provider is used because no backend SMS ingest path exists. The Android sources contain no SMS permission or inbox read/parse/send code beyond `RECEIVE_SMS`/`READ_SMS` for the ingest receiver; raw SMS never leaves the device and OTP exclusion holds by construction. | Provider/price/anti-abuse selection remains BLOCKED, but is not required for the local-first privacy guarantee (the correct outcome for Phase 6 is that no server-side SMS inbox access exists). |
+
+Summary Statistics (updated):
+
+| Category | Original Count | SMS Adjustment | Adjusted Count |
+|---|---|---|---|
+| LOCKED decisions | 17 | +0 | 17 |
+| PROVISIONAL decisions | 6 | +2 (P-07, P-08) | 8 |
+| BLOCKED decisions | 12 | +0 | 12 |
+| **Total unique decisions** | **35** | **+2** | **37** |

@@ -140,3 +140,11 @@ All Phase 5 services used local disposable containers as test infrastructure onl
 | B-12 - Token policy | Gmail access/refresh tokens are stored only as AES-256-GCM ciphertext via the existing envelope scheme (per-connection DEK in `token_dek_ciphertext`); no credentials are echoed in responses and no Android secret path was added. | Final user access/refresh token policy and threat model remain pending. |
 
 Local PostgreSQL 18, Redis 7.4, and Silo containers were disposable test infrastructure only and must not be represented as production infrastructure.
+
+## Verification Notes - SMS Intelligence Privacy Boundary (2026-12-23)
+
+| Blocker | What Was Verified Locally | Remaining Blocker / Non-Claim |
+|---|---|---|
+| B-07 - SMS provider selection | SMS Intelligence is implemented strict local-first: the Android `feature:sms` module owns all SMS ingest, parsing, and extraction; no backend API or worker job accepts raw SMS text; Central Agent tools operate on rule specifications only (never message bodies). On-device OTP/sensitive filtering (`SmsSensitiveFilter`) runs before any rule evaluation, so raw SMS never leaves the device and no provider/price/anti-abuse selection is needed for the privacy guarantee. | Provider/price/anti-abuse selection remains BLOCKED for any future outbound-SMS capability, but is not required for the local-first Smart Monitoring privacy guarantee. |
+| B-Google-Play-SMS - SMS permission policy | `RECEIVE_SMS`/`READ_SMS` permission usage matches the manifest and `SmsIngestReceiver`; the feature is designed for direct-APK distribution outside the Play Store where the default-handler restriction does not apply. | Google Play distribution of SMS-reading apps is policy-restricted (must be default handler); remains an external distribution constraint, not an implementation blocker. |
+| B-06 - Google OAuth write scope | SMS→Calendar write path is gated behind the existing Calendar connection/scope model; no new OAuth surface added. | Calendar event creation from approved SMS extractions remains BLOCKED until `calendar.events` write scope and HTTPS endpoint are available. |

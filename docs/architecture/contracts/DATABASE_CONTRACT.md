@@ -77,3 +77,42 @@ PostgreSQL is the server system of record. Room holds the same entities locally 
 ## 8. Blockers touching this contract
 
 B-01 (PostgreSQL plan/persistence limits), B-03 (object storage config) → C-11 storage fields stay at §47 shape; B-09 (RPO/RTO/retention numbers), B-11 (recurrence model beyond stored RRULE), B-12 (token TTLs/hash params). None block the table/constraint design above.
+
+## 9. SMS Intelligence extension tables (local-only)
+
+These tables are additive extensions owned by SMS Intelligence (migration `0011_sms_intelligence`). They are **local-only**: no backend tables for raw SMS text exist. Raw SMS body never leaves the Android device. They preserve the canonical 36-table count.
+
+### sms_messages
+SMS message records stored locally on Android; also mirrored as lightweight backend metadata (not body). TTL-limited by retention policy.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `sender VARCHAR(120) Y` sanitized sender address · `direction VARCHAR(16) NN` incoming/outgoing · `content_hash CHAR(64) Y` body fingerprint only · `body_ttl_at TIMESTAMPTZ Y` retention expiry · `received_at TIMESTAMPTZ Y` · `created_at, updated_at NN`
+
+### sms_rules
+SMS monitoring rule definitions; rule lifecycle managed by Central Agent tools.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `name VARCHAR(120) NN` · `status VARCHAR(20) NN` proposed/active/paused/deleted · `sender_condition JSONB Y` sender filter (normalized) · `content_conditions JSONB Y` extraction conditions (discount keywords, dates, amounts, semantic intents) · `schedule JSONB Y` active windows, quiet hours · `actions JSONB Y` notification/planner/reminder actions · `version BIGINT NN >0` optimistic lock · `created_at, updated_at NN`
+
+### sms_rule_executions
+Per-message execution trace for rule evaluation.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `message_id UUID NN FK` · `outcome VARCHAR(20) NN` matched/not_matched/skipped_sensitive/error · `matched_at TIMESTAMPTZ Y` · `extracted_data JSONB Y` structured extraction result · `notification_sent BOOLEAN NN default false` · `proposal_created BOOLEAN NN default false` · `created_at NN`
+
+### sms_matches
+Match records linking a message to a matched rule with extraction results.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `message_id UUID NN FK` · `match_score NUMERIC(4,3) Y` confidence score · `extraction_result JSONB Y` deterministic extraction output · `matched_at TIMESTAMPTZ Y` · `feedback_status VARCHAR(16) NN default pending`
+
+### sms_notification_deliveries
+Notification delivery tracking for dedup and delivery status.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `match_id UUID NN FK` · `notification_channel VARCHAR(32) NN default sms_monitoring_default` · `notified_at TIMESTAMPTZ Y` · `delivery_status VARCHAR(16) NN default pending posted dismissed failed` · `dismissed_at Y` · `tapped BOOLEAN NN default false`
+
+### sms_pending_proposals
+Pending Planner proposals awaiting user approval.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `match_id UUID NN FK` · `proposal_summary TEXT NN` · `proposal_status VARCHAR(16) NN default pending approved/rejected/expired` · `created_at NN` · `approved_at Y`
+
+### sms_feedback
+User feedback on match results, syncable to Learning Memory.
+
+- `id UUID NN PK` · `user_id UUID NN FK` · `match_id UUID NN FK` · `feedback_type VARCHAR(32) NN useful/not_relevant/wrong_sender/wrong_classification/threshold_correction` · `feedback_note TEXT Y` · `created_at NN`
