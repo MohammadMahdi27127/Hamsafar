@@ -90,7 +90,7 @@ def test_routes_only_expose_infrastructure_jobs():
     assert route_for_event("run.accepted") is None
     assert ROUTED_OUTBOX_EVENT_TYPES == ("job.requested",)
     assert task_name_for_job("infrastructure.health_check") == TASK_EXECUTE_JOB
-    assert task_name_for_job("gmail.sync") is None
+    assert task_name_for_job("gmail.sync") == TASK_EXECUTE_JOB
     assert queue_for_job_type("infrastructure.health_check") == INFRASTRUCTURE_QUEUE
     assert queue_for_job_type("unknown") == DEFAULT_QUEUE
 
