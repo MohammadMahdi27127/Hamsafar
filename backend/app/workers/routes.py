@@ -20,13 +20,18 @@ INFRASTRUCTURE_JOB_TYPES = (
     "infrastructure.health_check",
 )
 
+GMAIL_SYNC_JOB_TYPE = "gmail.sync"
+BUSINESS_JOB_TYPES = (
+    "gmail.sync",
+)
+
 
 def route_for_event(event_type: str) -> str | None:
     return OUTBOX_EVENT_ROUTES.get(event_type)
 
 
 def task_name_for_job(job_type: str) -> str | None:
-    if job_type in INFRASTRUCTURE_JOB_TYPES:
+    if job_type in INFRASTRUCTURE_JOB_TYPES or job_type in BUSINESS_JOB_TYPES:
         return TASK_EXECUTE_JOB
     return None
 
@@ -34,6 +39,8 @@ def task_name_for_job(job_type: str) -> str | None:
 def queue_for_job_type(job_type: str) -> str:
     if job_type in INFRASTRUCTURE_JOB_TYPES:
         return INFRASTRUCTURE_QUEUE
+    if job_type in BUSINESS_JOB_TYPES:
+        return DEFAULT_QUEUE
     return DEFAULT_QUEUE
 
 
@@ -44,6 +51,8 @@ __all__ = [
     "OUTBOX_EVENT_ROUTES",
     "ROUTED_OUTBOX_EVENT_TYPES",
     "TASK_EXECUTE_JOB",
+    "GMAIL_SYNC_JOB_TYPE",
+    "BUSINESS_JOB_TYPES",
     "queue_for_job_type",
     "route_for_event",
     "task_name_for_job",

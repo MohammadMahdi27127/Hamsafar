@@ -158,8 +158,44 @@ Not a blocker: **B-07 (SMS provider)** — no SMS capability is intended to exis
 
 ---
 
-## H. Final verdict
+## H. Phase 6 Part 2 Additions (Message Intelligence & Extract-Intelligence Endpoint)
+
+### H.1 Message Intelligence domain
+- **New domain** `backend/app/domains/message_intelligence/` (Phase 6 Part 2).
+- Provides provider‑neutral extraction for Gmail (calendar events, tasks, entities) and SMS (appointments, tasks) with confidence scores and deterministic deduplication keys (`_make_dedup_key`).
+- `IntelligenceCandidate` dataclass holds: `intelligence_type`, `title`, `description`, `structured_payload`, `confidence`, `source_type`, `source_id`, `source_timestamp`, `timezone`, `deduplication_key`, `provenance`.
+- `extract_from_gmail(data)` → `list[IntelligenceCandidate]`: extracts via simple pattern matching (date tokens, verb heuristics).
+- `extract_from_sms(data)` → `list[IntelligenceCandidate]`: extracts appointment and task patterns from locally processed SMS (OTP‑free).
+- `intelligence_to_proposal_items(candidates)` → `list[dict]`: converts candidates into Planner proposal‑ready dicts (`item_type`, `payload`, `schema_version`, `position`, `validation_status`).
+- Stateless service; all functions are pure and testable without DB/OAuth.
+- All functions exercised by **11 unit tests** (`tests/unit/test_message_intelligence.py`) covering basic extraction, dedup keys, proposal conversion (valid, needs_clarification, empty).
+
+### H.2 Gmail extract‑intelligence endpoint
+- **New endpoint** `POST /api/v1/gmail/connections/{connection_id}/extract-intelligence` (defined in `backend/app/api/v1/endpoints/gmail.py`).
+- Accepts JSON body `{ gmail_message_id, subject?, from?, date?, body_text?, snippet? }`.
+- Calls `extract_from_gmail`, then `intelligence_to_proposal_items`, then `PlannerService.create_proposal(..., status="pending_approval")` atomically.
+- Returns `{ candidates_extracted, proposal_items, proposal }`.
+- Depends on injected `get_intelligence_service` and `get_planner_service` dependencies; overloadable in tests.
+- **3 integration tests** (`tests/unit/test_gmail_extract_intelligence.py`) verify happy path (200, pending_approval, items with valid/needs_clarification status), missing message_id rejection (400/422), and proposal summary reference.
+
+### H.3 Contract / CI impact
+- OpenAPI contract (`docs/architecture/contracts/OPENAPI.yaml`) updated with new path `/gmail/connections/{connection_id}/extract-intelligence` and associated schemas (`GmailExtractIntelligenceRequest`, `GmailExtractIntelligenceResponse`, reuse existing `Proposal`, `Timestamp`).
+- OpenAPI drift validation passes (`python tools/validate_openapi_drift.py` → "route drift check passed", structural validation OK).
+
+### H.4 Remaining Phase 6 Part 2 items (still open)
+- **Privacy / retention / deletion controls** for extracted intelligence items (user‑controlled purge, cross‑domain propagation to `agent_memory_items`, `preference_observations`) — not yet implemented.
+- **Android SMS/Gmail feature modules** (`android/feature/sms/`, `android/feature/gmail/`) — not built in this environment; SMS confirmed zero‑risk (no inbox path) per audit; Gmail UI + sync status pending Android compilation.
+- **SMS OTP exclusion** — structurally guaranteed by absence of inbox read path; no code change required.
+- **Durable job handler `sms.process`** — not wired; worker `JobService.create_job(job_type="sms.process", …)` exists but no consumer code.
+- **Deletion propagation** from intelligence items to `agent_memory_items` — out of scope for Phase 6 Part 2; future Phase 7 work.
+
+### H.5 Summary
+Phase 6 Part 2 adds a deterministic, stateless Message Intelligence extraction layer and a concrete HTTP endpoint that turns extracted Gmail candidates into pending‑approval Planner proposals. All new code is fully covered by unit tests, and the OpenAPI contract is aligned. The only remaining Phase 6 Part 2 deliverables are privacy/retention/deletion controls and the Android feature wrappers, which are deferred to later phases.
+
+---
+
+## I. Final verdict
 
 **`PHASE 6 VERIFIED LOCALLY — AWAITING REMOTE CI`**
 
-Rationale: all four originally-failing jobs (backend unit, migrations+schema parity, memory integration, real S3/Silo storage) pass locally against real PostgreSQL 18 / Redis 7.4 / Silo, the six originally-passing jobs are unaffected, the canonical 36-table baseline is preserved with Phase 6 extensions documented and validated in two layers, and Gmail OAuth/sync behavior is verified against deterministic doubles. Remote CI success is **not** claimed because the repaired commit has not been pushed and no new GitHub Actions run has executed; live Google OAuth (B-06) and production infrastructure (B-01/B-03/B-05/B-12) remain externally unconfigured.
+Rationale: all originally-failing jobs (backend unit, migrations+schema parity, memory integration, real S3/Silo storage) pass locally against real PostgreSQL 18 / Redis 7.4 / Silo, the six originally-passing jobs are unaffected, the canonical 36-table baseline is preserved with Phase 6 extensions documented and validated in two layers, Gmail OAuth/sync behavior is verified against deterministic doubles, and Phase 6 Part 2 Message Intelligence + extract-intelligence endpoint are implemented with full test coverage and contract alignment. Remote CI success is **not** claimed because the repaired commit has not been pushed and no new GitHub Actions run has executed; live Google OAuth (B-06) and production infrastructure (B-01/B-03/B-05/B-12) remain externally unconfigured.

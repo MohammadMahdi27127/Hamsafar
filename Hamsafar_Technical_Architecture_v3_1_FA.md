@@ -1,3 +1,2339 @@
+# هم‌سفر --- سند مرجع جامع محصول، معماری، قراردادها و نقشه اجرای پروژه
+
+**نام انگلیسی:** Hamsafar --- Master Product & Technical Architecture\
+**نسخه سند:** 3.1 (نسخه جامع ادغام‌شده و تکمیل‌شده)\
+**تاریخ مبنا:** 23 دسامبر 2026\
+**وضعیت:** نسخه جامع بازسازی‌شده؛ مبنای Master Architecture پس از تأیید مالک پروژه\
+**سند قبلی:** `Hamsafar_Technical_Architecture_v2_FA.md`\
+**Workspace:** `C:\Users\moham\Desktop\Hamsafar`\
+**Repository:** `MohammadMahdi27127/Hamsafar`\
+**آخرین CI مشاهده‌شده:** `Phase 6 Final CI Recovery`، commit کوتاه
+`71eb5b2`؛ تمام Required Jobs در تصویر ارائه‌شده سبز هستند.
+
+> سبز بودن CI فقط موفقیت Jobها و تست‌های تعریف‌شده در همان Run را اثبات
+> می‌کند. این موضوع به‌تنهایی اثبات‌کننده اتصال زنده Gmail/Google Calendar،
+> مجوزهای Google Cloud، اجرای SMS روی دستگاه واقعی، استقرار Production
+> یا آمادگی عرضه عمومی نیست.
+
+## فهرست مطالب
+
+1.  هدف، دامنه و اعتبار سند
+2.  واژه‌نامه و وضعیت تصمیم‌ها
+3.  چشم‌انداز و تعریف محصول
+4.  اصول غیرقابل مذاکره
+5.  معماری کلان سیستم
+6.  مرز Android و Backend
+7.  Central Agent و اجرای ابزار
+8.  قراردادهای امنیت، Policy و Approval
+9.  معماری Backend و Domainها
+10. معماری Android و ماژول‌ها
+11. مدل داده، مالکیت و PostgreSQL
+12. Sync، Offline-first و Idempotency
+13. Worker، Scheduler، Outbox و عملیات پایدار
+14. AI Provider Gateway و Arvan
+15. Chat و Conversation
+16. Planner، Task، Reminder و Life Planning
+17. Google Calendar
+18. Google Integration Core و OAuth
+19. Gmail Connector و Sync
+20. SMS Connector بومی Android
+21. Message Intelligence مشترک
+22. اتصال Message Intelligence به Planner
+23. Memory و Learning Memory
+24. Scanner
+25. Object Storage و فایل‌ها
+26. Privacy، Consent، Retention و Deletion
+27. Search & Research Engine
+28. API، OpenAPI و SSE
+29. UI، UX و Design System
+30. امنیت، تهدیدها و Hardening
+31. Observability و عملیات
+32. استقرار و محیط‌ها
+33. تست، CI و معیارهای پذیرش
+34. وضعیت واقعی پروژه
+35. نقشه راه اجرایی از وضعیت فعلی
+36. Governance و مدیریت اسناد
+37. قواعد کار OpenCode
+38. Definition of Ready / Done
+39. Blockerها و ورودی‌های خارجی
+40. پیوست‌ها و چک‌لیست‌ها
+
+------------------------------------------------------------------------
+
+# 1. هدف، دامنه و اعتبار سند
+
+## 1.1 هدف
+
+این سند مرجع اصلی محصول و معماری هم‌سفر است. تمام تصمیم‌های مهم محصولی،
+مرزهای معماری، مسئولیت Domainها، جریان داده، امنیت، قراردادهای عملیاتی و
+نقشه راه باید با آن سازگار باشند. این سند برای تصمیم‌گیری معماری، طراحی
+دیتابیس، API، مرز ماژول‌ها، مجوز و رضایت، Worker، تست، دستورهای اجرایی
+OpenCode و ارزیابی تکمیل واقعی قابلیت‌ها استفاده می‌شود.
+
+## 1.2 جایگاه سند
+
+پس از تصویب این نسخه، فایل حاضر جایگزین
+`Hamsafar_Technical_Architecture_v2_FA.md` در نقش مرجع اصلی معماری
+می‌شود. نسخه قبلی باید در تاریخچه Git باقی بماند؛ حذف تاریخچه یا بازنویسی
+Git برای جایگزینی سند لازم نیست.
+
+نام پیشنهادی فایل جدید: `Hamsafar_Technical_Architecture_v3_FA.md`. اگر
+مالک پروژه بخواهد نام قدیمی حفظ شود، محتوای نسخه 3.0 در همان مسیر قرار
+می‌گیرد. در هر دو حالت فقط یک فایل باید Master Architecture فعال باشد.
+
+## 1.3 ترتیب اعتبار اسناد
+
+پس از تصویب: 1. تصمیم جدید و صریح مالک پروژه؛ 2. همین Master
+Architecture؛ 3. قراردادهای جاری مانند `DATABASE_CONTRACT.md`،
+`DATA_DICTIONARY.md`، `OPENAPI.yaml`، `DECISION_REGISTER.md` و
+`CONTRACT_TRACEABILITY.md`؛ 4. گزارش‌های فاز و تست‌های واقعی؛ 5. اسناد
+تکمیلی قدیمی‌تر، فقط در قسمت‌های بدون تعارض؛ 6. توضیحات قدیمی و پیشنهادهای
+تأییدنشده.
+
+هیچ سند تکمیلی نباید بدون ثبت تصمیم، معماری مستقلی موازی با این سند
+تعریف کند.
+
+## 1.4 اسناد تکمیلی شناسایی‌شده
+
+-   `Hamsafar_Complete_Product_Architecture_v1_1_FA.md`
+-   `Hamsafar_Google_Integration_Gmail_Calendar_FA.md`
+-   `Hamsafar_Messenger_Local_SMS_Architecture_FA.md`
+-   `Hamsafar_Search_Research_Architecture_v1_0_FA.md`
+-   `DATABASE_CONTRACT.md`
+-   `DATA_DICTIONARY.md`
+-   `OPENAPI.yaml`
+-   `DECISION_REGISTER.md`
+-   `CONTRACT_TRACEABILITY.md`
+-   `CONFLICTS_AND_BLOCKERS.md`
+-   `PHASE6_FINAL_REPORT.md`
+
+پس از تصویب، اسناد تکمیلی Gmail، SMS و Search یا به‌عنوان جزئیات فنی
+هم‌راستا حفظ می‌شوند یا در صورت تکرار/تعارض اصلاح و ادغام می‌شوند.
+
+## 1.5 وضعیت تصمیم‌ها
+
+  -----------------------------------------------------------------------
+  وضعیت                               معنی
+  ----------------------------------- -----------------------------------
+  LOCKED                              تصمیم صریح و تثبیت‌شده؛ تغییر فقط با
+                                      تصمیم جدید ثبت‌شده
+
+  CURRENT                             رفتار یا فناوری فعلی پروژه که باید
+                                      حفظ شود مگر نقص واقعی اثبات شود
+
+  REQUIRED                            الزام محصول یا فنی برای تکمیل
+
+  PROPOSED                            پیشنهاد معماری نیازمند تأیید
+
+  OPEN                                تصمیم باز؛ نباید با فرض پنهان پر
+                                      شود
+
+  BLOCKED                             وابسته به ورودی خارجی یا تصمیم
+                                      موجودنبودن
+
+  DEFERRED                            عمداً به مرحله بعد موکول شده
+
+  DEPRECATED                          تصمیم یا مسیر قدیمی که دیگر نباید
+                                      مبنای توسعه باشد
+  -----------------------------------------------------------------------
+
+
+## 1.6 اصل تکمیل‌بودن و حفظ جزئیات نسخه پیشین
+
+این نسخه با هدف خلاصه‌سازی نسخه ۲ تهیه نشده است. نسخه ۲ شامل جزئیات طراحی،
+DDL مفهومی، مدل داده، ERD، قراردادهای Agent و Tool، API/SSE، Android،
+Room/Sync، امنیت، تست و قواعد تحویل بوده است. در نسخه ۳.۱، متن کامل نسخه ۲
+در انتهای همین فایل به‌صورت پیوست تاریخی حفظ شده تا هیچ جزئیات فنی صرفاً
+به‌دلیل بازآرایی سند از بین نرود.
+
+**قاعده مهم برای هر مدل هوش مصنوعی، OpenCode و توسعه‌دهنده:** بخش‌های ۱ تا ۴۰
+این سند، مشخصات جاری و مرجع هستند. پیوست «متن کامل نسخه ۲ ـ مرجع تاریخی
+غیرعملیاتی» فقط برای بازیابی جزئیات و ردیابی منشأ طراحی است؛ هر عبارت آن که
+با تصمیم‌ها، قراردادها یا وضعیت جاری نسخه ۳.۱ تعارض دارد، منسوخ است و نباید
+اجرا یا به‌عنوان تصمیم فعلی تفسیر شود. در صورت ابهام واقعی، مورد باید در
+`CONFLICTS_AND_BLOCKERS.md` ثبت شود و مدل حق انتخاب سلیقه‌ای ندارد.
+
+نسخه ۳.۱ عمداً از نسخه ۲ کوتاه‌تر نیست: متن تاریخی آن کامل نگهداری می‌شود و
+تمام قابلیت‌ها و تصمیم‌های جدید در بخش جاری نسخه ۳ آمده‌اند. کوتاه یا بلند
+بودن سند معیار کیفیت نیست؛ کامل‌بودن، بدون‌تعارض‌بودن و قابلیت ردیابی معیارند.
+
+## 1.7 ماتریس تغییرات کلیدی نسبت به نسخه ۲
+
+| موضوع | متن/وضعیت قبلی نسخه ۲ | مرجع جاری نسخه ۳.۱ |
+|---|---|---|
+| AI Provider | Arvan به‌عنوان Provider فعلی با جزئیات اولیه | Provider-neutral Gateway؛ Arvan فقط Adapter فعلی؛ تغییر Provider بدون تغییر Domainها و قرارداد داخلی |
+| Storage | سهمیه ثابت ۵ GiB برای هر کاربر | ذخیره‌سازی Elastic/On-demand؛ شروع مصرف و رزرو از صفر؛ بدون پیش‌اختصاص فیزیکی؛ quota منطقی از ظرفیت فیزیکی جدا |
+| Central Agent | یک هسته مرکزی | حفظ و تکمیل؛ هیچ Agent مستقل برای Planner/Gmail/SMS/Research ساخته نمی‌شود |
+| Worker | زیرساخت و زمان‌بندی مشروط/در حال طراحی | PostgreSQL منبع حقیقت، Outbox پایدار، Redis broker، Worker/Scheduler مشترک و Jobهای idempotent |
+| Gmail | Messenger آینده/طراحی اولیه | Gmail Connector سمت Backend، OAuth و Sync پایدار، Worker integration و privacy lifecycle |
+| SMS | Messenger آینده/عدم پیاده‌سازی | Connector بومی Android؛ SMS خام روی دستگاه می‌ماند؛ OTP exclusion؛ داده مشتق‌شده فقط طبق consent |
+| Message Intelligence | جریان اولیه پیام و Planner | Pipeline مشترک Gmail/SMS با provenance، confidence، deduplication و اتصال Proposal |
+| Search & Research | قابلیت مستقل تعریف‌نشده/آینده | Domain متصل به Central Agent با evidence، citation، evaluator و کنترل هزینه |
+| Roadmap | ترتیب فازهای اولیه سند ۲ | نقشه راه جاری بخش ۳۵ نسخه ۳.۱؛ گزارش‌های واقعی فاز و CI ملاک وضعیت‌اند |
+| Google OAuth | اتصال Calendar به‌صورت اولیه | Google Integration Core مشترک در زیرساخت OAuth؛ Scope، lifecycle و Sync مستقل برای Gmail و Calendar |
+
+این جدول خلاصه تغییرات اصلی است و جایگزین جزئیات هر فصل جاری نیست.
+
+# 2. واژه‌نامه و وضعیت تصمیم‌ها
+
+  -----------------------------------------------------------------------
+  اصطلاح                              تعریف
+  ----------------------------------- -----------------------------------
+  Central Agent                       تنها هسته هوشمند مرکزی برای فهم
+                                      درخواست، انتخاب ابزار و هماهنگی
+                                      Domainها
+
+  Domain                              بخش مستقل منطق کسب‌وکار با قرارداد،
+                                      سرویس و مالکیت مشخص
+
+  Tool                                قابلیت Typed و ثبت‌شده که Central
+                                      Agent از طریق Policy فراخوانی می‌کند
+
+  Android Local Tool                  ابزاری که فقط روی دستگاه و پس از
+                                      بررسی مجوز اجرا می‌شود
+
+  Proposal                            پیشنهاد قابل مشاهده و ویرایش که قبل
+                                      از اجرای عملیات نیازمند تأیید است
+
+  Approval                            تأیید صریح کاربر برای Proposal یا
+                                      Invocation دقیق
+
+  Connector                           Adapter ارتباطی با منبع یا سرویس
+                                      خارجی
+
+  Sync                                همگام‌سازی کنترل‌شده با
+                                      Cursor/Version/Conflict
+
+  Outbox                              رخداد پایدار ثبت‌شده در همان تراکنش
+                                      تغییر Domain، برای انتشار بعدی
+
+  Worker                              پردازشگر پس‌زمینه مستقل از API
+
+  Scheduler                           زمان‌بند ایجاد/آماده‌سازی Jobها؛ منبع
+                                      حقیقت زمان‌بندی نیست
+
+  Idempotency                         تضمین اینکه اجرای تکراری اثر تکراری
+                                      ناخواسته ایجاد نکند
+
+  Retention                           سیاست مدت و شرط نگهداری داده
+
+  Purge                               حذف واقعی داده طبق سیاست Retention
+
+  Derived Data                        داده ساختاریافته استخراج‌شده از منبع
+                                      خام
+
+  Raw Content                         محتوای اصلی منبع، مانند متن ایمیل
+                                      یا SMS
+
+  Tenant Isolation                    جداسازی داده کاربران و جلوگیری از
+                                      دسترسی بین کاربران
+
+  Evidence                            شاهد قابل ردیابی برای پشتیبانی از
+                                      Claim در Research
+
+  Citation                            ارجاع قابل نمایش به منبع و محل شاهد
+  -----------------------------------------------------------------------
+
+## 2.1 تصمیم‌های قفل‌شده
+
+1.  هم‌سفر یک Android Personal AI Agent است.
+2.  Central Agent واحد در Backend تنها مغز و ارکستریتور اصلی است.
+3.  Planner، Scanner، Gmail، SMS، Memory، Calendar و Search Agent مستقل
+    نیستند؛ Domain یا Capability هستند.
+4.  Android Native با Kotlin و Jetpack Compose است.
+5.  حداقل Android برابر API 28 / Android 9 است.
+6.  Backend با Python و FastAPI توسعه داده شده است.
+7.  PostgreSQL منبع حقیقت داده‌های Backend است.
+8.  Redis منبع حقیقت داده‌های دامنه یا Job نیست؛ Broker/زیرساخت انتقال
+    پیام است.
+9.  Worker و Scheduler زیرساخت مشترک دارند؛ Domainها Queue Engine موازی
+    نمی‌سازند.
+10. Backend به منابع محلی Android دسترسی مستقیم ندارد.
+11. SMS خام از دستگاه خارج نمی‌شود.
+12. ایجاد Task از تحلیل AI باید از مسیر Proposal → Approval انجام شود.
+13. عملیات حساس بدون Policy و Confirmation معتبر اجرا نمی‌شود.
+14. Object Storage باید Elastic و On-demand باشد؛ پیش‌اختصاص فیزیکی ثابت
+    برای هر کاربر ممنوع است.
+15. Arvan Provider فعلی AI است، اما معماری Provider-neutral می‌ماند.
+16. Google Calendar و Gmail APIهای جدا با Scope و Sync مستقل‌اند؛
+    می‌توانند در یک Google Cloud Project و تجربه اتصال مشترک مدیریت شوند.
+17. Calendar Write در حالت پیش‌فرض خاموش است.
+18. Search & Research یک Domain متصل به Central Agent است، نه Agent دوم.
+19. داده و محتوای دریافتی از ایمیل، SMS، وب و فایل، ورودی Untrusted است
+    و نمی‌تواند Policy یا System Instruction را تغییر دهد.
+20. ماژول‌ها باید قابل جداسازی باشند، بدون ایجاد Microservice زودهنگام.
+
+## 2.2 تصمیم‌های باز و محدودیت‌ها
+
+-   Google OAuth Consent Verification و وضعیت انتشار؛
+-   نیازهای احتمالی Google Security Assessment برای Gmail Restricted
+    Scopes؛
+-   انتخاب OAuth Clientها بر اساس Flow واقعی؛
+-   شرایط واقعی Hosting و منابع Production؛
+-   RPO/RTO و فرآیند Restore عملیاتی؛
+-   Retention عمومی ایمیل‌های بدون رویداد؛
+-   Retention محلی SMS بدون تاریخ رویداد؛
+-   مدل محلی AI برای SMS و هزینه/دقت آن؛
+-   محدودیت‌های Google Play برای مجوزهای SMS و مسیر انتشار؛
+-   Search Provider نهایی پس از Benchmark؛
+-   بودجه و سقف هزینه Research؛
+-   SLO و Load بر اساس بار واقعی؛
+-   سیاست نهایی Token/Session پس از Threat Modeling.
+
+باز بودن یک مورد، نباید فازهای مستقل را متوقف کند. فقط بخش وابسته به آن
+مورد متوقف می‌شود.
+
+# 3. چشم‌انداز و تعریف محصول
+
+## 3.1 تعریف محصول
+
+هم‌سفر یک همراه هوشمند شخصی است که با رضایت و کنترل کاربر، زمینه و
+ترجیحات او را می‌آموزد، اطلاعات مجاز را از منابع متصل دریافت می‌کند،
+برنامه‌ریزی انجام می‌دهد، تحقیق می‌کند و برای اجرای عملیات از ابزارهای مجاز
+استفاده می‌کند.
+
+هم‌سفر صرفاً Chatbot، Task Manager، Calendar Client یا Search UI نیست.
+ارزش محصول از اتصال کنترل‌شده این قابلیت‌ها در یک تجربه واحد حاصل می‌شود.
+
+## 3.2 قابلیت‌های اصلی
+
+-   مکالمه طبیعی و پیوسته؛
+-   مدیریت Context و Memory؛
+-   پیشنهاد و مدیریت Task؛
+-   برنامه‌ریزی روزانه، هفتگی و بلندمدت؛
+-   مدیریت Reminder؛
+-   اتصال و همگام‌سازی Google Calendar؛
+-   دریافت و تحلیل ایمیل‌های مجاز؛
+-   تحلیل محلی SMS در Android؛
+-   استخراج رویداد و Task Candidate؛
+-   اتصال Candidate به Proposal؛
+-   مدیریت فایل و Object Storage؛
+-   Scanner در محدوده مجاز Android؛
+-   Search و Research چندمنبعی با Citation؛
+-   ابزارهای آینده بر اساس نیاز واقعی.
+
+## 3.3 تجربه واحد
+
+ورودی اصلی کاربر یک تجربه مکالمه‌ای واحد است. کاربر نباید برای Planner،
+Gmail، SMS، Calendar یا Search با چند Agent مستقل صحبت کند. Central
+Agent با توجه به Intent، Context، Permission و Policy، Domain و Tool
+مناسب را انتخاب می‌کند.
+
+نمونه درخواست‌ها: - «برای فردا برنامه‌ام رو بچین.» - «ایمیل‌های مهم امروز
+رو خلاصه کن.» - «از این ایمیل یک کار پیشنهاد بده.» - «پیامک محلی مربوط
+به نوبت رو بررسی کن.» - «برای این هفته زمان آزاد پیدا کن.» - «درباره این
+موضوع تحقیق کن و منبع بده.» - «این ترجیح رو به حافظه‌ات بسپار.»
+
+## 3.4 محدوده اختیار
+
+-   تحلیل می‌تواند خودکار و کم‌خطر باشد، در چارچوب Consent.
+-   پیشنهاد می‌تواند خودکار تولید شود.
+-   عملیات حساس باید تأیید معتبر داشته باشد.
+-   اجرای عملیات محلی فقط در Android و از مسیر مجاز OS انجام می‌شود.
+-   عملیات خارجی فقط با Scope و مجوز سرویس مربوط انجام می‌شود.
+-   کاربر باید بتواند قابلیت‌ها را خاموش، قطع اتصال و داده‌های مربوط را
+    حذف کند.
+
+# 4. اصول غیرقابل مذاکره
+
+1.  **یک مغز:** فقط یک Central Agent.
+2.  **Modular Monolith:** Backend تا زمان اثبات نیاز در قالب Modular
+    Monolith باقی می‌ماند.
+3.  **مرز دستگاه:** Backend هیچ دسترسی مستقیمی به SMS، فایل‌ها، اپ‌ها یا
+    داده محلی Android ندارد.
+4.  **Least Privilege:** حداقل مجوز، حداقل Scope و حداقل داده لازم.
+5.  **Explicit Consent:** مجوز OS و Consent محصول دو مفهوم مستقل‌اند.
+6.  **Proposal before action:** Task/Reminder و عملیات حساس از مسیر
+    تأیید.
+7.  **PostgreSQL Source of Truth:** وضعیت پایدار در PostgreSQL ثبت
+    می‌شود.
+8.  **At-least-once delivery:** Worker باید تحویل تکراری را فرض کند؛
+    Handlerها Idempotent باشند.
+9.  **No network inside long DB transaction:** تماس Google، Arvan یا
+    Object Storage در تراکنش باز و طولانی انجام نمی‌شود.
+10. **No secrets in client:** Secretهای Backend در Android یا Repository
+    قرار نمی‌گیرند.
+11. **No raw SMS upload:** متن خام SMS، OTP و محتوای محلی پیامک به
+    Backend ارسال نمی‌شود.
+12. **No hidden access:** Accessibility scraping، Notification scraping
+    یا دور زدن Sandbox ممنوع است.
+13. **No fake completion:** صفحه UI، Stub، Mock یا Endpoint به معنی
+    تکمیل قابلیت واقعی نیست.
+14. **No weakening tests:** برای سبز کردن CI، تست معتبر حذف یا تضعیف
+    نمی‌شود.
+15. **No duplicate infrastructure:** Domainها Worker، Scheduler، Token
+    Vault یا OAuth Core موازی نمی‌سازند.
+16. **No speculative microservices:** جداسازی سرویس فقط با دلیل عملیاتی
+    و تصمیم ثبت‌شده.
+17. **Traceability:** هر قابلیت مهم باید به تصمیم، قرارداد، کد و تست
+    قابل ردیابی باشد.
+
+# 5. معماری کلان سیستم
+
+## 5.1 نمای منطقی
+
+``` text
+ANDROID APPLICATION
+  Compose UI: Chat / Planner / Calendar / Scanner / Settings
+  Local Tool Runtime | Permission Gateway | Consent
+  SMS Connector (raw content local-only) | Room | WorkManager
+  Keystore-backed Token Vault
+                 │ HTTPS / authenticated API / SSE
+                 ▼
+FASTAPI BACKEND
+  API / Identity / Authorization / Rate Limits
+  CENTRAL AGENT: Conversation / Context / Memory / Tool Registry
+  Policy / Confirmation / Dispatcher / Result
+  Domains: Planner | Calendar | Gmail | Message Intelligence
+           Memory | Scanner | Storage | Sync | Search & Research
+  Shared: PostgreSQL | Outbox | Redis Broker | Worker | Scheduler
+          Object Storage | Audit | Metrics | Logging
+        │                           │
+        ▼                           ▼
+   Google APIs                 Arvan AI Provider
+ Gmail / Calendar              Provider Gateway
+        │
+        ▼
+ Search Providers / Safe Web Fetchers (مرحله Search)
+```
+
+## 5.2 جریان اختیار
+
+1.  کاربر درخواست را در Android ارسال می‌کند.
+2.  Backend هویت را از Authentication Context استخراج می‌کند.
+3.  Central Agent Context مجاز را جمع‌آوری می‌کند.
+4.  Intent را تشخیص می‌دهد.
+5.  Toolهای مجاز را از Registry انتخاب می‌کند.
+6.  Policy Engine مجاز بودن عملیات را بررسی می‌کند.
+7.  در صورت نیاز، Confirmation/Proposal تولید می‌شود.
+8.  Tool در محل صحیح اجرا می‌شود: Backend Tool در Backend؛ Android Local
+    Tool در Android پس از Permission/Confirmation.
+9.  نتیجه ساختاریافته ثبت می‌شود.
+10. Central Agent پاسخ را تولید می‌کند.
+
+مدل AI مجاز به اجرای SQL، Shell، Python، کد دلخواه یا دسترسی مستقیم به
+منابع نیست.
+
+## 5.3 Modular Monolith
+
+Backend یک برنامه Modular Monolith با مرزهای Domain روشن است. هر Domain
+باید مدل و قواعد دامنه خودش، Service Interface روشن، Repository/Query
+Access کنترل‌شده، قرارداد API، تست مستقل و مالکیت داده مشخص داشته باشد.
+Domainها نباید برای راحتی، جدول یا منطق مالک Domain دیگر را مستقیماً
+تغییر دهند.
+
+## 5.4 وابستگی‌های مجاز
+
+-   Central Agent می‌تواند Domain Service را فقط از طریق Tool/Use Case
+    مجاز فراخوانی کند.
+-   Planner می‌تواند Proposal تأییدشده را به Task تبدیل کند.
+-   Message Intelligence می‌تواند Task Candidate بسازد، اما Task نهایی
+    نمی‌سازد.
+-   Gmail و SMS می‌توانند به Message Intelligence خروجی نرمال‌شده بدهند؛
+    نه اینکه یکدیگر را فراخوانی کنند.
+-   Calendar Sync می‌تواند از Planner Task Mapping استفاده کند.
+-   Search می‌تواند از Memory و Storage فقط از طریق قرارداد مجاز
+    Retrieval استفاده کند.
+-   هیچ Domainی مجاز نیست از طریق import یا SQL به منطق داخلی Domain
+    دیگر وابسته شود.
+
+# 6. مرز Android و Backend
+
+## 6.1 Android مسئول
+
+UI و تعامل کاربر؛ درخواست مجوز Android؛ Consent UI و ثبت انتخاب کاربر؛
+دسترسی به SMS محلی در صورت مجاز بودن؛ پردازش SMS خام روی دستگاه؛ Room و
+داده محلی؛ WorkManager برای کارهای قابل‌تعویق دستگاه؛ اجرای Android Local
+Tool؛ مدیریت Token محلی؛ نمایش Proposal و Confirmation؛ Sync امن داده‌های
+مجاز.
+
+## 6.2 Backend مسئول
+
+API و Authentication؛ Central Agent؛ Domain Services؛ Google backend
+integration در Flow انتخاب‌شده؛ Gmail Sync در حالت server-side مجاز و
+تأییدشده؛ Planner و Calendar orchestration؛ Memory server-side؛ Object
+Storage؛ Worker و Scheduler؛ Research Jobs؛ Audit و Observability؛ اعمال
+User Ownership و Policy.
+
+## 6.3 موارد ممنوع
+
+-   Backend نباید SMS Provider یا Room را بخواند.
+-   Backend نباید با فرمان به دستگاه، مجوز OS را دور بزند.
+-   Android نباید Secret سرویس Backend یا AI Provider را نگه دارد.
+-   Android نباید به PostgreSQL/Redis مستقیم متصل شود.
+-   مدل AI نباید Permission را اعطا کند؛ فقط می‌تواند درخواست ابزار بدهد.
+-   داده خام محلی نباید به بهانه Sync عمومی ارسال شود.
+
+# 7. Central Agent و اجرای ابزار
+
+## 7.1 مسئولیت
+
+Central Agent تنها ارکستریتور است: Intent Understanding، Context
+Assembly، Memory Retrieval، Tool Selection، Policy-aware orchestration،
+Proposal Generation، Confirmation flow، Tool Result Interpretation،
+Response Formatting و Run Lifecycle/Recovery.
+
+## 7.2 اجزای منطقی
+
+Conversation Manager، Context Manager، AI Provider Gateway، Memory
+Manager، Tool Registry، Tool Dispatcher، Policy Engine، Confirmation
+Manager، Agent Run Manager و Result Formatter اجزای منطقی‌اند؛ الزاماً
+هرکدام Microservice یا Python package مستقل نیستند.
+
+## 7.3 Tool Manifest
+
+  فیلد                      الزام
+  ------------------------- ---------------------------------
+  name                      نام یکتا و پایدار
+  version                   نسخه قرارداد
+  input_schema              JSON Schema یا مدل Typed
+  output_schema             مدل خروجی Typed
+  execution_target          backend یا android
+  risk_level                سطح ریسک
+  permission_requirements   مجوزهای لازم
+  confirmation_policy       never / required / policy-based
+  timeout                   محدودیت زمان
+  idempotency               کلید و رفتار تکرار
+  owner_domain              Domain مالک
+  enabled                   فعال/غیرفعال
+  audit_policy              metadata لازم برای ثبت رخداد
+
+## 7.4 Tool Lifecycle
+
+``` text
+PROPOSED → VALIDATED → POLICY_CHECKED
+  → AWAITING_CONFIRMATION (در صورت نیاز)
+  → DISPATCHED → RUNNING
+  → SUCCEEDED / FAILED / REJECTED / CANCELLED / TIMED_OUT
+```
+
+وضعیت‌های واقعی باید با قرارداد فعلی `tool_invocations` و
+`pending_confirmations` هماهنگ بمانند.
+
+## 7.5 اجرای ابزار Android
+
+Android پیش از اجرا باید نام و نسخه Tool، Schema ورودی، User/Device
+binding، Permission OS، Consent محصول، Confirmation، Idempotency و
+Timeout را بررسی کند و فقط نتیجه واقعی Typed را برگرداند. Backend
+نمی‌تواند نتیجه موفق فرض کند مگر اینکه Android نتیجه واقعی را گزارش کرده
+باشد.
+
+# 8. قراردادهای امنیت، Policy و Approval
+
+## 8.1 سطوح Policy
+
+-   `AUTOMATIC`: فقط عملیات کم‌خطر و از پیش مجاز.
+-   `NEEDS_CONFIRMATION`: نیازمند تأیید صریح.
+-   `BLOCKED`: ممنوع یا فاقد مجوز.
+
+## 8.2 Confirmation Binding
+
+تأیید باید به User ID، Tool Invocation ID، نسخه Tool، Hash ورودی دقیق،
+سطح ریسک، زمان انقضا و یک‌بارمصرف بودن متصل باشد. اگر ورودی عملیات تغییر
+کند، Confirmation قبلی معتبر نیست.
+
+## 8.3 Proposal Contract
+
+هر Proposal باید شناسه پایدار، منبع و دلیل پیشنهاد، داده‌های استخراج‌شده و
+Confidence، امکان ویرایش، وضعیت مشخص، User Ownership، Idempotency و Use
+Case مقصد داشته باشد.
+
+## 8.4 Approval برای Task و Reminder
+
+-   AI می‌تواند Candidate یا Proposal بسازد.
+-   AI مجاز نیست Task نهایی را مستقیم ایجاد کند.
+-   Reminder پیشنهادی باید با Task و Approval آن هماهنگ باشد.
+-   تأیید Proposal باید در یک تراکنش کنترل‌شده، Task و Reminderهای مربوط
+    را ایجاد کند.
+-   تکرار Approval نباید Task تکراری ایجاد کند.
+-   رد Proposal ثبت می‌شود و باعث اجرای مجدد خودکار آن نمی‌شود.
+-   تغییر زمان پس از Approval از مسیر ویرایش عادی Task و Policy مربوط
+    انجام می‌شود.
+
+# 9. معماری Backend و Domainها
+
+## 9.1 Domainهای اصلی
+
+  -----------------------------------------------------------------------
+  Domain                  مسئولیت                 مالک داده
+  ----------------------- ----------------------- -----------------------
+  Identity                User، Device، Session،  Identity
+                          Authentication          
+
+  Conversation            مکالمات و پیام‌های Chat  Conversation
+
+  Agent                   Run، Tool، Policy،      Agent
+                          Confirmation            
+
+  AI Provider             اتصال Providerها و      Provider Gateway
+                          قابلیت‌های مدل           
+
+  Planner                 Proposal، Task،         Planner
+                          Reminder، Recurrence    
+
+  Calendar                اتصال و Sync تقویم      Calendar
+                          خارجی                   
+
+  Gmail                   اتصال Gmail، دریافت و   Gmail
+                          Sync ایمیل              
+
+  Messaging Intelligence  نرمال‌سازی و تحلیل       Message Intelligence
+                          پیام‌های مجاز            
+
+  Memory                  حافظه                   Memory
+                          صریح/استنباطی/اصلاحی    
+
+  Scanner                 گزارش و یافته‌های        Scanner
+                          Scanner                 
+
+  Storage                 Metadata، Quota،        Storage
+                          Reservation، Object     
+                          Access                  
+
+  Sync                    عملیات Sync، Conflict،  Sync
+                          Cursor                  
+
+  Worker                  اجرای Jobهای مشترک      Operations
+
+  Research                Search، Fetch،          Research
+                          Evidence، Citation،     
+                          Report                  
+
+  Audit/Usage             رخدادهای عملیاتی و مصرف Operations
+  -----------------------------------------------------------------------
+
+## 9.2 ساختار مفهومی Backend
+
+``` text
+backend/app/
+  api/v1/  agent/  core/  db/models/  db/repositories/
+  domains/
+    identity/ conversations/ planner/ calendar/ gmail/
+    messaging/ memory/ scanner/ storage/ sync/ research/
+  workers/ integrations/google/ integrations/ai/
+  integrations/search/ observability/
+backend/tests/{unit,contract,integration}/
+```
+
+این ساختار الگوی مسئولیت است، نه مجوز ایجاد مجدد packageهای موجود.
+OpenCode باید ابتدا ساختار واقعی مخزن را بررسی کند.
+
+## 9.3 قواعد Domain
+
+API Endpoint منطق دامنه را در خود نگه نمی‌دارد. Repository محل اعمال
+Policy نیست؛ Service باید مجوز و مالکیت را enforce کند. Domainها نباید
+به جدول Domain دیگر بدون قرارداد وابسته شوند. تماس شبکه‌ای درون DB
+Transaction طولانی انجام نمی‌شود. Exceptionها به Error Code پایدار تبدیل
+می‌شوند. همه Queryهای tenant-owned باید User Ownership داشته باشند.
+Workerها همان Serviceهای Domain را با service identity محدود فراخوانی
+می‌کنند؛ منطق موازی نمی‌سازند.
+
+# 10. معماری Android و ماژول‌ها
+
+## 10.1 پشته
+
+Kotlin، Jetpack Compose، AndroidX، Coroutines/Flow، Room، DataStore در
+صورت نیاز، WorkManager، Android Keystore، HTTP Client موجود پروژه و
+حداقل API 28.
+
+نسخه‌های گزارش‌شده در پروژه شامل Gradle 8.9، AGP 8.7.2، Kotlin 2.1.21 و
+KSP 2.1.21-2.0.2 بوده‌اند؛ نسخه دقیق باید از Version Catalog و فایل‌های
+Build واقعی خوانده شود، نه اینکه بدون بررسی ارتقا یابد.
+
+## 10.2 اصول Module
+
+-   Featureها به Core وابسته‌اند، نه به یکدیگر.
+-   Domain Model از Android Framework مستقل باشد، مگر در لایه Platform.
+-   UI فقط از ViewModel/Use Case داده دریافت کند.
+-   Repositoryها Interface و Implementation مشخص داشته باشند.
+-   Permission Gateway تنها مسیر درخواست مجوز حساس باشد.
+-   Local Tool Registry تنها مسیر اجرای ابزارهای دستگاه باشد.
+-   Room Migration تست‌شده باشد.
+-   WorkManager برای کارهای قابل‌تعویق استفاده شود؛ اجرای دقیق در ساعت
+    ثابت تضمین نمی‌شود.
+
+## 10.3 ماژول‌های محصول
+
+ماژول‌های موجود مانند Chat، Planner، Calendar، Scanner و Memory حفظ
+می‌شوند. SMS باید در مرز مستقل و قابل جداسازی پیاده‌سازی شود. ساختار
+Gradle نهایی با وضعیت مخزن هماهنگ می‌شود و نام ماژول جدید پیش از بررسی
+موجودیت‌ها قطعی فرض نمی‌شود.
+
+## 10.4 UI
+
+Native Compose؛ پشتیبانی فارسی و RTL؛ Design System مشترک؛ حالت‌های
+Loading، Empty، Error، Offline و Permission Denied؛ عدم نمایش داده‌ای که
+منبع آن موجود یا مجاز نیست.
+
+# 11. مدل داده، مالکیت و PostgreSQL
+
+## 11.1 منبع حقیقت
+
+PostgreSQL منبع حقیقت داده‌های سرور است. Room منبع داده محلی Android برای
+قابلیت‌های Offline و Local-first است. این دو منبع حقیقت مستقل در محدوده
+مالکیت خود هستند و Sync Contract مشخص دارند.
+
+## 11.2 قواعد عمومی Schema
+
+-   UUID برای شناسه‌ها؛ UUIDv7 در صورت سازگاری پروژه.
+-   Timestampها در UTC با `timestamptz`.
+-   Timezone کاربر جداگانه حفظ شود.
+-   تمام داده‌های Tenant-owned دارای User Ownership مشخص باشند.
+-   Composite FK در جاهایی که مانع ارجاع بین کاربران می‌شود.
+-   Unique و Check Constraint برای invariants.
+-   Index بر اساس Queryهای واقعی.
+-   JSONB فقط برای payload انعطاف‌پذیر و نسخه‌دار.
+-   Alembic تنها مسیر تغییر Schema.
+-   Migrationهای منتشرشده تاریخی بازنویسی نشوند؛ اصلاحات Additive و
+    Forward-only باشند.
+-   تست Migration از دیتابیس خالی، upgrade، downgrade در محیط تست و
+    Schema Parity الزامی است.
+-   حذف داده و Retention باید در مدل داده دیده شود.
+
+## 11.3 مبنای فعلی Schema
+
+بر اساس گزارش Phase 6، آخرین وضعیت محلی ثبت‌شده شامل 43 جدول بوده است: 36
+جدول Canonical پایه، 5 جدول افزوده‌شده برای زیرساخت Phase 5 و 2 جدول
+افزوده‌شده برای Gmail در Phase 6. این عدد وضعیت گزارش‌شده در زمان تدوین
+است، نه مجوز hard-code کردن آن در آینده. هر تغییر Schema باید در
+`DATABASE_CONTRACT.md` و `DATA_DICTIONARY.md` ثبت شود و Schema Parity
+باید Canonical Core و Extensionهای مستند را جداگانه اعتبارسنجی کند.
+
+## 11.4 جدول‌های دامنه‌ای
+
+نام و ستون‌های دقیق از `DATABASE_CONTRACT.md` و `DATA_DICTIONARY.md` جاری
+گرفته می‌شوند. فهرست منطقی شامل Identity، Conversation، Agent، Memory،
+Planner، Calendar، Scanner، Storage، Sync/Operations، Gmail و Worker
+است. هیچ جدول جدیدی صرفاً به دلیل وجود نام آن در این سند ساخته نمی‌شود؛
+ابتدا Schema و Migrationهای واقعی بررسی می‌شوند.
+
+## 11.5 Tenant Isolation
+
+-   `user_id` معتبر از Principal احراز‌شده سمت سرور استخراج می‌شود.
+-   `user_id` ارسالی در Body هرگز مبنای Authorization نیست.
+-   Repositoryها باید مالکیت را در Query اعمال کنند.
+-   Workerها باید Service Identity و User Scope روشن داشته باشند.
+-   دسترسی Cross-tenant باید در API، Repository، Worker، Storage و در
+    صورت استفاده RLS تست منفی داشته باشد.
+-   UUID تصادفی مجوز دسترسی نیست.
+-   استفاده از DB superuser برای دور زدن RLS یا Ownership ممنوع است.
+
+## 11.6 Storage Quota --- تصمیم اصلاح‌شده
+
+**تصمیم قطعی نسخه 3.0: Storage باید Elastic و On-demand باشد.** تصمیم
+قدیمی «اختصاص پیش‌فرض 5 GiB به هر کاربر» منسوخ است و نباید مبنای
+Migration، Default، UI یا Reservation جدید باشد.
+
+1.  کاربر جدید با `used_bytes = 0` و `reserved_bytes = 0` شروع می‌کند.
+2.  هیچ ظرفیت فیزیکی برای کاربر پیشاپیش رزرو نمی‌شود.
+3.  مصرف فیزیکی فقط با آپلود واقعی افزایش می‌یابد.
+4.  `used_bytes` مصرف واقعی و `reserved_bytes` رزرو موقت عملیات Upload
+    را نشان می‌دهد.
+5.  Logical Quota/Limit از Physical Capacity سرویس‌دهنده جداست.
+6.  اگر سقف منطقی وجود داشته باشد، مقدار و سیاست آن باید در Plan/Policy
+    صریح باشد؛ مقدار پیش‌فرض 5 GiB از سند قدیمی حذف می‌شود.
+7.  نبود سقف منطقی نباید با مقدار صفر تعبیر شود؛ `NULL` یا مدل صریح
+    Unlimited/Plan-based استفاده شود.
+8.  سیستم نباید Upload را به علت `quota_bytes = 0` ناخواسته مسدود کند.
+9.  Reservation، Commit و Release اتمیک و Idempotent باشند.
+10. شکست Upload باید Reservation را آزاد یا به وضعیت قابل بازیابی منتقل
+    کند.
+11. پاک‌سازی Object یتیم و Reconciliation مصرف دوره‌ای باشد.
+12. ظرفیت واقعی Storage Provider از Quota کاربر مستقل است.
+13. ظرفیت فیزیکی سرور به‌عنوان سهمیه تضمین‌شده هر کاربر نمایش داده نشود.
+
+Invariant: `used_bytes >= 0` و `reserved_bytes >= 0`. در حالت دارای سقف:
+`used_bytes + reserved_bytes <= effective_user_limit`. در حالت
+Unlimited، شرط سقف اعمال نمی‌شود ولی محدودیت عملیاتی/سرویس‌دهنده و Abuse
+Protection برقرار است.
+
+## 11.7 Transaction Boundaries
+
+  -----------------------------------------------------------------------
+  عملیات                              مرز تراکنش
+  ----------------------------------- -----------------------------------
+  ثبت Domain Change + Outbox          یک تراکنش
+
+  Approval و ساخت Task/Reminder       یک تراکنش Domain
+
+  Reservation Storage                 یک تراکنش اتمیک
+
+  Gmail Checkpoint                    فقط پس از Persist موفق داده همان
+                                      صفحه
+
+  Calendar Sync                       تماس Google بیرون تراکنش؛ ثبت نتیجه
+                                      در تراکنش جدا
+
+  OAuth Token Exchange                تماس شبکه بیرون تراکنش؛ سپس ثبت امن
+                                      Token در تراکنش
+
+  Retention Purge                     batch محدود، lock و ثبت نتیجه
+
+  Worker Claim                        claim اتمیک با lease/fencing
+  -----------------------------------------------------------------------
+
+# 12. Sync، Offline-first و Idempotency
+
+Offline-first برای قابلیت‌های محلی مانند Planner و SMS باید قابل اتکا
+باشد. PostgreSQL مرجع داده سرور است و Room داده محلی را نگه می‌دارد.
+
+-   تغییر محلی با شناسه پایدار و Version ثبت شود.
+-   عملیات Sync در Outbox محلی تا ارسال موفق باقی بماند.
+-   Backend پاسخ Idempotent ارائه کند.
+-   Pull Cursor قابل بازیابی باشد.
+-   حذف با Tombstone منتقل شود.
+-   Conflict طبق Policy حل یا به کاربر نمایش داده شود.
+-   تکرار شبکه تغییر تکراری ایجاد نکند.
+
+Conflictهای مستقل و غیرمعنایی را می‌توان خودکار حل کرد؛ تغییر هم‌زمان
+عنوان/زمان، حذف در یک سمت و ویرایش در سمت دیگر یا تعارض خارجی Calendar
+باید به کاربر نمایش داده شود.
+
+Idempotency Key باید Scope داشته باشد؛ حداقل بر اساس User، عملیات و
+منبع/درخواست. Unique سراسری برای تمام کاربران ممنوع است. Replay با همان
+Key و همان Payload نتیجه قبلی را بازمی‌گرداند؛ همان Key با Payload متفاوت
+باید خطای Conflict پایدار بدهد.
+
+# 13. Worker، Scheduler، Outbox و عملیات پایدار
+
+## 13.1 اصل زیرساخت
+
+Phase 5 زیرساخت مشترک پردازش پس‌زمینه است. Domainها باید از آن استفاده
+کنند و زیرساخت صف موازی نسازند. اجزای موجود شامل الگوی Redis/Celery،
+Outbox، Scheduler و Workerهای مستقل است. کد و قرارداد واقعی مخزن مرجع
+است.
+
+## 13.2 Source of Truth
+
+-   PostgreSQL: وضعیت پایدار Job، Outbox، Checkpoint، Attempt، Lease و
+    نتیجه.
+-   Redis: Broker/transport.
+-   Worker: اجرای Handlerهای Domain.
+-   Scheduler: ایجاد Job یا Outbox برای کارهای زمان‌بندی‌شده.
+-   هیچ وضعیت حیاتی نباید فقط در حافظه Process یا Redis قابل بازیابی
+    باشد.
+
+## 13.3 Job Contract
+
+هر Job باید job_id پایدار، owner/user scope، job_type نسخه‌دار، payload
+حداقلی و بدون Secret، idempotency key، status، attempt_count،
+max_attempts، available_at، lease_owner، lease_expires_at،
+fencing_token، checkpoint، timestamps و error_code/safe_error داشته
+باشد.
+
+## 13.4 Delivery و Retry
+
+تحویل پیام حداقل یک‌بار فرض می‌شود؛ Handler باید Idempotent باشد. Retry
+فقط برای خطاهای transient، با Exponential Backoff همراه Jitter و تعداد
+محدود انجام شود. خطاهای Auth/Configuration و خطاهای دائمی بی‌نهایت Retry
+نمی‌شوند. DLQ یا مسیر بررسی/Replay کنترل‌شده لازم است. Replay باید
+مجوزدار، ثبت‌شده و Idempotent باشد. Worker قدیمی پس از پایان Lease نباید
+بتواند نتیجه را Commit کند؛ Fencing Token لازم است. Cancel باید
+cooperative باشد و در مرز Step بررسی شود.
+
+## 13.5 Jobهای مورد استفاده
+
+Gmail Initial/Incremental Sync، Gmail History Recovery، Calendar Sync،
+Retention Cleanup، Storage Reconciliation، Research Jobs و
+Maintenance/Periodic Tasks از زیرساخت مشترک استفاده می‌کنند. SMS خام از
+طریق Worker Backend پردازش نمی‌شود؛ پردازش SMS خام فقط در Android است.
+WorkManager Android با Worker سرور اشتباه گرفته نشود.
+
+## 13.6 زمان‌بندی 30 دقیقه‌ای
+
+اگر Worker دوره‌ای 30 دقیقه‌ای برای قابلیتی تعریف شده باشد، زمان‌بندی مرجع
+در PostgreSQL و Scheduler پایدار است؛ UTC مبناست؛ اجرای تکراری یک Tick
+بی‌خطر است؛ زمان دقیق اجرای Android WorkManager تضمین‌شده نیست؛ Jobهای
+عقب‌افتاده پس از Restart قابل بازیابی‌اند؛ زمان آخرین موفقیت و زمان بعدی
+قابل مشاهده‌اند.
+
+# 14. AI Provider Gateway و Arvan
+
+Central Agent به Interface عمومی AI Provider متصل می‌شود، نه به SDK یا
+جزئیات اختصاصی یک سرویس. Arvan Cloud AI Provider انتخاب فعلی است و از
+Backend فراخوانی می‌شود.
+
+API Key فقط در Backend Secret/Environment است. Secret در Android،
+BuildConfig، Git، Log، Error Response یا Telemetry ممنوع است. Rotation و
+تغییر Provider بدون تغییر Domainها ممکن باشد.
+
+قابلیت‌های واقعی مدل باید از تست و مستندات سرویس‌دهنده مشخص شود: Chat
+Completion، Streaming، Tool Calling، Structured Output، Context Window،
+Token Limit، Rate Limit، Timeout و Error Mapping. سازگاری ظاهری OpenAI
+API تضمین نمی‌کند تمام قابلیت‌ها دقیقاً یکسان باشند.
+
+429 با رعایت Retry-After؛ 5xx و خطاهای موقت با Retry محدود؛ 401/403 بدون
+Retry کور؛ Timeout قابل تنظیم؛ پاسخ ناقص Streaming با وضعیت خطای
+کنترل‌شده مدیریت می‌شود. Prompt و محتوای خصوصی غیرضروری وارد Log نمی‌شود.
+
+## 14.1 قرارداد مهاجرت یا تعویض AI Provider
+
+تعویض Provider یک تغییر در لایه Adapter/Configuration است، نه بازطراحی
+Central Agent. هر Provider جدید باید پشت همان قرارداد داخلی پیاده‌سازی شود.
+
+### اجزای ثابت و مستقل از Provider
+
+- `ModelProvider` interface و مدل‌های داخلی `ModelRequest`، `ModelResponse`،
+  `ModelChunk` و خطاهای نرمال‌شده؛
+- Context Builder، Prompt Management، Memory Retrieval و Conversation؛
+- Tool Registry، Policy Engine، Confirmation Manager، Tool Dispatcher؛
+- Agent Run lifecycle، Checkpoint، Budget Guard، Audit و Observability؛
+- قراردادهای API/SSE و DTOهای Android؛
+- منطق Domainها، Proposal/Approval، Planner، Gmail، SMS و Research.
+
+### اجزایی که برای هر Provider جدید قابل تعویض‌اند
+
+- Adapter اختصاصی و mapping درخواست/پاسخ؛
+- Authentication و secret configuration سمت Backend؛
+- قابلیت‌های واقعی مدل و capability declaration؛
+- mapping خطاها، محدودیت نرخ، timeout و retry policy اختصاصی؛
+- streaming parser و تبدیل chunkها به eventهای داخلی؛
+- انتخاب مدل/alias و تنظیمات مجاز سمت سرور.
+
+### الزامات Adapter جدید
+
+1. پیاده‌سازی همان interface بدون واردکردن SDK یا نوع اختصاصی Provider به
+   Domainها.
+2. تبدیل نقش‌ها، پیام‌ها، tool schema و structured output به قالب Provider؛
+   خروجی باید دوباره با schema داخلی اعتبارسنجی شود.
+3. عدم اعتماد به tool call خام مدل؛ همه فراخوانی‌ها از Registry، Policy،
+   Approval و Dispatcher عبور کنند.
+4. مدیریت امن 400/401/403/429/5xx، timeout، قطع شبکه، پاسخ ناقص و stream
+   خراب؛ retry فقط طبق طبقه‌بندی خطا و idempotency.
+5. عدم ثبت API key، OAuth credential، prompt خصوصی یا محتوای حساس در log،
+   trace، crash report یا خطای قابل مشاهده کاربر.
+6. تعریف capabilityها به‌صورت صریح؛ پشتیبانی OpenAI-compatible به‌تنهایی
+   اثبات‌کننده Tool Calling، JSON Schema، Streaming یا context window نیست.
+7. اجرای contract tests مشترک، adapter tests، integration tests با transport
+   mock و در صورت وجود credential، smoke test محدود روی حساب واقعی.
+8. امکان rollback فوری به Provider قبلی با config سمت سرور؛ بدون migration
+   مخرب یا تغییر داده مکالمات.
+
+### چک‌لیست پذیرش تعویض Provider
+
+- [ ] interface و مدل‌های داخلی بدون تغییر مانده‌اند؛
+- [ ] هیچ import یا شرط Provider-specific وارد Domain/Central Agent نشده؛
+- [ ] متن، tool call، structured output و stream در قالب داخلی parse و validate می‌شوند؛
+- [ ] تمام خطاها به taxonomy داخلی نگاشت شده‌اند؛
+- [ ] rate limit، retry، timeout، cancellation و budget تست شده‌اند؛
+- [ ] تست‌های امنیتی secret leakage و prompt injection سبز هستند؛
+- [ ] conversation history و Runهای قبلی قابل خواندن باقی مانده‌اند؛
+- [ ] انتخاب و rollback Provider فقط از config امن Backend ممکن است؛
+- [ ] CI با Provider mock بدون credential واقعی قابل اجراست؛
+- [ ] قابلیت‌های اثبات‌نشده به‌عنوان supported اعلام نشده‌اند.
+
+**ممنوع:** تغییر مستقیم کد Planner، Memory، Tool Registry یا Android برای
+سازگارشدن با API اختصاصی Provider؛ قراردادن کلید Provider در Android؛
+اعتماد به متن آزاد مدل برای اجرای Tool؛ یا تغییر خودکار Provider بدون
+تصمیم/پیکربندی صریح مالک سیستم.
+
+# 15. Chat و Conversation
+
+Chat رابط اصلی کاربر با Central Agent است. تاریخچه Conversation،
+Message، Attachment و Agent Run باید از هم تفکیک شوند.
+
+-   Conversation ظرف مکالمه است.
+-   Message یک ورودی/خروجی مکالمه است.
+-   Agent Run یک اجرای پردازشی است.
+-   Tool Invocation یک عملیات مشخص است.
+-   SSE Event رخدادهای اجرای Run را منتقل می‌کند.
+-   این موجودیت‌ها نباید در یک State مبهم ادغام شوند.
+
+UI باید Markdown، جدول و فهرست، تاریخچه Conversation، وضعیت در حال پاسخ،
+Tool/Proposal شفاف، Cancel در صورت پشتیبانی Run، خطای قابل فهم و حفظ
+Draft در قطع اتصال را در محدوده قرارداد پشتیبانی کند.
+
+# 16. Planner، Task، Reminder و Life Planning
+
+Planner صرفاً CRUD وظایف نیست؛ هسته مدیریت برنامه و زمان کاربر است.
+مسئولیت‌ها: Task CRUD، Proposal، Reminder، Recurrence، Daily/Weekly
+Agenda، Time Blocking، Priority، Availability، Conflict Detection،
+Feedback و ترجیحات برنامه‌ریزی، اتصال Calendar و Offline-first.
+
+جریان:
+`User Input / Authorized Source → Candidate → Proposal → User Edit → Approval → Task/Reminder`.
+هیچ Task از تحلیل Gmail، SMS یا مکالمه بدون Approval ساخته نمی‌شود.
+
+Timestamp در UTC ذخیره شود؛ Timezone IANA کاربر حفظ شود؛ زمان محلی، DST
+و تغییر ساعت تابستانی مدیریت شود؛ زمان تمام‌روز از زمان‌دار جدا باشد؛ زمان
+مبهم از کاربر سؤال شود؛ مدل نباید تاریخ یا ساعت نامشخص را حدس بزند و
+قطعی ذخیره کند؛ Recurrence با Timezone صحیح محاسبه شود.
+
+لایه Presentation باید میلادی، شمسی و قمری را نمایش دهد. تبدیل تقویم فقط
+در لایه نمایش/ورودی انجام می‌شود و ذخیره‌سازی زمان به تقویم نمایشی وابسته
+نیست. مناسبت‌ها باید از Dataset/Provider معتبر و نسخه‌دار تأمین شوند.
+تاریخ مناسبت‌های قمری با منبع و سطح اطمینان مشخص شود.
+
+# 17. Google Calendar
+
+پیاده‌سازی Calendar در Backend و Android از قبل آغاز و بخش‌هایی از آن تست
+شده است. توسعه جدید باید ابتدا کد و OpenAPI موجود را بررسی کند. بازنویسی
+Calendar ممنوع است مگر نقص معماری اثبات شود.
+
+قابلیت‌ها: OAuth Start/Callback، Connection Status، Calendar
+List/Selection، Read Events، Availability، Explicit Write Enable،
+Create/Update/Delete Events طبق مجوز، Sync State، Incremental Sync،
+ETag/Provider Version، Conflict Detection، Retry/Idempotency،
+Disconnect/Revoke و Token Refresh.
+
+`write_enabled = false` پیش‌فرض باقی می‌ماند. فعال‌سازی Write باید اقدام
+آگاهانه کاربر باشد، Scope مناسب داشته باشد، در تنظیمات قابل مشاهده باشد،
+قابل لغو باشد و برای عملیات حساس تأیید مناسب داشته باشد.
+
+Planner Task و Google Calendar Event موجودیت‌های جدا هستند. Mapping
+پایدار و Provider Event ID ذخیره شود؛ ETag/Version برای تشخیص تغییر
+بیرونی استفاده شود؛ Event خارجی خودکار Task داخلی نمی‌شود؛ Sync تکراری
+Event تکراری نمی‌سازد؛ حذف Task بدون Policy روشن Event خارجی را حذف
+نمی‌کند؛ Conflictهای غیرقابل حل خودکار به کاربر نمایش داده می‌شوند.
+
+Calendar زمانی `END_TO_END_VERIFIED` است که OAuth واقعی، انتخاب
+Calendar، Read، Write مجاز، Token Refresh، Revoke، Conflict و Multi-user
+با حساب‌های واقعی/آزمایشی معتبر تست شده باشد.
+
+# 18. Google Integration Core و OAuth
+
+## 18.1 Google Cloud Topology
+
+Gmail API و Google Calendar API سرویس‌های جدا هستند، اما می‌توانند در یک
+Google Cloud Project فعال شوند و از Google Auth Platform و تجربه اتصال
+هماهنگ استفاده کنند. Shared OAuth به معنی یک Client ID واحد برای همه
+Platformها نیست. نوع OAuth Client باید با Flow واقعی تطبیق داشته باشد.
+
+برای معماری Backend-mediated معمولاً Web Application OAuth Client لازم
+است. Android OAuth Client فقط در صورتی لازم می‌شود که Android خودش
+مستقیماً OAuth را انجام دهد. انتخاب نهایی باید مطابق Flow واقعی و مستندات
+جاری Google باشد.
+
+## 18.2 آنچه مشترک و مستقل است
+
+مشترک: Google Cloud Project، Branding و Consent Screen، Authorized
+Domains، فرآیند مدیریت OAuth، بخش‌هایی از Token Vault و Connection UX،
+سیاست امنیت و Revoke.
+
+مستقل: Gmail API و Calendar API، Scopeهای هر سرویس، Connection/Grant،
+Sync Cursor/History ID، Calendar Sync Token/ETag، Retention، Data
+Processing، Disconnect و Error Handling. اتصال Gmail نباید شرط کارکرد
+Calendar باشد و برعکس.
+
+## 18.3 OAuth Security
+
+-   Authorization Code Flow؛
+-   PKCE؛
+-   State تصادفی، کوتاه‌عمر، یک‌بارمصرف؛
+-   State به User و Session آغازکننده متصل باشد؛
+-   Callback دقیقاً به Redirect URI مجاز محدود باشد؛
+-   جلوگیری از Replay؛
+-   اعتبارسنجی Issuer، Audience، Signature و Token Claims؛
+-   بررسی هویت Google Account و Verified Subject؛
+-   Token Exchange بیرون DB Transaction؛
+-   ذخیره Token با Envelope Encryption؛
+-   Key Version و Nonce/Authentication Tag؛
+-   Refresh Token فقط در صورت دریافت و نیاز ذخیره شود؛
+-   Token خام هرگز در Log/Response/Android قرار نگیرد؛
+-   Revoke و Disconnect باید واقعی و قابل تست باشد؛
+-   Reauthorization پس از Revocation لازم باشد.
+
+Base64 رمزنگاری نیست و به‌تنهایی State امن محسوب نمی‌شود. PKCE Verifier و
+Secret نباید در State قابل خواندن قرار بگیرند. State می‌تواند opaque
+server-side باشد یا با امضای/رمزنگاری معتبر و طراحی ضد Replay محافظت
+شود.
+
+## 18.4 Scope Strategy
+
+Scopeها باید تدریجی و Least-Privilege باشند. Calendar فقط هنگام فعال‌سازی
+Calendar و Gmail فقط هنگام فعال‌سازی Gmail درخواست شود. Gmail Read-only
+در صورت کفایت بر Scopeهای تغییر/ارسال ترجیح دارد. Gmail Send/Modify بدون
+نیاز محصولی درخواست نشود. Calendar Events Read-only برای خواندن و Scope
+مناسب Events برای Write بررسی شود. Scope واقعی باید با Endpointهای
+استفاده‌شده تطبیق داده شود. Scopeهای Restricted/Sensitive و نیازهای
+Verification از Google به‌صورت رسمی بررسی شوند.
+
+## 18.5 محدودیت انتشار Gmail
+
+`gmail.readonly` یک Restricted Scope است. استفاده Production ممکن است
+نیازمند OAuth Verification و در شرایطی Security Assessment باشد، به‌ویژه
+اگر داده از طریق سرور ثالث پردازش شود. این الزام باید با سیاست‌های جاری
+Google و مدل دقیق پردازش بررسی شود. سبز بودن تست‌های Mock/Contract این
+الزامات خارجی را رفع نمی‌کند.
+
+# 19. Gmail Connector و Sync
+
+## 19.1 تصمیم محصولی و مرز پردازش
+
+هدف محصول فعلی، اتصال Gmail برای دریافت و تحلیل ایمیل‌های مجاز و استفاده
+از اطلاعات استخراج‌شده در Message Intelligence و Planner است. معماری مورد
+انتظار فعلی، Gmail Connector در Backend و Gmail Sync متصل به Worker
+مشترک Phase 5 است؛ زیرا پروژه به‌صراحت نیاز به Sync پایدار، قابل Retry و
+قابل بازیابی دارد.
+
+این تصمیم با SMS تفاوت دارد: Gmail با OAuth و Gmail API مجاز از Backend
+دریافت می‌شود؛ SMS خام فقط روی Android پردازش می‌شود. فعال‌سازی Gmail
+server-side برای کاربران واقعی مشروط به تکمیل Google
+Verification/Security Assessment لازم، بررسی حقوقی/Privacy و رضایت صریح
+کاربر است. اگر این الزامات برای انتشار عمومی برآورده نشده باشند، قابلیت
+باید در محیط مجاز/آزمایشی محدود بماند و نباید دور زده شود.
+
+## 19.2 مسئولیت‌ها
+
+اتصال/قطع حساب؛ نگهداری امن Grant و Token؛ دریافت Profile/Account
+Identity؛ Initial Sync؛ Incremental Sync؛ List/Get Messages؛ Thread
+retrieval در صورت نیاز؛ MIME parsing؛ Plain Text/HTML handling؛ Header
+extraction؛ Attachment metadata و دریافت محدود؛ Pagination؛ History API؛
+Checkpoint؛ Retry/Recovery؛ Privacy/Retention؛ اتصال به Message
+Intelligence.
+
+## 19.3 Gmail Sync State Machine
+
+`DISCONNECTED`, `CONNECTED`, `PENDING_INITIAL_SYNC`,
+`INITIAL_SYNC_RUNNING`, `SYNCING`, `PARTIALLY_SYNCED`, `SYNCED`,
+`RETRY_WAIT`, `AUTH_REQUIRED`, `REVOKED`, `ERROR`. نام نهایی باید با
+Enumهای فعلی DB/API هماهنگ شود.
+
+## 19.4 Initial Sync
+
+-   Import Scope باید برای کاربر روشن باشد؛ مثلاً بازه زمانی یا محدودیت
+    حجم.
+-   دریافت کل Mailbox بدون انتخاب و سقف ممنوع.
+-   Pagination کامل شود.
+-   هر صفحه به‌صورت پایدار ثبت شود.
+-   هر Message با Provider ID و User Ownership یکتا باشد.
+-   Parsing و ذخیره‌سازی قابل Retry باشد.
+-   Sync فقط پس از پایان تمام صفحات مجاز `SYNCED` می‌شود.
+-   شکست یک صفحه باید وضعیت Partial/Retry را حفظ کند.
+
+## 19.5 Incremental Sync
+
+-   Gmail History API برای تشخیص تغییرات جدید استفاده شود.
+-   `historyId` آخرین نقطه پایدار ذخیره شود.
+-   Checkpoint فقط پس از Persist موفق تغییرات صفحه/Batch جلو برود.
+-   اگر History ID دیگر معتبر نباشد، مسیر Recovery/Resync محدود اجرا
+    شود.
+-   Full resync بدون سقف و سیاست Retention ممنوع.
+-   حذف/آرشیو/تغییر Label در صورت نیاز محصول باید طبق Scope و Policy مدل
+    شود.
+-   Sync تکراری نباید Message یا Insight تکراری بسازد.
+
+## 19.6 اتصال به Worker
+
+`API Request → Gmail Domain Validation → Outbox Event → Worker Job → Gmail API → Persist Page → Process/Queue Intelligence → Advance Checkpoint`
+
+قواعد: 1. API نباید کل Sync را در Request طولانی اجرا کند. 2. Outbox در
+همان تراکنش ثبت Connection/Sync Request ساخته شود. 3. Job Idempotency
+داشته باشد. 4. Gmail API call خارج DB Transaction باشد. 5. هر Page/Batch
+مرز Persist مشخص داشته باشد. 6. Checkpoint بعد از Persist موفق جلو برود.
+7. Retry و Backoff محدود باشد. 8. Rate Limit Google مدیریت شود. 9. Token
+Expired به Reauth State برسد، نه Retry بی‌نهایت. 10. Partial Failure حفظ
+شود. 11. DLQ و Replay کنترل‌شده باشد. 12. Worker restart باعث از دست رفتن
+Sync نشود. 13. Job تکراری Proposal تکراری تولید نکند. 14. Log شامل متن
+ایمیل یا Token نباشد.
+
+## 19.7 MIME و Attachment
+
+MIME tree به‌صورت امن parse شود؛ HTML به متن امن تبدیل شود و Script اجرا
+نشود؛ Headerها و Encoding درست decode شوند؛ Attachmentها به‌صورت پیش‌فرض
+دانلود نشوند؛ سقف حجم، MIME واقعی و تعداد Attachment محدود شود؛ فایل‌های
+مشکوک وارد Parser sandbox شوند؛ محتوای ایمیل Untrusted است و Prompt
+Injection داخل آن باید خنثی شود.
+
+## 19.8 Gmail Retention
+
+Retention برای Raw Email Content، Header/Metadata، Attachment bytes،
+Derived Message Intelligence، Proposal، Task تأییدشده و Audit Metadata
+مستقل تعریف شود. قطع اتصال Gmail به‌تنهایی به معنی حذف Taskهای تأییدشده
+نیست. کاربر باید گزینه‌های Disconnect، Stop Sync، Delete Imported Email
+Data و Delete Derived Data را جداگانه بفهمد.
+
+# 20. SMS Connector بومی Android
+
+## 20.1 تصمیم قطعی حریم خصوصی
+
+**SMS خام فقط روی دستگاه Android خوانده و پردازش می‌شود. متن خام SMS، OTP
+و محتوای پیامک نباید به Backend، Arvan، Analytics، Crash Reporting یا
+Telemetry ارسال شود.** این قاعده از سطح UI تا Network و Logging
+لازم‌الاجراست.
+
+## 20.2 Scope
+
+در محدوده: Permission/Consent، Import پیام‌های قابل دسترس، Incremental
+Detection، Room Persistence، Local Classification، OTP Detection، Local
+Extraction، Insightهای محلی، Task Candidate محلی، Retention/Deletion،
+Permission Revocation و WorkManager.
+
+خارج از محدوده: ارسال SMS، پاسخ/Forward/حذف پیامک، جایگزینی اپلیکیشن
+پیش‌فرض SMS، خواندن پیام‌های سایر اپ‌ها، Notification scraping،
+Accessibility scraping، دور زدن Android Sandbox، ارسال متن خام SMS به
+Backend و ساخت Agent جدا برای Messenger.
+
+## 20.3 Permission و Google Play
+
+-   ابتدا قابلیت و فایده آن توضیح داده شود.
+-   Consent محصول قبل/همراه با Permission OS اخذ شود.
+-   Permission فقط هنگام نیاز درخواست شود.
+-   رد Permission نباید Chat و سایر قابلیت‌های اصلی را مختل کند.
+-   Revocation تشخیص داده شود.
+-   خاموش‌کردن قابلیت باید دسترسی و پردازش بعدی را متوقف کند.
+-   استفاده از READ_SMS/RECEIVE_SMS و سایر مجوزهای حساس باید با سیاست
+    جاری Android و Google Play بررسی شود.
+-   اگر مجوز برای نوع اپلیکیشن/انتشار مجاز نیست، قابلیت نباید با راه‌های
+    دورزننده اجرا شود. مسیر مجاز جایگزین مانند انتخاب/Share دستی یا
+    واردکردن کاربرمحور طراحی شود.
+-   هیچ وعده‌ای درباره دسترسی نامحدود به همه پیام‌ها داده نشود.
+
+## 20.4 اجزای Android
+
+SmsCapabilityManager، SmsPermissionGateway، SmsConsentRepository،
+SmsSourceReader، SmsLocalRepository، SmsNormalizer، OtpDetector،
+LocalMessageClassifier، LocalEventExtractor، LocalInsightRepository،
+SmsRetentionWorker، SmsProcessingWorker و SyncEligibilityPolicy. نام
+Package/Gradle Module باید پس از ممیزی ساختار واقعی انتخاب شود.
+
+## 20.5 Import و Incremental Detection
+
+Initial Import محدود و قابل لغو باشد؛ Pagination/Batch لازم است؛ شناسه
+Provider و Timestamp برای Deduplication استفاده شود؛ شماره تلفن در حد
+نیاز Minimize یا Pseudonymize شود؛ پیام جدید بدون خواندن مجدد کل Inbox
+شناسایی شود، در محدوده API مجاز؛ پردازش طولانی با WorkManager و
+Constraints مناسب انجام شود؛ زمان دقیق اجرای WorkManager تضمین‌شده نیست؛
+Room Transaction برای ذخیره رکورد و وضعیت پردازش استفاده شود.
+
+## 20.6 Room Data Model
+
+مدل محلی باید Message Source Metadata، Local Message Content در صورت
+نگهداری مجاز، Processing Job، OTP Classification، Derived Insight،
+Consent/Capability State، Retention Metadata، Deduplication Key،
+Processing Version و Local Proposal Candidate را پوشش دهد؛ نام نهایی با
+Schema موجود هماهنگ شود. داده محلی SMS باید از جدول‌های Backend جدا
+بماند. هیچ Migration نباید SMS Raw Content را به Server Database اضافه
+کند.
+
+## 20.7 OTP Exclusion
+
+OTP Detection باید قبل از Message Intelligence و Sync Eligibility اجرا
+شود. OTP، Verification Code، Login Code، Authentication Code، پیام‌های
+بازیابی حساب و سایر پیام‌های حساس طبق Policy از پردازش قابل Sync خارج
+می‌شوند. اگر Classifier مطمئن نیست، رفتار امن‌تر انتخاب می‌شود: عدم ارسال
+Derived Data و نگهداری محلی یا حذف طبق Policy. OTP نباید وارد Memory،
+Research، Proposal Backend یا Prompt ارسالی به Provider خارجی شود.
+
+## 20.8 Local Processing و مدل AI
+
+پردازش اولیه تا حد امکان محلی و deterministic باشد. مدل محلی در صورت
+استفاده محدودیت CPU/RAM/Battery را رعایت کند. متن SMS به Arvan یا
+Provider خارجی ارسال نمی‌شود. اگر مدل محلی در دسترس نبود، سیستم رفتار
+کنترل‌شده داشته باشد؛ Cloud fallback بی‌صدا ممنوع. قواعد استخراج Versioned
+و قابل تست باشند. Message body به‌عنوان Untrusted Data تلقی شود.
+
+## 20.9 Derived Data
+
+در صورت رضایت جداگانه و روشن کاربر، فقط اطلاعات ساختاریافته حداقلی و
+غیرحاوی متن خام می‌تواند برای Sync ارسال شود؛ برای مثال نوع رخداد، زمان،
+مبلغ/مقدار فقط در صورت نیاز و مجاز بودن، Confidence، شناسه منبع
+Pseudonymous، Version استخراج و Deduplication Key. شماره تلفن، نام
+مخاطب، متن کامل، OTP و بخش‌های غیرضروری ارسال نمی‌شوند.
+
+## 20.10 Revocation و Deletion
+
+لغو Permission، پردازش جدید را متوقف می‌کند؛ لغو Consent، ارسال Derived
+Data را متوقف می‌کند؛ حذف محلی باید رکوردهای محلی و Cacheهای مرتبط را پاک
+کند؛ داده Derived که قبلاً با رضایت ارسال شده تابع درخواست حذف و سیاست
+Backend است؛ حذف SMS Raw نباید Task تأییدشده کاربر را ناخواسته حذف کند؛
+Retention و Purge مستقل و قابل ممیزی باشد.
+
+# 21. Message Intelligence مشترک
+
+## 21.1 جایگاه
+
+Message Intelligence یک Domain/Capability مشترک برای نرمال‌سازی و تحلیل
+اطلاعات پیام است؛ Agent مستقل نیست. ورودی‌ها Gmail Connector در Backend و
+SMS Connector در Android، فقط پس از حذف/فیلتر OTP و با داده مجاز هستند.
+
+## 21.2 دو مسیر پردازش
+
+**Gmail:**
+`Gmail API → Gmail Sync → Secure Email Content Handling → Normalization → Message Intelligence → Candidate`
+
+**SMS:**
+`Android SMS Provider → Permission/Consent → Local Room → OTP Filter → Local Normalization/Extraction → Local Candidate`
+
+فقط Derived Data مجاز SMS می‌تواند در صورت Consent مستقل به Backend منتقل
+شود. SMS Raw هرگز وارد Backend Message Intelligence نمی‌شود.
+
+## 21.3 Pipeline مشترک
+
+`Source Adapter → Normalized Event Contract → Classification → Extraction → Confidence → Sensitivity → Deduplication → Candidate`
+
+این Pipeline مفهومی مشترک است، اما محل اجرا و داده ورودی دو منبع الزاماً
+یکسان نیست.
+
+## 21.4 Normalized Event
+
+مدل نرمال‌شده می‌تواند source_type، source_reference، event_type، subject،
+extracted_fields، event_time، event_timezone، received_at، confidence،
+sensitivity، consent_context، extraction_version، processing_status و
+deduplication_key داشته باشد. محتوای خام SMS نباید در مدل Backend وجود
+داشته باشد.
+
+## 21.5 دسته‌های رویداد
+
+Task Candidate، Appointment، Payment Reminder، Delivery Notification،
+Reservation، Meeting، Deadline، Travel Information، Personal Event و
+General Information. این دسته‌ها قابل توسعه‌اند و باید Versioned باشند.
+
+## 21.6 Confidence و Sensitivity
+
+Confidence بالا مجوز اجرای عملیات نیست؛ فقط کیفیت استخراج را نشان می‌دهد.
+Confidence بالا Proposal کامل‌تر، متوسط Proposal همراه هشدار/بررسی و
+پایین عدم Proposal خودکار یا Clarification ایجاد می‌کند. Sensitivity
+مستقل از Confidence است. داده حساس حتی با Confidence بالا نیازمند Policy
+و Consent مناسب است.
+
+## 21.7 Deduplication
+
+کلید Deduplication باید منبع، شناسه پیام یا Hash مجاز، User و نوع رخداد
+را لحاظ کند. کلید نباید شامل داده خام حساس در Log باشد. پیام تغییرکرده
+باید به‌صورت Version یا Update کنترل‌شده مدیریت شود، نه اینکه رویداد کاملاً
+جدید و تکراری بسازد.
+
+## 21.8 Prompt Injection
+
+متن ایمیل/SMS دستور سیستم نیست. محتوای پیام نمی‌تواند Permission، Policy
+یا Confirmation را تغییر دهد. استخراج فقط به Schema مشخص محدود است. Tool
+Call باید مستقل از محتوای پیام و تحت Policy ارزیابی شود. متن مخرب داخل
+پیام به‌عنوان Data بی‌اعتماد تلقی شود.
+
+# 22. اتصال Message Intelligence به Planner
+
+جریان نهایی:
+`Authorized Source → Message Intelligence → Task Candidate → Planner Proposal → User Review/Edit → Approval → Task/Reminder`.
+
+الزامات: Source Reference در حد مجاز قابل ردیابی باشد؛ کاربر عنوان،
+زمان، توضیح و Reminder را ویرایش کند؛ متن حساس منبع به‌صورت پیش‌فرض در
+Task کپی نشود؛ Proposal تکراری ساخته نشود؛ رد Proposal ثبت شود؛ Approval
+Idempotent باشد؛ Task/Reminder در تراکنش کنترل‌شده ساخته شوند؛ حذف Source
+Raw باعث حذف Task تأییدشده نشود؛ منبع Proposal در حد مجاز قابل مشاهده
+باشد؛ Source Type ایمیل و SMS مشخص باشد.
+
+مسیر مستقیم `Message → Task INSERT` ممنوع است. تنها مسیر معتبر:
+`Message → Candidate → Proposal → Approval → Task`.
+
+# 23. Memory و Learning Memory
+
+Memory برای نگهداری زمینه مفید و پایدار کاربر است، نه ذخیره تمام مکالمات
+یا تمام داده‌های دریافتی.
+
+انواع: Explicit Memory، Inferred Memory، Correction، Rejection و
+Superseded.
+
+هر Memory باید Source/Provenance، Confidence، Sensitivity و وضعیت تأیید
+داشته باشد. کاربر بتواند مشاهده، اصلاح و حذف کند. استنباط به‌عنوان حقیقت
+قطعی نمایش داده نشود. داده حساس بدون ضرورت و Consent ذخیره نشود. Memory
+Manager تنها مسیر دسترسی Domainها باشد و Retrieval حتماً User-scoped
+باشد. Prompt Injection از منبع خارجی نباید Memory را بدون Policy تغییر
+دهد.
+
+هر Worker یادگیری دوره‌ای باید از Job مشترک استفاده کند، ورودی‌های مجاز را
+بخواند، داده خام غیرضروری را وارد حافظه نکند، پیشنهاد Memory را با
+Confidence بسازد، در موارد لازم Approval بخواهد، نتیجه و خطا را پایدار
+ثبت کند و Idempotent باشد.
+
+# 24. Scanner
+
+Scanner ماژول Native Android است و از APIهای مجاز Android استفاده می‌کند.
+
+محدوده: App Inventory در محدوده Package Visibility؛ Permission Inventory
+در محدوده قابل دسترس؛ Usage Stats فقط با مجوز لازم؛ File Metadata از
+MediaStore/SAF؛ Device Information در محدوده API؛ Findings قابل توضیح.
+
+محدودیت‌ها: ادعای دسترسی کامل به همه فایل‌ها یا اپ‌ها ممنوع؛ داده غیرقابل
+دسترس نباید به‌عنوان صفر یا سالم گزارش شود؛ API مخفی ممنوع؛ Scanner
+آنتی‌ویروس کامل نیست؛ حذف فایل/اپ فقط با مسیر رسمی OS و تأیید مناسب؛
+Finding دارای Source و Confidence باشد.
+
+Scanner قبلاً پیاده‌سازی و اصلاح شده است. هر توسعه جدید باید از Room،
+Collector، Repository، Navigation و UI موجود استفاده کند. ساخت
+Inventory/Collector موازی ممنوع.
+
+# 25. Object Storage و فایل‌ها
+
+PostgreSQL برای Metadata، Ownership، Quota/Limit، Reservation و Object
+State است؛ S3-compatible Object Storage برای Bytes؛ API برای
+Authorization؛ Worker برای Cleanup/Reconciliation/Processing.
+
+Bucket خصوصی، Object Key غیرقابل حدس، User Ownership، MIME واقعی و Magic
+Bytes، سقف حجم و نرخ، Malware/Parser Isolation در صورت نیاز، URL امضاشده
+کوتاه‌عمر یا Authenticated Streaming و عدم نمایش مسیر داخلی لازم است.
+
+Upload Lifecycle:
+`REQUEST → AUTHORIZATION → RESERVATION → UPLOAD → VERIFY → COMMIT → AVAILABLE`.
+در شکست: `FAILED → RELEASE/RECONCILE RESERVATION`. تمام Transitionها
+Idempotent باشند.
+
+Physical capacity به‌صورت مرکزی تأمین می‌شود؛ کاربر تازه مصرف صفر دارد؛
+ظرفیت فیزیکی به‌ازای هر کاربر Preallocate نمی‌شود؛ Logical Limit از
+Physical Capacity جداست؛ Reconciliation مصرف DB و Object Storage لازم
+است؛ Object Orphan و Reservation منقضی‌شده پاک‌سازی شوند.
+
+# 26. Privacy، Consent، Retention و Deletion
+
+## 26.1 Consent با Permission متفاوت است
+
+Android Permission اجازه فنی OS است. Consent هم‌سفر اجازه محصولی برای هدف
+مشخص پردازش/Sync است. داشتن Permission به‌تنهایی رضایت برای تحلیل AI یا
+ارسال داده استخراج‌شده نیست.
+
+## 26.2 Consent Record
+
+Consent باید capability/source، purpose، policy/version، granted_at،
+revoked_at، scope، platform permission status، data transfer permission
+و status را ثبت کند. Consent قابل لغو است و لغو آن رفتار آتی را متوقف
+می‌کند.
+
+## 26.3 Retention Matrix
+
+  -----------------------------------------------------------------------
+  داده                    محل                     سیاست
+  ----------------------- ----------------------- -----------------------
+  SMS Raw                 Android فقط             Local policy؛ هرگز
+                                                  Upload نمی‌شود
+
+  SMS Derived             Android و در صورت       Retention مستقل و قابل
+                          Consent، Backend        حذف
+
+  OTP                     Android فقط در صورت     خارج از Message
+                          نیاز پردازش             Intelligence و Sync
+
+  Gmail Raw               Backend در مسیر مجاز    Retention صریح و
+                                                  حداقل‌سازی
+
+  Gmail Metadata          Backend                 مستقل از Raw Content
+
+  Gmail Derived           Backend                 مستقل و قابل حذف
+
+  Proposal                Backend                 تا تعیین
+                                                  تکلیف/Retention محصول
+
+  Approved Task           Planner                 مستقل از Source Raw
+
+  Memory                  Memory Domain           قابل مشاهده/اصلاح/حذف
+
+  Calendar Token          Token Vault             رمزنگاری‌شده؛ حذف هنگام
+                                                  Revoke
+
+  Calendar Event Mapping  Calendar                تابع Sync/Retention
+
+  Research Source         Research                نسخه‌دار و محدود به
+                                                  Retention
+
+  Audit                   Backend                 Metadata حداقلی؛ بدون
+                                                  متن خام
+
+  Logs                    Backend                 Redacted و دوره محدود
+
+  Object Bytes            Object Storage          تابع مالکیت و Deletion
+  -----------------------------------------------------------------------
+
+مدت‌های عددی Retention که تصمیم رسمی ندارند نباید حدس زده یا hard-code
+شوند.
+
+## 26.4 Retention رویداد
+
+تصمیم canonical قبلی درباره پیام منبع دارای تاریخ رویداد حفظ می‌شود، با
+این اصلاح که نوع منبع و محل ذخیره‌سازی رعایت شود: - اگر پیام به رویداد
+تاریخ‌دار معتبر اشاره کند، Raw Source طبق سیاست همان Connector تا موعد
+مربوط نگهداری می‌شود. - پس از موعد، Purge باید از Worker پایدار و با
+Version Check انجام شود. - Task و Reminder تأییدشده چرخه عمر مستقل
+دارند. - اگر تاریخ رویداد معتبر نیست، موعد حذف خودکار نباید جعل شود؛
+سیاست عمومی همان منبع اعمال می‌شود. - تغییر تاریخ رویداد باید Retention
+Due Date را به‌صورت تراکنشی به‌روزرسانی کند. - لغو رویداد باید طبق Policy
+جداگانه بررسی شود.
+
+برای SMS، این چرخه فقط روی Android اعمال می‌شود و داده خام به سرور
+نمی‌رود.
+
+## 26.5 Deletion
+
+حذف حساب یا منبع باید DB records، Object Storage، Local Room، Derived
+Data، Cache، Sync Cursor/Checkpoint، Pending Jobs، DLQ، Search Index در
+آینده، Token Vault، Tombstones و Backup deletion ledger را بررسی کند.
+
+حذف منطقی به‌تنهایی برای ادعای حذف کامل کافی نیست. Backup ممکن است تا
+پایان چرخه Retention نسخه‌ای داشته باشد؛ پس از Restore باید Deletion
+Ledger دوباره اعمال شود.
+
+## 26.6 Logging
+
+هرگز متن خام SMS، OTP، متن کامل ایمیل، Access/Refresh Token، OAuth Code،
+API Key، Confirmation Token، فایل خصوصی یا Prompt حاوی داده حساس ثبت
+نشود. Log مجاز باید correlation ID، job_id، run_id، error code و
+metadata حداقلی داشته باشد.
+
+# 27. Search & Research Engine
+
+## 27.1 جایگاه
+
+Search & Research یک Domain تخصصی متصل به Central Agent است؛ Agent مستقل
+نیست. Central Agent تشخیص می‌دهد چه زمانی Search/Research لازم است و از
+طریق Research Tools درخواست را ارسال می‌کند.
+
+## 27.2 قابلیت‌ها
+
+Search Provider Gateway، Multi-source Search، URL Canonicalization،
+Fetcher، Parser، Content Normalization، Language Normalization، Source
+Evaluation، Ranking/Reranking، Evidence Extraction، Claim Generation،
+Citation Verification، Deduplication، Research Job Management، Report
+Generation و Cost/Budget Control.
+
+## 27.3 مراحل Research
+
+`User Query → Central Agent → Research Job → Query Planning → Search Providers → Candidate URLs → Safe Fetch → Parse → Normalize → Evidence/Claims → Rank/Rerank → Citation Verification → Report`
+
+## 27.4 Search Modes
+
+Quick Search، Deep Research، Domain-restricted Search، Comparative
+Research و Follow-up Research. Modeها باید در API نسخه‌دار و محدودیت‌دار
+باشند.
+
+## 27.5 Read-only Web Policy
+
+مجاز: GET/HEAD در محدوده Fetcher امن، دریافت صفحات عمومی، استخراج متن و
+Metadata، ساخت Citation و بررسی منابع عمومی.
+
+ممنوع: Login با حساب کاربر، استفاده از Cookie/Password شخصی، ارسال فرم،
+خرید/پرداخت، ثبت سفارش، تغییر پروفایل/داده سایت، دور زدن
+CAPTCHA/Paywall/Access Control و اجرای JavaScript دلخواه استخراج‌شده از
+صفحه در محیط حساس.
+
+Read-only باید در لایه HTTP، Tool، Fetcher و Egress Policy enforce شود؛
+Prompt به‌تنهایی کنترل امنیتی نیست.
+
+## 27.6 SSRF و Network Safety
+
+فقط HTTP/HTTPS؛ رد schemeهای دیگر؛ اعتبارسنجی URL و hostname؛ DNS
+resolution و کنترل IP؛ مسدودسازی Loopback، Private، Link-local،
+Multicast، Reserved و Cloud Metadata؛ اعتبارسنجی مجدد Redirect؛ محدودیت
+تعداد Redirect؛ جلوگیری از DNS Rebinding؛ محدودیت Connect/Read/Total
+Timeout؛ محدودیت Response Bytes؛ محدودیت تعداد صفحه و Crawl Depth؛
+Egress Policy؛ عدم دسترسی به localhost، DB، Redis و پنل داخلی؛ Sandbox
+برای Parser و فایل‌های دانلودی.
+
+## 27.7 Prompt Injection
+
+تمام محتوای وب، PDF، Search Snippet، HTML و Metadata داده Untrusted است.
+محتوای وب نمی‌تواند System/Developer Instruction را تغییر دهد، Tool جدید
+بسازد، Policy/Permission را تغییر دهد یا Secret/داده خصوصی درخواست کند.
+محتوای خارجی از Prompt و Context معتبر جدا نگهداری شود؛ فقط Extraction
+ساختاریافته وارد مرحله بعد شود؛ Source و Content Hash ثبت شوند.
+
+## 27.8 Evidence و Citation
+
+Claim مهم باید به Evidence متصل باشد؛ Evidence به Source Version و
+Passage/Locator واقعی وصل شود؛ نوع رابطه حداقل
+supports/contradicts/contextual باشد؛ Citation شامل عنوان، Hostname،
+زمان مشاهده و Locator باشد؛ Citation Verifier شاهد را بررسی کند؛ مدل
+به‌تنهایی Proof نیست؛ ادعای بدون شاهد حذف یا با عدم قطعیت بیان شود؛ منابع
+متناقض آشکار شوند؛ محتوای متغیر `observed_at` و Freshness Label داشته
+باشد.
+
+## 27.9 Data Model
+
+پیش از ساخت جدول، Job/Event و Usage عمومی موجود بررسی شود. جدول‌های
+مفهومی احتمالی: research_jobs، research_job_steps، research_job_events،
+research_queries، research_search_results، research_sources،
+research_source_versions، research_passages، research_claims،
+research_evidence، research_citations، research_reports،
+research_provider_usage و research_evaluations.
+
+این فهرست مفهومی است؛ ایجاد همه جدول‌ها الزامی نیست. اگر جدول عمومی
+Job/Event در Phase 5 وجود دارد، Research باید از همان استفاده کند یا
+Extension مستند بسازد، نه زیرساخت موازی.
+
+## 27.10 Provider Selection
+
+هیچ Search Provider صرفاً به دلیل شهرت قطعی انتخاب نمی‌شود. Benchmark باید
+فارسی و انگلیسی، املای متفاوت و نیم‌فاصله، پرس‌وجوی ترکیبی، منابع رسمی،
+صفحات محصول، تازگی، Domain Restriction، URL Accuracy، Latency، 429/5xx،
+هزینه واقعی و شرایط استفاده/مجوز ذخیره محتوا را پوشش دهد. Tavily، Brave،
+Exa، Perplexity Search API و SearXNG فقط نامزدهای قابل ارزیابی‌اند تا
+وقتی Benchmark و تصمیم ثبت نشده باشد.
+
+## 27.11 Persian Retrieval
+
+نرمال‌سازی ی/ي و ک/ك؛ مدیریت نیم‌فاصله؛ نرمال‌سازی اعداد فارسی/عربی/لاتین
+برای Retrieval؛ حفظ Original Query؛ حفظ نام برند/مدل لاتین؛
+Synonym/Spell Correction با کنترل Intent؛ پشتیبانی از Query ترکیبی
+فارسی/انگلیسی.
+
+## 27.12 Cost Control
+
+سقف تعداد Query، Fetch، صفحات، زمان، Token، هزینه، Quota کاربر و
+Provider؛ توقف Deep Research قبل از عبور از Budget؛ ثبت Usage واقعی. هیچ
+قیمت یا بودجه‌ای بدون تعرفه رسمی و اندازه‌گیری واقعی به‌عنوان عدد قطعی ثبت
+نمی‌شود.
+
+# 28. API، OpenAPI و SSE
+
+`OPENAPI.yaml` قرارداد رسمی HTTP API است. مسیرها و Schemaهای این سند
+Master نباید با OpenAPI ناسازگار شوند. این سند مسیرهای جدید را بدون
+بررسی قرارداد موجود به‌عنوان مسیر قطعی معرفی نمی‌کند.
+
+قواعد API: Versioning، Authenticated Principal، User Ownership از Token،
+Request/Response Schema، Error Envelope پایدار، Pagination،
+Idempotency-Key، Rate Limit، Timeout، Correlation ID، Redaction،
+Backward Compatibility و Contract Tests.
+
+هر SSE Event در صورت نیاز شامل event_id، run_id/job_id، sequence_no،
+event_type، created_at، payload_version و payload حداقلی است. Event
+ابتدا Persist و سپس Publish شود؛ Last-Event-ID و Replay پشتیبانی شود؛
+Heartbeat داشته باشد؛ Replay Gap مشخص باشد؛ Reconnect نباید Run/Job جدید
+بسازد؛ Prompt داخلی، Token، Stack Trace و داده خصوصی غیرضروری در Event
+نباشد.
+
+Error حداقل شامل `code`، `safe_message`، `retryable`، `correlation_id` و
+در صورت نیاز `field_errors` باشد. Stack Trace فقط در Log امن داخلی، با
+Redaction.
+
+# 29. UI، UX و Design System
+
+رابط اصلی Native Android با Jetpack Compose است. تجربه شامل Chat به‌عنوان
+نقطه ورود اصلی؛ Planner و Calendar با Navigation روشن؛ اتصال
+Gmail/Google در Settings/Integrations؛ SMS Consent و وضعیت Permission در
+بخش Messenger/Settings؛ Proposal و Approval در تجربه واحد؛ وضعیت Sync و
+خطای قابل فهم؛ Memory قابل مشاهده و کنترل؛ Research Report با Citation.
+
+Design System فعلی پروژه حفظ شود. رنگ‌ها و Typography باید از Theme/Token
+مرکزی بیایند. Feature نباید رنگ/Spacing موازی تعریف کند. زبان فارسی،
+RTL، Vazirmatn و تم تیره از ترجیحات طراحی فعلی پروژه‌اند.
+
+برای هر صفحه حالات Loading، Empty، Error، Offline، Permission Denied،
+Consent Revoked، Authentication Required، Partial Sync، Retry و Success
+لازم است.
+
+# 30. امنیت، تهدیدها و Hardening
+
+## 30.1 Security Domains
+
+Android: Keystore، Permission Gateway، Consent، Local Storage
+Protection، Network Security، Token Vault و Local Data Deletion.
+
+Backend: Authentication، Authorization، Tenant Isolation، Token
+Encryption، Secret Management، Rate Limiting، Audit، Input Validation،
+Secure Worker Identity و Egress Controls.
+
+AI: Prompt Injection Defense، Tool Allowlist، Schema Validation،
+Confirmation Enforcement، Data Minimization و Output Validation.
+
+## 30.2 Threat Model حداقلی
+
+Token Theft، Refresh Token Replay، OAuth CSRF، OAuth State Replay،
+Account Linking Attack، Cross-tenant Access، IDOR، SSRF، Prompt
+Injection، Malicious Email Attachment، Malicious SMS Content، Worker
+Duplicate Execution، Lease Expiry Race، Object Key Guessing، Quota Race،
+Unauthorized Calendar Write، Data Leakage through Logs و Backup Restore
+of Deleted Data.
+
+## 30.3 Token/Session Hardening
+
+Foundation فعلی Identity/Session حفظ شود. Hardening نهایی در مرحله
+Production Hardening با Threat Model کامل ارزیابی شود. تعویق Hardening
+نهایی به معنی مجاز بودن رفتار ناامن فعلی نیست. هر قابلیت جدید باید از
+Token Handling امن موجود استفاده کند و Secret جدید را در Client قرار
+ندهد.
+
+## 30.4 Rate Limits و Abuse
+
+Login/Refresh، OAuth Start/Callback، Gmail Sync، Research Jobs، Upload،
+Tool Calls، Proposal Approval و Quotaهای Per-user و Global باید محدود
+شوند.
+
+# 31. Observability و عملیات
+
+Logs ساختاریافته و Redacted؛ شامل Correlation ID، Run/Job ID، Domain،
+Error Code و زمان.
+
+Metrics: API latency/error، Agent Run duration، Tool success/failure،
+Worker queue wait، Job retry/lease expiry، Gmail Sync progress/failure،
+Calendar Sync conflict، Storage bytes/reservations، Memory operations،
+Research latency/cost/citation coverage و Android sync failure در حد
+Telemetry مجاز.
+
+Trace بین API، Central Agent، Domain Service، Provider، Outbox و Worker
+برقرار باشد.
+
+Health شامل Liveness، Readiness، DB connectivity، Redis connectivity،
+Worker heartbeat، Scheduler heartbeat، Object Storage health و Provider
+availability است. Health Check نباید Secret یا اطلاعات حساس را
+بازگرداند.
+
+# 32. استقرار و محیط‌ها
+
+محیط‌ها: Local Development، CI، Staging و Production. Credentialها و
+داده‌ها بین محیط‌ها جدا هستند.
+
+اجزای عملیاتی: API Process، Worker Process، Scheduler Process،
+PostgreSQL، Redis، S3-compatible Storage، Secret Store و
+Monitoring/Logging. API و Worker می‌توانند از یک Image با Command مجزا
+استفاده کنند؛ اما Process و Health مستقل دارند.
+
+Production Requirements: TLS، Private Networking، Secret Injection، DB
+Backup، Restore Test، Redis Persistence/Recovery در حد نیاز Broker،
+Object Storage Versioning/Backup یا سیاست جایگزین، Migration Runbook،
+Rollback/Forward Strategy، Resource Limits، Alerting و RPO/RTO مصوب. CI
+سبز معادل Deployment موفق نیست.
+
+# 33. تست، CI و معیارهای پذیرش
+
+## 33.1 Test Pyramid
+
+1.  Unit Tests؛
+2.  Contract Tests؛
+3.  Integration Tests با زیرساخت واقعی/ایزوله؛
+4.  End-to-End Tests؛
+5.  Device/Permission Tests؛
+6.  External Provider Tests در محیط مجاز.
+
+## 33.2 Required CI Gates
+
+گیت‌های فعلی که در Run موفق Phase 6 نمایش داده شده‌اند: - Backend Unit
+Tests؛ - Backend Contract Tests؛ - Backend PostgreSQL 18 Integration؛ -
+Migrations + Schema Parity؛ - Background Worker Integration
+(PostgreSQL + Redis)؛ - Memory Integration؛ - Real S3/Silo + PostgreSQL
+Storage Integration؛ - OpenAPI Structural + Route Drift Validation؛ -
+Android Compile (all modules)؛ - Android Unit Tests (all modules)؛ -
+Required CI Gate.
+
+این فهرست باید با Workflow واقعی مخزن تطبیق داده شود؛ حذف/تضعیف Gate فقط
+با تصمیم ثبت‌شده مجاز است.
+
+## 33.3 Gmail Tests
+
+OAuth State tampering، State replay، PKCE mismatch، Session/User
+mismatch، Google subject validation، Token encryption، Refresh، Revoke،
+MIME parsing، Pagination، History checkpoint، Expired History recovery،
+Partial failure، Worker retry، DLQ، Idempotency، Multi-user isolation و
+No token/content logs.
+
+## 33.4 SMS Tests
+
+Permission granted/denied/revoked، Consent granted/revoked، Initial
+import bounded، Incremental detection، Room migration، Deduplication،
+OTP exclusion، Sensitive message exclusion، Local-only raw content، No
+network upload proof، WorkManager retry، Device restart recovery،
+Deletion، Retention، Battery/large Inbox behavior و Android policy
+compatibility review.
+
+## 33.5 Message Intelligence Tests
+
+Classification، Extraction Schema، Confidence، Sensitivity، Source
+provenance، Deduplication، Prompt Injection، Gmail/SMS adapter
+separation، SMS raw never enters Backend و Proposal generation/Approval
+idempotency.
+
+## 33.6 Calendar Tests
+
+OAuth، Read، Write disabled by default، Explicit Write Enable، Token
+Refresh، Revoke، Calendar Selection، ETag Conflict، Incremental Sync،
+Duplicate prevention، Timezone/DST و Multi-user isolation.
+
+## 33.7 Search Tests
+
+Provider contract، Persian normalization، Domain restriction، SSRF،
+Redirect validation، DNS rebinding defense، Prompt Injection، Parser
+limits، Citation support، Contradiction، Worker recovery، Budget
+enforcement و Cross-tenant isolation.
+
+## 33.8 Definition of Test Success
+
+Testها واقعاً اجرا شده باشند؛ Environment و Version ثبت شده باشد؛ Skipها
+توجیه و محدود باشند؛ Integration واقعی با Mock جایگزین نشود؛ Failureهای
+قبلی حذف نشوند مگر علت و جایگزین تست ثبت شود؛ CI روی Commit مورد ادعا
+سبز باشد؛ External Verification جدا گزارش شود.
+
+# 34. وضعیت واقعی پروژه
+
+## 34.1 آخرین وضعیت مبنا
+
+آخرین شواهد CI ارائه‌شده توسط مالک پروژه: - Workflow:
+`Phase 6 Final CI Recovery #20` - Branch: `main` - Commit: `71eb5b2` -
+Status: Success - تمام Jobهای نمایش‌داده‌شده سبز، از جمله Required CI
+Gate.
+
+گزارش Phase 6 محلی نیز موارد زیر را ثبت کرده است: - Backend unit +
+contract: 169 passed؛ - Integration: 46 passed و یک Skip مشروط به نبود
+Redis Test URL؛ - Worker Integration با Redis: 7 passed؛ - OpenAPI
+Drift: 69 paths / 82 operations در زمان گزارش؛ - Alembic Fresh DB:
+`0010_gmail_integration` به‌عنوان Head در زمان گزارش؛ - PostgreSQL: 43
+جدول شامل 36 Canonical + 5 Phase 5 + 2 Phase 6؛ - `alembic check` بدون
+Drift؛ - `git diff --check` پاک؛ - Android Compile و Android Unit Tests
+در CI سبز.
+
+این شواهد باید در هر ممیزی بعدی با HEAD واقعی مخزن و Run جدید تطبیق داده
+شوند.
+
+## 34.2 ماتریس وضعیت
+
+  ---------------------------------------------------------------------------------------
+  حوزه                         وضعیت ثبت‌شده            معنی دقیق
+  ---------------------------- ----------------------- ----------------------------------
+  Backend Foundation           CI Verified             زیرساخت و تست‌های تعریف‌شده موفق
+
+  Identity/Session             Implemented / CI        پیاده‌سازی پایه موجود؛ Hardening
+                               Verified                نهایی جداست
+
+  Central Agent                Implemented / CI        یک Composition Root و Agent مرکزی
+                               Verified                
+
+  Arvan Provider               Implemented             مسیر Backend؛ قابلیت‌های واقعی مدل
+                                                       تابع تست Provider
+
+  Chat Android                 Implemented / CI        مسیر مکالمه موجود
+                               Verified                
+
+  Planner                      Implemented / CI        Task/Proposal/Reminder و
+                               Verified                Recurrence موجود؛ یکپارچگی محصولی
+                                                       ادامه دارد
+
+  Scanner                      Implemented / CI        قابلیت موجود؛ محدودیت‌های Android
+                               Verified                پابرجاست
+
+  Memory                       Implemented / CI        CRUD/Lifecycle پایه؛ Learning کامل
+                               Verified                محصولی نیازمند ارزیابی
+
+  Object Storage               Integration Verified    تست واقعی S3/Silo گزارش شده؛
+                                                       Production Deployment جداست
+
+  Worker Infrastructure        Integration Verified    PostgreSQL/Redis و Worker تست شده؛
+                                                       استقرار Production جداست
+
+  Google Calendar              Implemented / CI        کد و مسیرهای موجود؛ اتصال زنده
+                               Verified                Google هنوز اثبات نشده
+
+  Gmail Backend                Partially Implemented / مدل/مهاجرت/Endpoint و تست‌های پایه
+                               CI Verified             گزارش شده؛ Worker Sync کامل باید
+                                                       اثبات شود
+
+  Gmail Live OAuth             Blocked / Not Yet       نیازمند Google Cloud
+                               Verified                Credentials/Consent/Verification و
+                                                       تست حساب واقعی
+
+  SMS Connector                NOT STARTED یا در حد    طبق ممیزی گزارش‌شده،
+                               طراحی                   Permission/Reader/Parser/Upload
+                                                       Path وجود نداشت
+
+  Message Intelligence         DESIGNED / NOT COMPLETE Pipeline مشترک و اتصال کامل هنوز
+                                                       باید ساخته و تست شود
+
+  Proposal from Messages       NOT COMPLETE            مسیر Candidate → Proposal →
+                                                       Approval باید کامل شود
+
+  Privacy/Retention/Deletion   PARTIAL                 باید End-to-End و در
+  for Messaging                                        Android/Backend تکمیل شود
+
+  Search & Research            DESIGNED / NOT          آماده ورود به مرحله اجرایی پس از
+                               IMPLEMENTED             Gateها
+
+  Production Hardening         NOT COMPLETE            نیازمند Threat Model،
+                                                       Backup/Restore، Load و Release
+                                                       Review
+  ---------------------------------------------------------------------------------------
+
+## 34.3 حکم وضعیت
+
+**Phase 6 CI VERIFIED --- Product Integration Still Incomplete.** این
+عبارت عمداً دقیق‌تر از «Phase 6 Complete» است. فاز فقط زمانی کامل می‌شود که
+تمام الزامات Gmail Worker، SMS، Message Intelligence، Proposal، Privacy
+و تست‌های واقعی پذیرش عبور کنند.
+
+# 35. نقشه راه اجرایی از وضعیت فعلی
+
+## 35.1 اصل ترتیب
+
+1.  تثبیت این سند و قراردادها؛
+2.  تکمیل بخش باقی‌مانده Phase 6 در کد؛
+3.  تنظیم Google Cloud Project و دریافت/ثبت Credentialها؛
+4.  اتصال زنده Gmail و Calendar؛
+5.  تست واقعی SMS و کل جریان Message Intelligence؛
+6.  بستن رسمی Phase 6؛
+7.  شروع Search & Research Engine؛
+8.  توسعه Life Planning و ماژول‌های بعدی؛
+9.  Production Hardening و عرضه آزمایشی.
+
+هیچ قابلیت موجودی از صفر بازنویسی نمی‌شود.
+
+## 35.2 Phase 6A --- Gmail Durable Sync Completion
+
+هدف: Gmail Sync به Worker مشترک Phase 5 متصل و قابل بازیابی شود.
+
+کارها: ممیزی Gmail Service و Endpointهای فعلی؛ Outbox Integration؛ Job
+Handler؛ Initial Sync؛ Pagination؛ MIME parsing؛ Incremental History
+API؛ Durable Checkpoint؛ Expired History Recovery؛ Retry/Backoff؛
+Partial Failure؛ DLQ/Replay؛ Idempotency؛ Multi-user isolation؛
+Privacy/Retention؛ Tests و Docs.
+
+خروجی: Sync API سریع و Job-based؛ وضعیت Sync قابل مشاهده؛ بازیابی پس از
+Restart؛ عدم تکرار داده/Proposal؛ Checkpoint فقط پس از Persist.
+
+## 35.3 Phase 6B --- Native Android SMS Connector
+
+هدف: قابلیت SMS بومی و Local-only ساخته شود.
+
+کارها: بررسی Android/Google Play Policy؛ Permission/Consent UX؛ Room
+Schema و Migration؛ Initial Import؛ Incremental Detection؛ OTP
+Detection؛ Local Classification/Extraction؛ Local Insights؛ WorkManager؛
+Retention/Deletion؛ Revocation؛ No-upload Tests؛ Device Tests.
+
+خروجی: SMS Raw فقط روی دستگاه؛ OTP خارج از Pipeline؛ قابلیت خاموش/روشن و
+حذف؛ هیچ وابستگی Backend به SMS Inbox.
+
+## 35.4 Phase 6C --- Shared Message Intelligence
+
+هدف: Gmail و SMS از طریق Adapterهای جدا به قرارداد مشترک تحلیل برسند.
+
+کارها: Normalized Event Schema؛ Classification؛ Extraction؛ Confidence؛
+Sensitivity؛ Provenance؛ Deduplication؛ Prompt Injection Defense؛
+Adapter Separation؛ Tests.
+
+خروجی: خروجی ساختاریافته و قابل ردیابی؛ SMS Raw هیچ‌گاه وارد Backend
+نمی‌شود؛ Gmail Raw فقط طبق Policy و Consent پردازش می‌شود.
+
+## 35.5 Phase 6D --- Planner Proposal Integration
+
+هدف: Candidateهای پیام به Proposal قابل ویرایش تبدیل شوند.
+
+کارها: Candidate Contract؛ Source Reference؛ Proposal Creation؛
+Confidence/Sensitivity UI؛ Edit/Reject/Approve؛ Idempotent Approval؛
+Task/Reminder Creation؛ Calendar Mapping در صورت مجوز.
+
+خروجی: هیچ Task بدون Approval ساخته نمی‌شود.
+
+## 35.6 Phase 6E --- Privacy and Deletion
+
+هدف: کنترل حریم خصوصی End-to-End.
+
+کارها: Consent Registry؛ Settings UX؛ Stop Sync؛ Disconnect؛ Delete Raw
+Data؛ Delete Derived Data؛ Retention Worker/Local Worker؛ Pending Job
+Cancellation؛ Backup Deletion Ledger؛ Audit؛ Cross-layer tests.
+
+خروجی: کاربر می‌تواند بفهمد چه داده‌ای کجا نگهداری می‌شود و آن را کنترل
+کند.
+
+## 35.7 Phase 6F --- Internal End-to-End Gate
+
+سناریوهای پذیرش: 1. Gmail OAuth در محیط آزمایشی؛ 2. Initial Sync چند
+صفحه‌ای؛ 3. Worker Crash و Recovery؛ 4. Incremental History Sync؛ 5.
+Expired History Recovery؛ 6. استخراج رویداد از ایمیل؛ 7. ساخت Proposal؛
+8. رد و تأیید Proposal؛ 9. عدم ساخت Task تکراری؛ 10. SMS
+Permission/Consent؛ 11. SMS Local Import؛ 12. OTP Exclusion؛ 13. SMS
+Derived Candidate محلی؛ 14. ارسال Derived Data فقط با Consent؛ 15. اثبات
+عدم ارسال SMS Raw؛ 16. Task/Reminder Approval؛ 17. Calendar Sync مجاز؛
+18. Disconnect/Revoke؛ 19. Deletion/Retention؛ 20. Multi-user Isolation.
+
+Phase 6 فقط پس از عبور این Gate بسته می‌شود.
+
+## 35.8 Phase 6G --- Google Cloud Setup
+
+این مرحله به Credential واقعی مالک پروژه نیاز دارد: 1. ایجاد یا انتخاب
+Google Cloud Project؛ 2. فعال‌سازی Gmail API؛ 3. فعال‌سازی Google Calendar
+API؛ 4. تنظیم Google Auth Platform؛ 5. Branding و Authorized Domains؛ 6.
+تنظیم Audience/Test Users؛ 7. انتخاب Web OAuth Client برای Backend Flow؛
+8. ایجاد Android OAuth Client فقط در صورت نیاز واقعی؛ 9. تنظیم Redirect
+URI دقیق؛ 10. ثبت Secret در محیط امن Backend؛ 11. انتخاب Scopeهای
+حداقلی؛ 12. بررسی Verification/Restricted Scope؛ 13. تست با حساب
+آزمایشی؛ 14. برنامه‌ریزی Production Verification.
+
+هیچ Client Secret در Git یا APK قرار نمی‌گیرد.
+
+## 35.9 Phase 6H --- Live Gmail & Calendar
+
+Gmail: اتصال حساب واقعی، Token Refresh، Initial/Incremental Sync،
+History Recovery، Disconnect، Revoke، Scope Review و Retention.
+
+Calendar: اتصال حساب واقعی، Calendar List/Selection، Read، Write
+disabled by default، Explicit Write Enable، Create/Update/Delete طبق
+Policy، Conflict، Timezone/DST و Revoke.
+
+معیار: چند حساب مستقل؛ عدم Cross-user Access؛ نبود Token و Content در
+Log؛ Sync قابل بازیابی؛ عملیات تکراری Idempotent.
+
+## 35.10 Phase 6I --- Device & Product Acceptance
+
+تست روی Android واقعی: Permission، Consent، SMS import، OTP filtering،
+Battery، Reboot، WorkManager، Offline، Delete، Planner Proposal و
+Calendar mapping.
+
+پس از این مرحله Phase 6 می‌تواند `END_TO_END_VERIFIED` اعلام شود.
+
+## 35.11 Phase 7 --- Search & Research
+
+فقط پس از بستن Phase 6:
+
+  -------------------------------------------------------------------------
+  Subphase                محدوده                  خروجی
+  ----------------------- ----------------------- -------------------------
+  R0                      Repository & Contract   فهرست کد/قرارداد موجود و
+                          Audit                   Gapها
+
+  R1                      Research Contract       ResearchClient، API،
+                                                  Job/Event و Data
+                                                  Ownership
+
+  R2                      Provider Benchmark      انتخاب مستند Provider و
+                                                  Fetcher
+
+  R3                      Search MVP              Query → Search → Results
+
+  R4                      Safe Fetch & Parsing    Fetcher/Parser امن و
+                                                  محدود
+
+  R5                      Evidence & Citation     Claim/Evidence/Citation
+                                                  قابل راستی‌آزمایی
+
+  R6                      Durable Research        Worker، Lease،
+                                                  Checkpoint، Retry، Replay
+
+  R7                      Deep Research           Multi-step،
+                                                  Ranking/Reranking و
+                                                  Budget
+
+  R8                      Quality & Production    Eval، Security، Load،
+                                                  Monitoring
+  -------------------------------------------------------------------------
+
+هر Subphase باید Gate مستقل داشته باشد.
+
+## 35.12 Phase 8 --- Advanced Life Planning
+
+Daily/Weekly planning، Time Blocking، Priority، Availability، Learning
+Preferences، Multi-calendar awareness، Persian/Hijri/Gregorian
+presentation، مناسبت‌ها، Smart Reminders و Feedback loop. قابلیت‌های موجود
+Planner بازنویسی نمی‌شوند.
+
+## 35.13 Phase 9 --- Production Hardening
+
+Threat Modeling، Token/Session Review، Backup/Restore، RPO/RTO، Load
+Testing، Rate Limiting، Abuse Prevention، Monitoring/Alerting، Android
+Security Review، Privacy Review، Release/Signing، Rollback/Forward
+Runbook و Production Readiness Review.
+
+# 36. Governance، تصمیم‌ها و مدیریت اسناد
+
+## 36.1 Decision Register
+
+هر تصمیم باید ID، عنوان، وضعیت، دلیل، گزینه‌های بررسی‌شده، پیامدها، Owner،
+تاریخ، وابستگی‌ها و اسناد/کد متأثر داشته باشد.
+
+## 36.2 Conflict Register
+
+تعارض معماری باید با شناسه مانند `ARCH-CONFLICT` ثبت شود. OpenCode حق
+ندارد تعارض را با انتخاب پنهانی یک گزینه حل کند.
+
+## 36.3 Contract Traceability
+
+هر الزام مهم باید زنجیره ردیابی داشته باشد:
+
+`Requirement → Decision → Contract → Code → Test → CI Evidence → Runtime Evidence`
+
+## 36.4 اسناد فعال پیشنهادی
+
+-   `Hamsafar_Technical_Architecture_v3_FA.md` --- Master Architecture؛
+-   `DATABASE_CONTRACT.md` --- قرارداد Schema؛
+-   `DATA_DICTIONARY.md` --- تعریف فیلدها؛
+-   `OPENAPI.yaml` --- قرارداد API؛
+-   `DECISION_REGISTER.md` --- تصمیم‌ها؛
+-   `CONTRACT_TRACEABILITY.md` --- ردیابی؛
+-   `CONFLICTS_AND_BLOCKERS.md` --- تعارض‌ها و موانع؛
+-   `SECURITY_AND_PRIVACY.md` --- سیاست و Threat Model؛
+-   `MODULE_CATALOG.md` --- فهرست Domain/Module و مالکیت؛
+-   `TEST_AND_CI_STRATEGY.md` --- تست و CI؛
+-   `DEPLOYMENT_AND_OPERATIONS.md` --- عملیات و استقرار؛
+-   `PHASE*_FINAL_REPORT.md` --- گزارش فازها.
+
+این فهرست باید با اسناد واقعی مخزن تطبیق داده شود؛ سند جدید نباید
+فایل‌های تکراری و بی‌مالک تولید کند.
+
+# 37. قواعد کار OpenCode
+
+## 37.1 قبل از هر کار
+
+OpenCode باید `git status --short` و HEAD، Branch و Working Tree را ثبت
+کند؛ سند Master و قراردادهای مرتبط را بخواند؛ آخرین Commit و CI را بررسی
+کند؛ کد واقعی Domain را بررسی کند؛ تست‌های پایه را اجرا یا نتیجه معتبر
+موجود را ثبت کند؛ قابلیت‌های موجود را فهرست کند؛ Gapهای واقعی را از
+پیشنهادهای آینده جدا کند؛ برنامه تغییرات یکپارچه ارائه دهد.
+
+## 37.2 قواعد Git
+
+بدون اجازه صریح Commit یا Push نکند. Reset، Rebase، Force Push یا حذف
+Commit ممنوع است. تغییرات کاربر overwrite نشود. Secretها نمایش/Commit
+نشوند. مسیر Fix Forward حفظ شود. `git diff --check` و `git status` در
+پایان اجرا شود.
+
+## 37.3 قواعد کدنویسی
+
+ابتدا کد موجود را بررسی کن؛ ماژول موازی نساز؛ فایل/جدول/API تکراری نساز؛
+قراردادها را هماهنگ نگه دار؛ Migration تاریخی را بازنویسی نکن؛ تست را
+حذف یا تضعیف نکن؛ Fake Provider را Integration واقعی معرفی نکن؛
+Placeholder را Done اعلام نکن؛ TODO بحرانی را پنهان نکن؛ رفتار خارجی را
+با سند رسمی/تست واقعی تأیید کن؛ خطاها را Root Cause حل کن، نه با تغییر
+Assertion بدون بررسی؛ UI Native Compose باقی بماند.
+
+## 37.4 گزارش پایان
+
+گزارش باید شامل HEAD شروع/پایان، Working Tree، فایل‌های تغییرکرده،
+Migrationها، API/Contract Changes، تست‌های اجراشده و خروجی دقیق، CI Run و
+وضعیت هر Job، قابلیت‌های تکمیل‌شده، موارد صرفاً طراحی‌شده، Blockerهای خارجی،
+موارد نیازمند تست روی دستگاه/حساب واقعی و حکم نهایی باشد.
+
+# 38. Definition of Ready / Definition of Done
+
+## 38.1 Definition of Ready
+
+یک فاز فقط وقتی Ready است که هدف و Scope، وابستگی‌ها، کد موجود،
+قراردادهای لازم، تصمیم‌های مسدودکننده، تست‌های پذیرش و مجوز تغییر
+فایل‌ها/Domainها روشن باشند.
+
+## 38.2 Definition of Done
+
+یک قابلیت زمانی Done است که: 1. کد واقعی وجود داشته باشد؛ 2. مسیر اصلی و
+خطاها پیاده‌سازی شده باشند؛ 3. Authorization و Ownership برقرار باشد؛ 4.
+Consent/Permission در صورت نیاز رعایت شود؛ 5. Idempotency و Retry مشخص
+باشند؛ 6. Retention/Deletion تعریف شده باشد؛ 7. Contract و OpenAPI به‌روز
+باشند؛ 8. Migration و Schema Parity موفق باشند؛ 9.
+Unit/Contract/Integration Tests پاس شوند؛ 10. CI روی Commit نهایی سبز
+باشد؛ 11. Device/External Test در صورت نیاز اجرا شده باشد؛ 12. مستندات و
+گزارش به‌روز باشند؛ 13. هیچ Blocker پنهان نشده باشد.
+
+## 38.3 وضعیت رسمی قابلیت
+
+`NOT_STARTED`، `DESIGNED`، `IMPLEMENTED`، `LOCALLY_VERIFIED`،
+`CI_VERIFIED`، `EXTERNALLY_CONFIGURED`، `END_TO_END_VERIFIED`،
+`PRODUCTION_READY`، `BLOCKED`، `DEFERRED` و `DEPRECATED`.
+
+از واژه Complete بدون شواهد پذیرش استفاده نشود.
+
+# 39. Blockerها و ورودی‌های خارجی
+
+  ------------------------------------------------------------------------------
+  ID                موضوع                    وضعیت             شرط رفع
+  ----------------- ------------------------ ----------------- -----------------
+  EXT-GOOGLE-01     Google Cloud Project و   BLOCKED تا تنظیم  Project، Client،
+                    OAuth Credentials        مالک              Redirect URI و
+                                                               Secret امن
+
+  EXT-GOOGLE-02     Gmail Restricted Scope   BLOCKED/OPEN      بررسی رسمی Google
+                    Verification                               و الزامات
+                                                               Security
+                                                               Assessment
+
+  EXT-GOOGLE-03     Calendar Live OAuth      NOT VERIFIED      تست حساب واقعی
+
+  EXT-GOOGLE-04     Gmail Live Sync          NOT VERIFIED      تست حساب واقعی و
+                                                               Worker
+
+  EXT-ANDROID-01    SMS Permission/Google    OPEN              بررسی Policy جاری
+                    Play eligibility                           و مسیر مجاز
+                                                               انتشار
+
+  EXT-ANDROID-02    Device-level SMS E2E     NOT VERIFIED      تست روی دستگاه
+                                                               واقعی
+
+  EXT-INFRA-01      Production               OPEN              تأیید پلن، منابع،
+                    Hosting/Resources                          Network و Limits
+
+  EXT-INFRA-02      Backup/Restore/RPO/RTO   OPEN              اجرای Restore
+                                                               Drill و تصویب
+                                                               اهداف
+
+  EXT-SEARCH-01     Search Provider          OPEN              Benchmark و تصمیم
+                                                               ثبت‌شده
+
+  EXT-SEARCH-02     Research Budget          OPEN              تعرفه واقعی و
+                                                               Budget Policy
+
+  EXT-SEC-01        Final Token/Session      DEFERRED to       Threat Model و
+                    Threat Model             Hardening         Security Review
+
+  EXT-PRIV-01       Retention periods        OPEN              تصمیم محصول/حقوقی
+                    without event date                         و ثبت در
+                                                               Retention Matrix
+  ------------------------------------------------------------------------------
+
+هیچ Blocker خارجی نباید با Fake Credential، Mock یا ادعای فرضی بسته
+اعلام شود.
+
+# 40. پیوست‌ها و چک‌لیست‌ها
+
+## 40.1 ماتریس جریان داده
+
+  ------------------------------------------------------------------------------------------------
+  منبع           محل دریافت       محل پردازش خام   خروجی مجاز                   مقصد
+  -------------- ---------------- ---------------- ---------------------------- ------------------
+  Chat           Android →        Backend/AI       پاسخ و Tool Result           Conversation
+                 Backend          Provider طبق                                  
+                                  Policy                                        
+
+  Gmail          Gmail API از     Backend امن      Metadata/Derived/Raw طبق     Gmail/Message
+                 Backend                           Consent و Verification       Intelligence
+
+  SMS            Android SMS      فقط Android      Derived Data حداقلی با       Local Planner یا
+                 Provider                          Consent                      Backend Candidate
+
+  Google         Google API       Backend          Event/Availability/Mapping   Calendar/Planner
+  Calendar                                                                      
+
+  Scanner        Android APIs     Android          Findings حداقلی              Scanner Backend در
+                                                                                صورت Sync
+
+  Files          Android          Client/Backend   Metadata/Bytes مجاز          Object Storage
+                 Picker/Storage   طبق مسیر                                      
+                 API یا Upload                                                  
+
+  Web Search     Search Provider  Backend Worker   Evidence/Citation            Research
+  ------------------------------------------------------------------------------------------------
+
+## 40.2 ماتریس حریم خصوصی منابع
+
+  ------------------------------------------------------------------------------------------
+  داده           ارسال به AI خارجی      ارسال به       ذخیره خام              شرط
+                                        Backend                               
+  -------------- ---------------------- -------------- ---------------------- --------------
+  SMS Raw        ممنوع                  ممنوع          فقط محلی و طبق Consent Local-only
+
+  OTP            ممنوع                  ممنوع          حداقل‌سازی؛ حذف/عدم     Excluded
+                                                       نگهداری طبق Policy     
+
+  SMS Derived    فقط مدل محلی در مسیر   فقط با Consent Metadata حداقلی        Sensitive
+                 اولیه                  مستقل                                 review
+
+  Gmail Raw      فقط اگر مدل پردازش و   Backend        Retention محدود        Google
+                 Consent/Verification   Connector طبق                         compliance
+                 اجازه دهد؛ پیش‌فرض      Scope و Policy                        
+                 حداقل‌سازی                                                    
+
+  Gmail Derived  طبق Policy             بله در محدوده  بله با Retention       Consent
+                                        مجاز                                  
+
+  Calendar Event فقط داده ضروری         Backend        طبق                    Calendar Scope
+                                                       Connection/Retention   
+
+  Memory         فقط Context ضروری      Backend        طبق Memory Policy      User control
+
+  Research Page  Provider/Parser طبق    Backend        Snapshot محدود و       Public web
+                 Privacy                               نسخه‌دار                policy
+  ------------------------------------------------------------------------------------------
+
+## 40.3 ماتریس وضعیت Jobها
+
+  ---------------------------------------------------------------------------------
+  Job Type         Trigger             Durable State  Retry          Checkpoint
+  ---------------- ------------------- -------------- -------------- --------------
+  Gmail Initial    اتصال/درخواست کاربر PostgreSQL +   بله            Page/Batch
+  Sync                                 Outbox                        
+
+  Gmail            Scheduler/History   PostgreSQL +   بله            History ID
+  Incremental Sync                     Outbox                        
+
+  Calendar Sync    درخواست/زمان‌بندی    PostgreSQL +   بله            Sync
+                                       Outbox                        Token/ETag
+
+  Retention        Scheduler           PostgreSQL     بله            Batch/Record
+  Cleanup                                                            
+
+  Storage          Scheduler           PostgreSQL     بله            Object/Batch
+  Reconciliation                                                     
+
+  Research Job     Central Agent       PostgreSQL +   بله            Step/Lease
+                                       Outbox                        
+
+  SMS Local        Android WorkManager Room           بله            Local Batch
+  Processing                                                         
+
+  SMS Raw Sync     غیرمجاز             ندارد          ندارد          ندارد
+  ---------------------------------------------------------------------------------
+
+## 40.4 چک‌لیست تحویل هر فاز
+
+قبل از اجرا: - \[ \] HEAD و Working Tree ثبت شد. - \[ \] سند و
+قراردادهای مربوط خوانده شد. - \[ \] کد موجود ممیزی شد. - \[ \] Gap واقعی
+مشخص شد. - \[ \] فایل‌ها و Domainهای مجاز مشخص شدند. - \[ \] تست پذیرش
+تعریف شد.
+
+هنگام اجرا: - \[ \] کد موازی ساخته نشد. - \[ \] Migration تاریخی تغییر
+نکرد. - \[ \] Ownership/Authorization رعایت شد. - \[ \]
+Consent/Permission رعایت شد. - \[ \] Retry/Idempotency پیاده شد. - \[ \]
+Logها Redacted هستند. - \[ \] تست‌ها حذف/تضعیف نشدند.
+
+پایان: - \[ \] Unit Tests پاس. - \[ \] Contract Tests پاس. - \[ \]
+Integration Tests پاس. - \[ \] Android Build/Test پاس در صورت ارتباط. -
+\[ \] OpenAPI Drift پاس. - \[ \] Schema Parity پاس. - \[ \]
+`git diff --check` پاک. - \[ \] CI Run نهایی ثبت. - \[ \] مستندات
+به‌روز. - \[ \] Blockerها صریح. - \[ \] Status واقعی تعیین.
+
+## 40.5 تاریخچه و تغییرات مهم نسخه 3.0
+
+1.  تبدیل معماری از طرح اولیه به معماری مبتنی بر وضعیت پیاده‌سازی واقعی
+    تا پایان Phase 6.
+2.  ثبت وضعیت CI موفق `71eb5b2` بدون ادعای اتصال زنده Google یا آمادگی
+    Production.
+3.  جایگزینی تصمیم سهمیه ثابت 5 GiB با Storage Elastic/On-demand.
+4.  ثبت 36 جدول Canonical به‌علاوه Extensionهای Phase 5 و Phase 6 طبق
+    گزارش فعلی، با الزام به تطبیق آینده با Schema واقعی.
+5.  تفکیک Google Cloud Project مشترک از API، Scope، Sync و Token
+    Lifecycle مستقل Gmail و Calendar.
+6.  افزودن Gmail Worker Integration، History API، Durable Checkpoint،
+    Recovery و Partial Failure به معیار تکمیل.
+7.  تثبیت SMS Local-only و ممنوعیت انتقال SMS Raw/OTP.
+8.  تفکیک Permission سیستم‌عامل از Consent محصول.
+9.  تعریف Message Intelligence مشترک با Adapterهای مستقل Gmail و SMS.
+10. الزام Proposal → Approval برای هر Task استخراج‌شده از پیام.
+11. یکپارچه‌سازی Retention، Deletion و Privacy در Android و Backend.
+12. جایگزینی نقشه راه قدیمی با ترتیب تکمیل Phase 6، اتصال زنده Google،
+    End-to-End و سپس Search & Research.
+13. تثبیت Search به‌عنوان Domain متصل به Central Agent، نه Agent موازی.
+14. افزودن SSRF، Prompt Injection، Citation Verification و Budget
+    Control به معیارهای Search.
+15. تفکیک CI Verified، External Configuration، End-to-End Verified و
+    Production Ready.
+
+------------------------------------------------------------------------
+
+# جمع‌بندی نهایی
+
+هم‌سفر باید یک Personal AI Agent واحد، ماژولار، امن، قابل توسعه و تحت
+کنترل کاربر باقی بماند.
+
+زیرساخت اصلی پروژه، Central Agent، Planner، Scanner، Memory، Storage و
+Worker در مخزن پیاده‌سازی شده‌اند و CI آخرین Recovery گزارش‌شده سبز است.
+این دستاورد باید حفظ شود؛ نه اینکه برای شروع مراحل بعدی دوباره ساخته
+شود.
+
+مهم‌ترین کار فعلی تکمیل واقعی بخش‌های باقی‌مانده Phase 6 است: Gmail Sync
+پایدار روی Worker مشترک؛ SMS Connector بومی و Local-only؛ Message
+Intelligence؛ اتصال Candidate به Proposal و Approval؛ Privacy، Retention
+و Deletion؛ تست End-to-End روی حساب Google و دستگاه واقعی.
+
+پس از تکمیل این موارد، Google Cloud Project و Credentialهای واقعی تنظیم
+می‌شوند و Gmail و Calendar با حساب واقعی کاربران آزمایش می‌شوند. بعد از
+عبور از معیارهای پذیرش، Phase 6 بسته می‌شود و Search & Research Engine
+آغاز خواهد شد.
+
+**قاعده نهایی توسعه: کد سالم را حفظ کن، نقص واقعی را اصلاح کن، قرارداد
+را قبل از وابستگی گسترش بده، داده را با حداقل دسترسی پردازش کن و هیچ
+قابلیتی را بدون شواهد معتبر کامل اعلام نکن.**
+
+
+\newpage
+
+# پیوست تاریخی H — متن کامل سند نسخه ۲ (حفظ‌شده برای جلوگیری از حذف جزئیات)
+
+> **وضعیت: تاریخی و غیرعملیاتی.** متن زیر بدون حذف محتوای فنی از نسخه ۲
+> منتقل شده است. این متن برای ردیابی و بازیابی جزئیات قدیمی نگهداری می‌شود،
+> نه به‌عنوان Master Architecture دوم. تمام تصمیم‌ها و قواعد جاری در بخش‌های
+> ۱ تا ۴۰ همین سند نسخه ۳.۱ مقدم‌اند. به‌ویژه هر مقدار، فناوری، ترتیب فاز،
+> وضعیت پیاده‌سازی یا سیاستی که در نسخه ۳.۱ اصلاح شده، در این پیوست منسوخ است.
+> مدل یا ابزار برنامه‌نویسی حق ندارد از این پیوست برای نقض قواعد جاری استفاده کند.
+
+---
+
 # هم‌سفر --- سند جامع محصول، معماری و مبنای اجرا
 
 **نسخه:** 1.2\
@@ -240,13 +2576,11 @@ streaming هنگام اتصال عملیاتی تأیید شوند.
 
 ### سهمیه ذخیره‌سازی
 
-**تصمیم تثبیت‌شده: سهمیه اختیاری (elastic storage).**
+**تصمیم تثبیت‌شده: 5 GiB برای هر کاربر.**
 
 -   فایل‌ها در Object Storage نگهداری می‌شوند.
 -   PostgreSQL فقط metadata، مالکیت، مسیر object و اطلاعات quota را
     نگهداری می‌کند.
--   quota_bytes nullable است؛ NULL یعنی سهمیه ثابت اختصاص نیافته و
-    هیچ سهمیه ثابت 5 GiB به کاربران اختصاص داده نمی‌شود.
 -   رزرو، commit و release سهمیه باید اتمیک و قابل بازیابی باشد.
 -   در شکست upload باید reservation اصلاح یا آزاد شود.
 -   retention فایل‌ها و جزئیات محاسبه مصرف هنوز باز است.
@@ -640,7 +2974,8 @@ OpenCode.
                                       منبع، confidence و وضعیت تأیید و
                                       امکان مدیریت توسط کاربر.
 
-  فضای هر کاربر                       اختیاری - quota_bytes NULL یعنی سهمیه ثابت اختصاص نیافته؛ هیچ سهمیه ثابت 5 GiB اختصاص داده نمی‌شود
+  فضای هر کاربر                       دقیقاً ۵ GiB، یعنی ۵ × ۲³⁰ بایت؛ نه
+                                      ۵ GB ده‌دهی.
 
   پیام مرتبط با رویداد                پیام منبع تا تاریخ رویداد نگهداری
                                       شود؛ سیاست پس از آن هنوز باز است.
@@ -693,8 +3028,7 @@ PostgreSQL پایگاه داده اصلی و مرجع حقیقت سمت سرور
 3.  زمان رویدادها `timestamptz` و در UTC ذخیره شود. timezone IANA کاربر
     مانند `Europe/Vienna` نیز در تنظیمات/رکورد مربوط نگهداری شود؛ offset
     به‌تنهایی برای محاسبه آینده کافی نیست.
-4.  رویدادهای append-only (مانند `audit_events`) فقط `occurred_at` دارند؛
-    جدول‌های mutable دارای `created_at` و `updated_at` باشند. حذف منطقی فقط
+4.  زمان‌های audit شامل `created_at` و `updated_at` باشند. حذف منطقی فقط
     در جاهایی استفاده شود که بازیابی یا sync لازم است؛ حذف منطقی نباید
     جایگزین retention واقعی و حذف داده شخصی شود.
 5.  جدول‌های tenant-owned دارای `user_id` باشند. مالکیت از access token
@@ -1071,11 +3405,11 @@ PostgreSQL پایگاه داده اصلی و مرجع حقیقت سمت سرور
 #### `storage_quotas`
 
 -   `user_id UUID PK FK users`
--   `quota_bytes BIGINT NULL` (سهمیه منطقی اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته)
+-   `quota_bytes BIGINT NOT NULL DEFAULT 5368709120`
 -   `used_bytes BIGINT NOT NULL DEFAULT 0 CHECK (used_bytes >= 0)`
 -   `reserved_bytes BIGINT NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)`
 -   `updated_at TIMESTAMPTZ NOT NULL`.
--   invariant: `used_bytes >= 0 AND reserved_bytes >= 0 AND (quota_bytes IS NULL OR used_bytes + reserved_bytes <= quota_bytes)`.
+-   invariant: `used_bytes + reserved_bytes <= quota_bytes`.
 
 #### `storage_objects`
 
@@ -1625,7 +3959,7 @@ state، retry و confirmation برای نوشتن.
 
 ### فاز اجرا ۱۰ --- Worker، Storage و Production
 
-خروجی‌ها: Redis/Celery با durability، MinIO/S3 compliant، analytics
+خروجی‌ها: Redis/Celery با durability، MinIO/S3 با quota 5 GiB، analytics
 حداقلی، Darkube staging، monitoring، backup/restore و rollback.
 
 ### فاز اجرا ۱۱ --- OTP و انتشار
@@ -1980,9 +4314,9 @@ Tool Registry منبع تعریف ابزار در کد Backend است؛ دیتا
 
 #### `storage_quotas`
 
-- `user_id UUID PK`, `quota_bytes BIGINT NULL` (سهمیه منطقی اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته), `used_bytes BIGINT NOT NULL DEFAULT 0`, `reserved_bytes BIGINT NOT NULL DEFAULT 0`, `updated_at`.
-- CHECK: `used_bytes >= 0 AND reserved_bytes >= 0 AND (quota_bytes IS NULL OR used_bytes + reserved_bytes <= quota_bytes)`.
-- ذخیره‌سازی elastic است؛ هیچ سهمیه ثابت 5 GiB به‌صورت پیش‌فرض تخصیص نمی‌یابد و فضای فیزیکی فقط با آپلود واقعی رشد می‌کند.
+- `user_id UUID PK`, `quota_bytes BIGINT NOT NULL DEFAULT 5368709120`, `used_bytes BIGINT NOT NULL DEFAULT 0`, `reserved_bytes BIGINT NOT NULL DEFAULT 0`, `updated_at`.
+- CHECK: هر دو مقدار non-negative و `used_bytes + reserved_bytes <= quota_bytes`.
+- quota دقیق 5 GiB = `5368709120` bytes.
 
 #### `storage_objects`
 
@@ -2031,7 +4365,7 @@ Tool Registry منبع تعریف ابزار در کد Backend است؛ دیتا
 #### `usage_events` و `audit_events`
 
 - `usage_events`: `id`, `user_id NULL`, `device_id NULL`, `event_name`, `occurred_at`, `properties JSONB`, `created_at`؛ بدون متن مکالمه، توکن یا payload حساس.
-- `audit_events`: `id`, `user_id NULL`, `actor_type`, `action`, `resource_type`, `resource_id`, `result`, `correlation_id`, `metadata JSONB`, `occurred_at`.
+- `audit_events`: `id`, `user_id NULL`, `actor_type`, `action`, `resource_type`, `resource_id`, `outcome`, `correlation_id`, `metadata JSONB`, `created_at`.
 - audit append-only، کمینه و دسترسی خواندن محدود دارد. retention، aggregation و حذف/ناشناس‌سازی باید بر اساس سیاست داده تعریف شوند؛ append-only بودن به معنی نگهداری نامحدود PII نیست.
 
 ## ۳۶. سیاست قطعی حذف پیام پس از تاریخ رویداد
@@ -2544,7 +4878,7 @@ erDiagram
 | scanner_findings | status | VARCHAR(16) | NN | open/acknowledged/resolved/dismissed |
 | scanner_findings | created_at, updated_at | TIMESTAMPTZ | NN | timestamps |
 | storage_quotas | user_id | UUID | NN | PK و FK users |
-| storage_quotas | quota_bytes | BIGINT | Y | سهمیه اختیاری؛ NULL یعنی سهمیه ثابت اختصاص نیافته |
+| storage_quotas | quota_bytes | BIGINT | NN | پیش‌فرض 5,368,709,120 |
 | storage_quotas | used_bytes, reserved_bytes | BIGINT | NN | غیرمنفی و مجموع <= quota |
 | storage_quotas | updated_at | TIMESTAMPTZ | NN | زمان تغییر |
 | storage_objects | id, user_id | UUID | NN | PK و مالک |
@@ -5003,7 +7337,7 @@ Log level در release محدود است. redaction در لایه مرکزی ا�
 - Task حاصل از مکالمه ابتدا Proposal است. ایجاد Task و Reminderهای همان Proposal پس از تأیید کاربر و در یک transaction انجام می‌شود.
 - حافظه صریح و استنباطی تفکیک می‌شوند. استنباط کم‌خطر با provenance، confidence و برچسب قابل مدیریت است؛ داده حساس نباید صرفاً از استنباط ساخته شود.
 - عملیات حساس تأیید معتبر و متصل به همان invocation و hash ورودی می‌خواهد. Grant دائمی محدود، قابل مشاهده، قابل انقضا و قابل لغو است.
-- ذخیره‌سازی elastic است: سهمیه منطقی هر کاربر اختیاری است (`quota_bytes` قابل NULL؛ NULL یعنی سهمیه ثابت اختصاص نیافته) و مصرف فیزیکی فقط با آپلود واقعی رشد می‌کند.
+- سهمیه ذخیره‌سازی هر کاربر ۵ GiB (۵ × ۲³⁰ بایت) است.
 - Messenger در نسخه اول پیاده‌سازی نمی‌شود؛ فقط مرزهای معماری لازم برای توسعه آینده حفظ می‌شوند.
 - OpenCode مجری است، نه معمار؛ تغییر فناوری، قرارداد، دامنه قابلیت یا تصمیم محصولی بدون تأیید صریح ممنوع است.
 

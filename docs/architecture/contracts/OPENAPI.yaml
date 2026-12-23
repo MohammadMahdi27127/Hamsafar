@@ -542,6 +542,30 @@ paths:
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /gmail/connections/{connection_id}/extract-intelligence:
+    post:
+      tags: [Gmail]
+      summary: Extract intelligence candidates from a Gmail message and create pending_approval Planner proposal items
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gmail_message_id]
+              properties:
+                gmail_message_id: { type: string }
+                subject: { type: string }
+                from: { type: string }
+                date: { $ref: '#/components/schemas/Timestamp' }
+                body_text: { type: string }
+                snippet: { type: string }
+      responses:
+        '200': { description: Extracted candidates + proposal, content: { application/json: { schema: { type: object, properties: { candidates_extracted: { type: integer }, proposal_items: { type: array }, proposal: { $ref: '#/components/schemas/Proposal' } } } } } }
+        '400': { $ref: '#/components/responses/Validation' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
   /scanner/sessions:
     get:
       tags: [Scanner]

@@ -19,3 +19,58 @@ async def get_db_session(request: Request) -> AsyncIterator:
         raise DependencyUnavailableError("Database is not configured (set DATABASE_URL).")
     async with session_scope(runtime) as session:
         yield session
+
+
+def get_job_service(request: Request):
+    """Phase 5 JobService; built from settings + DB runtime; tests override
+    the dependency (or app.state.job_service) with a fake JobService.
+    An invalid/absent worker config fails closed: the service returns 503."""
+    from app.workers.jobs import JobService
+    from app.workers.celery_app import celery_app
+
+    service = getattr(request.app.state, "job_service", None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
+    from app.providers.gmail.client import GoogleHttpGmailClient
+
+    settings = request.app.state.settings
+    encryptor = None
+    if settings.token_kek:
+        try:
+            encryptor = EnvelopeEncryptor(settings.token_kek,
+                                          version=settings.token_kek_version)
+        except TokenCryptoError:
+            encryptor = None
+
+    def client_factory():
+        return GoogleHttpGmailClient(
+            client_id=settings.google_client_id or "",
+            client_secret=settings.google_client_secret or "",
+        )
+
+    service = JobService(runtime.session_factory, settings, encryptor, client_factory)
+    request.app.state.job_service = service
+    return service
+
+
+def get_intelligence_service(request: Request):
+    """Message intelligence extraction (Phase 6 Part 2).
+    Stateless helper returning module-level functions.
+    """
+    from app.domains.message_intelligence.service import (
+        IntelligenceCandidate,
+        extract_from_gmail,
+        extract_from_sms,
+        intelligence_to_proposal_items,
+    )
+    return {
+        "extract_from_gmail": extract_from_gmail,
+        "extract_from_sms": extract_from_sms,
+        "intelligence_to_proposal_items": intelligence_to_proposal_items,
+        "IntelligenceCandidate": IntelligenceCandidate,
+    }

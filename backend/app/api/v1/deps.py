@@ -1,7 +1,7 @@
 """API v1 dependency re-exports. Implementations live in app.api.deps."""
 from fastapi import Request
 
-from app.api.deps import get_db_session, get_settings
+from app.api.deps import get_db_session, get_intelligence_service, get_job_service, get_settings
 from app.core.errors import DependencyUnavailableError
 from app.domains.identity.provider import get_identity_service
 
@@ -114,6 +114,22 @@ def get_gmail_service(request: Request):
 
     service = GmailService(runtime.session_factory, settings, encryptor, client_factory)
     request.app.state.gmail_service = service
+    return service
+
+
+def get_job_service(request: Request):
+    """Phase 5 JobService; built from settings + DB runtime; tests override
+    the dependency (or app.state.job_service) with a fake JobService."""
+    service = getattr(request.app.state, "job_service", None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    from app.workers.jobs import JobService
+    service = JobService(runtime.session_factory, settings=request.app.state.settings)
+    request.app.state.job_service = service
     return service
 
 

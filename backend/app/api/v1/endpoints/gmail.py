@@ -15,9 +15,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Header
 
-from app.api.v1.deps import get_gmail_service
+from app.api.v1.deps import get_gmail_service, get_intelligence_service, get_job_service, get_planner_service
 from app.core.errors import ValidationAppError
 from app.core.security import require_authenticated_identity
+from app.domains.message_intelligence.service import IntelligenceCandidate
 
 router = APIRouter(prefix="/gmail", tags=["gmail"])
 
@@ -70,20 +71,19 @@ async def oauth_callback(body: dict = Body(...),
 async def trigger_sync(connection_id: str, body: dict | None = Body(default=None),
                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
                        identity=Depends(require_authenticated_identity),
-                       service=Depends(get_gmail_service)):
+                       service=Depends(get_gmail_service),
+                       job_service=Depends(get_job_service)):
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
 
-    async def producer(_session):
-        result = await service.sync_connection(user_id, connection_id)
-        # Canonical 202-accepted shape; the MVP runs the sync inline (no
-        # worker phase yet), so the outcome rides along under `result`.
-        return 202, {"connection_id": connection_id, "status": "pending", "result": result}
-
-    _, result = await service.run_idempotent(
-        user_id, scope=f"gmail.sync:{connection_id}", key=key,
-        request_obj=body or {}, producer=producer)
-    return result
+    job, created = await job_service.create_job(
+        job_type="gmail.sync",
+        payload={"user_id": user_id, "connection_id": connection_id},
+        user_id=user_id,
+        idempotency_key=key,
+        queue="default",
+    )
+    return {"job_id": job["id"], "status": job["status"], "created": created}
 
 
 @router.post("/connections/{connection_id}/disconnect")
@@ -111,3 +111,56 @@ async def enable_write(connection_id: str,
     """Explicit write opt-in: returns a reauthorization URL asking for the
     modify scope. Nothing is granted until the user completes it."""
     return await service.enable_write(_user_id(identity), connection_id)
+
+
+@router.post("/connections/{connection_id}/extract-intelligence")
+async def extract_intelligence(
+    connection_id: str,
+    body: dict = Body(...),
+    identity=Depends(require_authenticated_identity),
+    service=Depends(get_intelligence_service),
+    planner=Depends(get_planner_service),
+):
+    """Extract intelligence candidates from a Gmail message and convert
+    them into Planner proposal items. The proposal is created in
+    pending_approval status."""
+    user_id = _user_id(identity)
+    # The body should contain a "gmail_message_id" pointing to the message to process
+    message_id = body.get("gmail_message_id")
+    if not message_id:
+        raise ValidationAppError("gmail_message_id is required in request body.",
+                                  details=[{"field": "gmail_message_id", "type": "missing"}])
+    # Call the intelligence extractor. The body may optionally carry the
+    # message's content fields; otherwise only the id is used.
+    message = {
+        "id": message_id,
+        "thread_id": body.get("thread_id"),
+        "subject": body.get("subject"),
+        "from": body.get("from"),
+        "date": body.get("date"),
+        "body_text": body.get("body_text"),
+        "snippet": body.get("snippet"),
+    }
+    extract_fn = service["extract_from_gmail"]
+    raw_candidates = extract_fn(message)
+    candidates = list(raw_candidates)
+    # Convert to proposal items
+    proposal_items_fn = service["intelligence_to_proposal_items"]
+    proposal_items = proposal_items_fn(candidates)
+    if not proposal_items:
+        raise ValidationAppError("No intelligence candidates were extracted from the message.",
+                                  details=[{"field": "gmail_message_id", "type": "no_candidates"}])
+    # Create the proposal via PlannerService
+    summary = f"Intelligence extraction from {connection_id}"
+    proposal_body = await planner.create_proposal(
+        user_id=user_id,
+        summary=summary,
+        items=proposal_items,
+        expires_at=None,
+        status="pending_approval",
+    )
+    return {
+        "candidates_extracted": len(candidates),
+        "proposal_items": proposal_items,
+        "proposal": proposal_body,
+    }
