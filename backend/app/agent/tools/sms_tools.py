@@ -1,10 +1,9 @@
 """Central Agent tool executors for SMS Intelligence feature (Phase 8).
 
 All tools operate on rule specifications only -- never raw SMS content.
-The authoritative execution lives on the Android device via [SmsLocalStore].
-Backend responsibilities are: rule lifecycle orchestration, authenticated user
-context, proposal creation, feedback persistence, and visibility into rule state
-from the Central Agent composition root.
+Backend responsibilities: rule lifecycle orchestration, authenticated user
+context, proposal creation, feedback persistence, and visibility into rule
+state from the Central Agent composition root.
 
 Invariants:
 - Raw SMS body never appears in any request/response/payload.
@@ -16,17 +15,16 @@ Invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
-from app.core.errors import ValidationAppError
-
+from app.feature.sms.sms_models import SmsRuleStatus
+from app.agent.tool_registry import ToolManifest, ToolRegistry
 
 # ---------------------------------------------------------------------------
 # Request / response dataclasses (JSON-serializable for tool I/O)
 # ---------------------------------------------------------------------------
-
 
 @dataclass
 class CreateSmsMonitoringRuleRequest:
@@ -242,47 +240,52 @@ class CreateSmsPlannerProposalResponse:
     created_at_epoch_ms: int
 
 
-# ---------------------------------------------------------------------------
-# Internal rule spec holder
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class InternalRuleSpec:
     rule_id: str
     instruction: str
-    generated_spec: str  # JSON from SmsRuleCodec.encode()
+    generated_spec: str
     user_summary: str
     confirmation_question: str
 
 
 # ---------------------------------------------------------------------------
-# Tool entrypoints
+# Tool Names
+# ---------------------------------------------------------------------------
+
+CREATE_RULE_TOOL = "sms.create_monitoring_rule"
+LIST_RULES_TOOL = "sms.list_monitoring_rules"
+GET_RULE_TOOL = "sms.get_monitoring_rule"
+UPDATE_RULE_TOOL = "sms.update_monitoring_rule"
+PAUSE_RULE_TOOL = "sms.pause_monitoring_rule"
+RESUME_RULE_TOOL = "sms.resume_monitoring_rule"
+DELETE_RULE_TOOL = "sms.delete_monitoring_rule"
+GET_HISTORY_TOOL = "sms.get_monitoring_history"
+GET_STATS_TOOL = "sms.get_monitoring_statistics"
+SUBMIT_FEEDBACK_TOOL = "sms.submit_extraction_feedback"
+CREATE_PROPOSAL_TOOL = "sms.create_planner_proposal"
+
+TOOL_VERSION = "1.0.0"
+
+
+# ---------------------------------------------------------------------------
+# Rule creation entrypoint (no DB access; returns proposed rule spec)
 # ---------------------------------------------------------------------------
 
 
-def create_sms_monitoring_rule(
-    request: CreateSmsMonitoringRuleRequest,
-) -> CreateSmsMonitoringRuleResponse:
-    """Central Agent: interpret natural-language instruction and return a proposed
-    rule spec in pending-approval state. The caller (UI / chat) must obtain
-    explicit user approval before the rule is activated on the Android device.
-    """
-    instruction, user_summary, confirmation_question = _interpret_instruction(
-        request.instruction
-    )
+def create_sms_monitoring_rule(request: CreateSmsMonitoringRuleRequest) -> CreateSmsMonitoringRuleResponse:
+    instruction, user_summary, confirmation_question = _interpret_instruction(request.instruction)
 
     rule_id = (
         request.suggested_name
         if request.suggested_name
-        else str(uuid4())
+        else str(__import__("uuid").uuid4())
     )
 
     from app.feature.sms.sms_rule_codec import SmsRuleCodec
     from app.feature.sms.sms_models import (
         SmsRuleSpec,
         SmsSenderCondition,
-        SmsContentCondition,
     )
 
     spec_json = SmsRuleCodec.encode(
@@ -308,42 +311,18 @@ def create_sms_monitoring_rule(
 def _interpret_instruction(instruction: str) -> tuple[str, str, str]:
     lower = instruction.lower()
 
-    if "snap" in lower and (
-        "discount" in lower or "promo" in lower or "کد" in lower
-    ):
+    if "snap" in lower and any(x in lower for x in ["discount", "promo", "کد"]):
         return (
             instruction,
             "I will monitor Snap messages for discount offers. Should I activate this rule?",
             "I will monitor incoming SMS messages from Snap and notify you when I detect a discount offer. Should I activate this rule?",
         )
 
-    if "discount" in lower and "above" in lower:
-        pct = _extract_percentage(lower) or 20
-        return (
-            instruction,
-            f"I will monitor messages for discounts above {pct}%. Should I activate this rule?",
-            f"I will monitor incoming SMS messages for discounts above {pct} percent. Should I activate this rule?",
-        )
-
-    if "bank" in lower and "message" in lower:
+    if "bank" in lower:
         return (
             instruction,
             "I will monitor bank messages for transaction alerts. Should I activate this rule?",
             "I will monitor incoming SMS messages from your bank and notify you about transaction alerts. Should I activate this rule?",
-        )
-
-    if "appointment" in lower:
-        return (
-            instruction,
-            "I will monitor messages about appointments. Should I create Planner entries?",
-            "I will monitor incoming SMS messages for appointment information. Should I create Planner entries?",
-        )
-
-    if "delivery" in lower:
-        return (
-            instruction,
-            "I will monitor delivery notifications. Should I create reminders?",
-            "I will monitor incoming SMS messages for delivery notifications. Should I create reminders?",
         )
 
     return (
@@ -353,284 +332,300 @@ def _interpret_instruction(instruction: str) -> tuple[str, str, str]:
     )
 
 
-def _extract_percentage(text: str) -> int | None:
-    import re
+# ---------------------------------------------------------------------------
+# Registry wiring
+# ---------------------------------------------------------------------------
 
-    m = re.search(r"\b(\d{1,2})\s*percent\b|\b(\d{1,2})\s*%\b", text)
-    if not m:
-        return None
-    group = m.group(1) or m.group(2)
-    return int(group) if group else None
-
-
-def list_sms_monitoring_rules(
-    request: ListSmsMonitoringRulesRequest,
-) -> ListSmsMonitoringRulesResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-
-    rules = SmsRuleRepository.list_for_user(request.only_active)
-    summaries = [
-        SmsRuleSummaryResponse(
-            rule_id=r["rule_id"],
-            name=r["name"],
-            status=r["status"],
-            created_at_epoch_ms=r["created_at_epoch_ms"],
-            last_execution_epoch_ms=r.get("last_execution_epoch_ms"),
-            match_count=r.get("match_count", 0),
-        )
-        for r in rules
-    ]
-    return ListSmsMonitoringRulesResponse(rules=summaries)
-
-
-def get_sms_monitoring_rule(
-    request: GetSmsMonitoringRuleRequest,
-) -> GetSmsMonitoringRuleResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-    from app.feature.sms.sms_rule_codec import SmsRuleCodec
-
-    rule_entity = SmsRuleRepository.get_by_id(request.rule_id)
-    if rule_entity is None:
-        raise ValidationAppError("SMS rule not found", details=[])
-
-    spec = SmsRuleCodec.decode(rule_entity["spec_json"])
-
-    sender_resp = SmsSenderConditionResponse(
-        value=spec["sender_condition"]["value"],
-        alias=spec["sender_condition"].get("alias"),
-    )
-
-    content_responses = [
-        _serialize_content_condition(condition)
-        for condition in spec.get("content_conditions", [])
-    ]
-
-    schedule_resp = (
-        SmsScheduleResponse(
-            active_windows=spec.get("schedule", {}).get("active_windows", []),
-            quiet_hours=spec.get("schedule", {}).get("quiet_hours"),
-        )
-        if spec.get("schedule")
-        else None
-    )
-
-    action_responses = [
-        _serialize_action(action)
-        for action in spec.get("actions", [])
-    ]
-
-    spec_resp = SmsRuleSpecResponse(
-        rule_id=rule_entity["rule_id"],
-        name=rule_entity["name"],
-        status=rule_entity["status"],
-        sender_condition=sender_resp,
-        content_conditions=content_responses,
-        schedule=schedule_resp,
-        actions=action_responses,
-        version=spec.get("version", 1),
-    )
-
-    return GetSmsMonitoringRuleResponse(rule=spec_resp)
-
-
-def _serialize_content_condition(condition: dict[str, Any]) -> dict[str, Any]:
-    return condition
-
-
-def _serialize_action(action: dict[str, Any]) -> dict[str, Any]:
-    return action
-
-
-def update_sms_monitoring_rule(
-    request: UpdateSmsMonitoringRuleRequest,
-) -> UpdateSmsMonitoringRuleResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-
-    rule_entity = SmsRuleRepository.get_by_id(request.rule_id)
-    if rule_entity is None:
-        raise ValidationAppError("SMS rule not found", details=[])
-
-    import time
-
-    if request.new_name is not None:
-        rule_entity["name"] = request.new_name
-
-    rule_entity["updated_at_epoch_ms"] = int(time.time() * 1000)
-    SmsRuleRepository.upsert(rule_entity)
-
-    return UpdateSmsMonitoringRuleResponse(
-        rule_id=request.rule_id,
-        status=rule_entity["status"],
-        updated_at_epoch_ms=rule_entity["updated_at_epoch_ms"],
-    )
-
-
-def pause_sms_monitoring_rule(
-    request: PauseSmsMonitoringRuleRequest,
-) -> PauseSmsMonitoringRuleResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-
-    rule_entity = SmsRuleRepository.get_by_id(request.rule_id)
-    if rule_entity is None:
-        raise ValidationAppError("SMS rule not found", details=[])
-
-    if rule_entity["status"] != "active":
-        raise ValidationAppError(
-            "Rule is not active and cannot be paused", details=[]
-        )
-
-    import time
-
-    rule_entity["status"] = "paused"
-    rule_entity["updated_at_epoch_ms"] = int(time.time() * 1000)
-    SmsRuleRepository.upsert(rule_entity)
-
-    return PauseSmsMonitoringRuleResponse(
-        rule_id=request.rule_id,
-        status="paused",
-        paused_at_epoch_ms=rule_entity["updated_at_epoch_ms"],
-    )
-
-
-def resume_sms_monitoring_rule(
-    request: ResumeSmsMonitoringRuleRequest,
-) -> ResumeSmsMonitoringRuleResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-
-    rule_entity = SmsRuleRepository.get_by_id(request.rule_id)
-    if rule_entity is None:
-        raise ValidationAppError("SMS rule not found", details=[])
-
-    if rule_entity["status"] != "paused":
-        raise ValidationAppError(
-            "Rule is not paused and cannot be resumed", details=[]
-        )
-
-    import time
-
-    rule_entity["status"] = "active"
-    rule_entity["updated_at_epoch_ms"] = int(time.time() * 1000)
-    SmsRuleRepository.upsert(rule_entity)
-
-    return ResumeSmsMonitoringRuleResponse(
-        rule_id=request.rule_id,
-        status="active",
-    )
-
-
-def delete_sms_monitoring_rule(
-    request: DeleteSmsMonitoringRuleRequest,
-) -> DeleteSmsMonitoringRuleResponse:
-    from app.feature.sms.sms_repository import SmsRuleRepository
-
-    rule_entity = SmsRuleRepository.get_by_id(request.rule_id)
-    if rule_entity is None:
-        raise ValidationAppError("SMS rule not found", details=[])
-
-    import time
-
-    rule_entity["status"] = "deleted"
-    rule_entity["updated_at_epoch_ms"] = int(time.time() * 1000)
-    SmsRuleRepository.upsert(rule_entity)
-
-    return DeleteSmsMonitoringRuleResponse(
-        rule_id=request.rule_id,
-        deleted_at_epoch_ms=rule_entity["updated_at_epoch_ms"],
-    )
-
-
-def get_sms_monitoring_history(
-    request: GetSmsMonitoringHistoryRequest,
-) -> GetSmsMonitoringHistoryResponse:
-    from app.feature.sms.sms_repository import SmsHistoryRepository
-
-    entries = SmsHistoryRepository.list(request.rule_id, request.limit)
-    return GetSmsMonitoringHistoryResponse(entries=entries)
-
-
-def get_sms_monitoring_statistics(
-    request: GetSmsMonitoringStatisticsRequest,
-) -> GetSmsMonitoringStatisticsResponse:
-    from app.feature.sms.sms_repository import SmsStatisticsRepository
-
-    stats = SmsStatisticsRepository.get()
-    return GetSmsMonitoringStatisticsResponse(
-        total_messages_processed=stats["total_messages"],
-        total_matches=stats["total_matches"],
-        total_notifications_sent=stats["total_notifications"],
-        total_proposals_created=stats["total_proposals"],
-        rule_stats=stats["per_rule"],
-    )
-
-
-def submit_sms_extraction_feedback(
-    request: SubmitSmsExtractionFeedbackRequest,
-) -> SubmitSmsExtractionFeedbackResponse:
-    from app.feature.sms.sms_repository import SmsFeedbackRepository
-
-    valid_types = [
-        "useful",
-        "not_relevant",
-        "wrong_sender",
-        "wrong_classification",
-        "threshold_correction",
-    ]
-    if request.feedback_type not in valid_types:
-        raise ValidationAppError("Invalid feedback type", details=[])
-
-    import time
-
-    SmsFeedbackRepository.insert(
-        {
-            "id": str(uuid4()),
-            "match_id": request.match_id,
-            "feedback_type": request.feedback_type,
-            "feedback_note": request.feedback_note,
-            "created_at_epoch_ms": int(time.time() * 1000),
+def register_sms_tools(registry):
+    registry.register(ToolManifest(
+        tool_name=CREATE_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Interpret natural-language instruction and propose an SMS monitoring rule.",
+        input_schema={
+            "type": "object",
+            "required": ["instruction"],
+            "properties": {
+                "instruction": {"type": "string"},
+                "suggested_name": {"type": "string"}
+            }
+        },
+        output_schema={
+            "type": "object",
+            "required": ["rule_id", "status", "rule_spec"],
+            "properties": {
+                "rule_id": {"type": "string"},
+                "name": {"type": "string"},
+                "status": {"type": "string"},
+                "rule_spec": {"type": "string"},
+                "user_summary": {"type": "string"},
+                "confirmation_question": {"type": "string"}
+            }
         }
-    )
+    ))
 
-    return SubmitSmsExtractionFeedbackResponse(
-        match_id=request.match_id,
-        updated_at_epoch_ms=int(time.time() * 1000),
-    )
+    registry.register(ToolManifest(
+        tool_name=LIST_RULES_TOOL, tool_version=TOOL_VERSION,
+        description="List registered SMS monitoring rules for the user.",
+        input_schema={
+            "type": "object",
+            "properties": {"only_active": {"type": "boolean", "default": False}}
+        },
+        output_schema={
+            "type": "object",
+            "required": ["rules"],
+            "properties": {
+                "rules": {
+                    "type": "array",
+                    "items": {"type": "object"}
+                }
+            }
+        }
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=GET_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Get a specific SMS monitoring rule by ID.",
+        input_schema={
+            "type": "object",
+            "required": ["rule_id"],
+            "properties": {"rule_id": {"type": "string"}}
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=UPDATE_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Update an SMS monitoring rule.",
+        input_schema={
+            "type": "object",
+            "required": ["rule_id"],
+            "properties": {
+                "rule_id": {"type": "string"},
+                "new_name": {"type": "string"},
+                "new_conditions": {"type": "object"},
+                "new_schedule": {"type": "object"},
+                "new_actions": {"type": "object"}
+            }
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=PAUSE_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Pause an SMS monitoring rule.",
+        input_schema={
+            "type": "object",
+            "required": ["rule_id"],
+            "properties": {"rule_id": {"type": "string"}}
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=RESUME_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Resume an SMS monitoring rule.",
+        input_schema={
+            "type": "object",
+            "required": ["rule_id"],
+            "properties": {"rule_id": {"type": "string"}}
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=DELETE_RULE_TOOL, tool_version=TOOL_VERSION,
+        description="Delete an SMS monitoring rule.",
+        input_schema={
+            "type": "object",
+            "required": ["rule_id"],
+            "properties": {"rule_id": {"type": "string"}}
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=GET_HISTORY_TOOL, tool_version=TOOL_VERSION,
+        description="Get SMS monitoring execution history.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "rule_id": {"type": "string"},
+                "limit": {"type": "integer", "default": 50}
+            }
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=GET_STATS_TOOL, tool_version=TOOL_VERSION,
+        description="Get SMS monitoring statistics.",
+        input_schema={"type": "object"},
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=SUBMIT_FEEDBACK_TOOL, tool_version=TOOL_VERSION,
+        description="Submit feedback on an SMS extraction match.",
+        input_schema={
+            "type": "object",
+            "required": ["match_id", "feedback_type"],
+            "properties": {
+                "match_id": {"type": "string"},
+                "feedback_type": {"type": "string"},
+                "feedback_note": {"type": "string"}
+            }
+        },
+        output_schema={"type": "object"}
+    ))
+
+    registry.register(ToolManifest(
+        tool_name=CREATE_PROPOSAL_TOOL, tool_version=TOOL_VERSION,
+        description="Create a Planner proposal from an SMS match.",
+        input_schema={
+            "type": "object",
+            "required": ["match_id", "proposal_summary", "proposal_items"],
+            "properties": {
+                "match_id": {"type": "string"},
+                "proposal_summary": {"type": "string"},
+                "proposal_items": {"type": "array"}
+            }
+        },
+        output_schema={"type": "object"}
+    ))
 
 
-def create_sms_planner_proposal(
-    request: CreateSmsPlannerProposalRequest,
-) -> CreateSmsPlannerProposalResponse:
-    from app.feature.sms.sms_repository import SmsMatchRepository
-    from app.domains.planner.service import PlannerService
+# ---------------------------------------------------------------------------
+# Executor factory
+# ---------------------------------------------------------------------------
 
-    match_entity = SmsMatchRepository.get_by_id(request.match_id)
-    if match_entity is None:
-        raise ValidationAppError("SMS match not found", details=[])
 
-    if match_entity.get("proposal_status") != "pending":
-        raise ValidationAppError(
-            "Match already has a proposal in state: "
-            f"{match_entity.get('proposal_status')}",
-            details=[],
+def make_sms_executors(sms_service, planner_service, memory_service):
+    executors = {}
+
+    async def create_rule_exec(arguments: dict, context: dict) -> dict:
+        request = CreateSmsMonitoringRuleRequest(
+            instruction=arguments["instruction"],
+            suggested_name=arguments.get("suggested_name"),
+            constraints=arguments.get("constraints"),
         )
+        response = create_sms_monitoring_rule(request)
+        return {
+            "rule_id": response.rule_id,
+            "name": response.name,
+            "status": response.status,
+            "rule_spec": response.rule_spec,
+            "user_summary": response.user_summary,
+            "confirmation_question": response.confirmation_question,
+        }
+    executors[(CREATE_RULE_TOOL, TOOL_VERSION)] = create_rule_exec
 
-    items = [
-        {"label": item.label, "value": item.value, "metadata": item.metadata}
-        for item in request.proposal_items
-    ]
+    async def list_rules_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        only_active = arguments.get("only_active", False)
+        rules = await sms_service.list_rules(user_id, only_active=only_active)
+        return {"rules": rules}
+    executors[(LIST_RULES_TOOL, TOOL_VERSION)] = list_rules_exec
 
-    planner_result = PlannerService.create_proposal(
-        user_id="",  # derived from auth context
-        summary=request.proposal_summary,
-        items=items,
-        expires_at=None,
-        status="pending_approval",
-    )
+    async def get_rule_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments["rule_id"]
+        rule = await sms_service.get_rule(user_id, rule_id)
+        return rule
+    executors[(GET_RULE_TOOL, TOOL_VERSION)] = get_rule_exec
 
-    match_entity["proposal_status"] = "created"
-    SmsMatchRepository.upsert(match_entity)
+    async def update_rule_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments["rule_id"]
+        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.active)
+        return {
+            "rule_id": updated.get("rule_id", rule_id),
+            "status": updated.get("status", "active"),
+            "updated_at_epoch_ms": updated.get("updated_at_epoch_ms", 0),
+        }
+    executors[(UPDATE_RULE_TOOL, TOOL_VERSION)] = update_rule_exec
 
-    return CreateSmsPlannerProposalResponse(
-        proposal_id=planner_result["id"],
-        status=planner_result["status"],
-        created_at_epoch_ms=int(__import__("time").time() * 1000),
-    )
+    async def pause_rule_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments["rule_id"]
+        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.paused)
+        return {
+            "rule_id": updated.get("rule_id", rule_id),
+            "status": updated.get("status", "paused"),
+            "paused_at_epoch_ms": updated.get("updated_at_epoch_ms"),
+        }
+    executors[(PAUSE_RULE_TOOL, TOOL_VERSION)] = pause_rule_exec
+
+    async def resume_rule_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments["rule_id"]
+        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.active)
+        return {
+            "rule_id": updated.get("rule_id", rule_id),
+            "status": updated.get("status", "active"),
+        }
+    executors[(RESUME_RULE_TOOL, TOOL_VERSION)] = resume_rule_exec
+
+    async def delete_rule_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments["rule_id"]
+        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.deleted)
+        return {
+            "rule_id": updated.get("rule_id", rule_id),
+            "deleted_at_epoch_ms": updated.get("updated_at_epoch_ms"),
+        }
+    executors[(DELETE_RULE_TOOL, TOOL_VERSION)] = delete_rule_exec
+
+    async def get_history_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        rule_id = arguments.get("rule_id")
+        limit = arguments.get("limit", 50)
+        history = await sms_service.get_history(user_id, rule_id=rule_id, limit=limit)
+        return {"entries": history}
+    executors[(GET_HISTORY_TOOL, TOOL_VERSION)] = get_history_exec
+
+    async def get_stats_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        stats = await sms_service.get_statistics(user_id)
+        return {
+            "total_messages_processed": stats.get("total_messages", 0),
+            "total_matches": stats.get("total_matches", 0),
+            "total_notifications_sent": stats.get("total_notifications", 0),
+            "total_proposals_created": stats.get("total_proposals", 0),
+            "rule_stats": stats.get("per_rule", []),
+        }
+    executors[(GET_STATS_TOOL, TOOL_VERSION)] = get_stats_exec
+
+    async def submit_feedback_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        match_id = arguments["match_id"]
+        feedback_type = arguments["feedback_type"]
+        result = await sms_service.submit_feedback(
+            user_id=user_id,
+            match_id=match_id,
+            feedback_type=feedback_type,
+            note=arguments.get("feedback_note"),
+            memory_service=memory_service,
+        )
+        return {
+            "match_id": result.get("match_id", match_id),
+            "updated_at_epoch_ms": result.get("updated_at_epoch_ms", 0),
+        }
+    executors[(SUBMIT_FEEDBACK_TOOL, TOOL_VERSION)] = submit_feedback_exec
+
+    async def create_proposal_exec(arguments: dict, context: dict) -> dict:
+        user_id = context.get("user_id")
+        match_id = arguments["match_id"]
+        result = await sms_service.create_planner_proposal(
+            user_id=user_id,
+            match_id=match_id,
+            summary=arguments["proposal_summary"],
+            items=arguments["proposal_items"],
+            planner_service=planner_service,
+        )
+        return {
+            "proposal_id": result.get("proposal_id", match_id),
+            "status": result.get("status", "pending"),
+            "created_at_epoch_ms": result.get("created_at_epoch_ms", 0),
+        }
+    executors[(CREATE_PROPOSAL_TOOL, TOOL_VERSION)] = create_proposal_exec
+
+    return executors

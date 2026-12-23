@@ -44,13 +44,14 @@ class SmsIngestReceiver : BroadcastReceiver() {
                 val sender = messages.firstOrNull()?.originatingAddress ?: "unknown"
                 val body = messages.joinToString("") { it.messageBody ?: "" }
                 val receivedAt = messages.firstOrNull()?.timestampMillis ?: System.currentTimeMillis()
+                val fingerprint = computeFingerprint(sender, receivedAt, body)
                 val sensitive = SmsSensitiveFilter.isSensitiveAuto(body)
 
                 val record = SmsIngestRecord(
-                    id = UUID.randomUUID().toString(),
-                    fingerprint = computeFingerprint(sender, receivedAt, body),
+                    id = fingerprint, // Use stable fingerprint as ID for idempotency
+                    fingerprint = fingerprint,
                     senderAddress = sender,
-                    body = body,
+                    body = if (sensitive) "[SENSITIVE_REDACTED]" else body, // Do not persist raw sensitive body
                     receivedAtEpochMs = receivedAt,
                     partsTotal = messages.size,
                     partsReceived = messages.size,

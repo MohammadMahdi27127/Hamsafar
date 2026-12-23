@@ -386,5 +386,14 @@ class SmsRoomStore(
         const val STATUS_PROCESSED = "processed"
         const val STATUS_SKIPPED = "skipped"
         const val STATUS_FAILED = "failed"
+
+        // Notification statuses
+        const val NOTIFY_PENDING = "pending"
+        const val NOTIFY_CLAIMED = "claimed"
+        const val NOTIFY_DELIVERED = "delivered"
+        const val NOTIFY_SUPPRESSED = "suppressed"
+        const val NOTIFY_RETRY_PENDING = "retry_pending"
+        const val NOTIFY_FAILED = "failed"
+        const val NOTIFY_CANCELLED = "cancelled"
     }
 }

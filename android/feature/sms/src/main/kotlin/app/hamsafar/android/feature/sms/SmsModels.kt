@@ -13,7 +13,10 @@ package app.hamsafar.android.feature.sms
  */
 
 enum class SmsRuleStatus { proposed, approved, active, paused, failed, deleted }
-enum class SmsSemanticIntent { discount, otp, appointment, bank, delivery, payment, promo, info, notification, custom }
+enum class SmsSemanticIntent {
+    discount, otp, appointment, bank, delivery, payment, promo, info, notification, custom,
+    booking, transaction, deadline
+}
 enum class SmsConfidenceBucket { high, medium, low, uncertain }
 
 /** Discount unit for conditions. */
@@ -78,6 +81,8 @@ data class SmsExtraction(
     val containsUrl: Boolean,
     val promoCode: String?,
     val dateMentions: List<Long>,
+    val timeMentions: List<Long> = emptyList(),
+    val paymentDeadlineEpochMs: Long? = null,
     val confidence: Float,
     val bucket: SmsConfidenceBucket
 ) {
@@ -94,6 +99,13 @@ data class SmsExtraction(
         append(",\"expiryEpochMs\":").append(expiryEpochMs ?: "null")
         append(",\"containsUrl\":").append(containsUrl)
         append(",\"promoCode\":").append(promoCode?.let { "\"${escapeJson(it)}\"" } ?: "null")
+        append(",\"dateMentions\":[")
+        dateMentions.forEachIndexed { i, d -> if (i > 0) append(','); append(d) }
+        append(']')
+        append(",\"timeMentions\":[")
+        timeMentions.forEachIndexed { i, t -> if (i > 0) append(','); append(t) }
+        append(']')
+        append(",\"paymentDeadlineEpochMs\":").append(paymentDeadlineEpochMs ?: "null")
         append(",\"confidence\":").append(confidence)
         append(",\"bucket\":\"").append(bucket.name).append('"')
         append('}')

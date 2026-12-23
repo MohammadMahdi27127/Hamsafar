@@ -53,6 +53,8 @@ class SmsWorkerFactory(
     ): ListenableWorker? = when (workerClassName) {
         SmsProcessingWorker::class.java.name ->
             SmsProcessingWorker(appContext, workerParameters, dependencies)
+        SmsRecoveryWorker::class.java.name ->
+            SmsRecoveryWorker(appContext, workerParameters, dependencies)
         else -> null
     }
 }
@@ -66,8 +68,21 @@ object SmsScheduler {
         val request = OneTimeWorkRequestBuilder<SmsProcessingWorker>()
             .setInputData(input)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .addTag("sms-processing")
             .build()
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork("sms-processing-$recordId", ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Enqueues the recovery coordinator to run once.
+     */
+    fun enqueueRecovery(context: Context) {
+        val request = OneTimeWorkRequestBuilder<SmsRecoveryWorker>()
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+            .addTag("sms-recovery")
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork("sms-recovery-coordinator", ExistingWorkPolicy.KEEP, request)
     }
 }

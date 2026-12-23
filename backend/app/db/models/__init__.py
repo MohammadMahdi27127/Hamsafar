@@ -80,6 +80,11 @@ from app.db.models.usage import (  # noqa: F401
 from app.db.models.audit import (  # noqa: F401
     AuditEvent,
 )
+from app.db.models.sms import (  # noqa: F401
+    SmsMonitoringRule,
+    SmsMonitoringHistory,
+    SmsExtractionFeedback,
+)
 
 __all__ = [
     "AgentRun",
@@ -123,6 +128,9 @@ __all__ = [
     "AuditEvent",
     "GmailConnection",
     "GmailSyncState",
+    "SmsMonitoringRule",
+    "SmsMonitoringHistory",
+    "SmsExtractionFeedback",
 ]
 
 

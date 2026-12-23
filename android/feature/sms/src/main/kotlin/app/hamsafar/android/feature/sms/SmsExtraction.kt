@@ -22,7 +22,12 @@ object SmsExtractor {
 
     private val keywordTokens = listOf(
         "discount", "promo", "code", "deal", "sale", "expiry", "valid", "limited",
-        "off", "%", "تخفیف", "کد", "جشنواره", "فروش", "ویژه",
+        "off", "%", "تخفیف", "کد", "جشنواره", "فروش", "ویژه", "حراج",
+        "appointment", "booking", "reserved", "نوبت", "رزرو", "تایید",
+        "bank", "transaction", "transfer", "withdrawal", "deposit", "payment",
+        "بانک", "تراکنش", "برداشت", "واریز", "پرداخت", "مانده", "حساب",
+        "delivery", "shipping", "parcel", "arriving", "مرسوله", "پستی", "ارسال",
+        "deadline", "due", "bill", "مهلت", "تسویه", "صورتحساب"
     )
 
     /** Persian/Arabic-Indic digit ranges (۰-۹ and ٠-٩). */
@@ -78,20 +83,35 @@ object SmsExtractor {
             "ریال" to "Rial", "﷼" to "Rial", "تومان" to "Toman", "دلار" to "Dollar", "$" to "Dollar",
         )
         for ((sym, unit) in currencySymbols) {
-            val idx = ascii.indexOf(sym)
+            val idx = body.indexOf(sym)
             if (idx >= 0) {
-                val num = firstNumber(ascii.substring(idx + sym.length))
-                if (num != null) {
-                    amount = num
+                // Check both before and after the symbol
+                val prefix = ascii.substring(0, idx).trim()
+                val suffix = ascii.substring(idx + sym.length).trim()
+                
+                val numAfter = firstNumber(suffix)
+                if (numAfter != null) {
+                    amount = numAfter
+                    currency = unit
+                    break
+                }
+                
+                val numBefore = lastNumber(prefix)
+                if (numBefore != null) {
+                    amount = numBefore
                     currency = unit
                     break
                 }
             }
         }
 
-        // --- date / expiry extraction ----------------------------------------
+        // --- date / expiry / time extraction ----------------------------------
         var expiryEpochMs: Long? = null
+        var paymentDeadlineEpochMs: Long? = null
         val dateMentions = mutableListOf<Long>()
+        val timeMentions = mutableListOf<Long>()
+
+        // Relative expiry
         val relativeRegex = Regex("""(\d{1,4})\s*(days?|hours?|روز|ساعت)""", RegexOption.IGNORE_CASE)
         for (m in relativeRegex.findAll(ascii)) {
             val n = m.groupValues[1].toIntOrNull() ?: continue
@@ -103,16 +123,47 @@ object SmsExtractor {
             }
             expiryEpochMs = System.currentTimeMillis() + deltaMs
         }
-        val absRegex = Regex("""(\d{4})/(\d{1,2})/(\d{1,2})""")
+
+        // Absolute dates (YYYY/MM/DD or DD/MM/YYYY)
+        val absRegex = Regex("""(\d{1,4})[/-](\d{1,2})[/-](\d{1,4})""")
         for (m in absRegex.findAll(ascii)) {
-            val y = m.groupValues[1].toIntOrNull() ?: continue
-            val mo = m.groupValues[2].toIntOrNull() ?: continue
-            val d = m.groupValues[3].toIntOrNull() ?: continue
-            if (y !in 1990..2200) continue // skip Persian-calendar years (already normalized but out of Gregorian range)
+            val v1 = m.groupValues[1].toInt()
+            val v2 = m.groupValues[2].toInt()
+            val v3 = m.groupValues[3].toInt()
+            
+            var y: Int; var mo: Int; var d: Int
+            if (v1 > 1900) { y = v1; mo = v2; d = v3 }
+            else if (v3 > 1900) { y = v3; mo = v2; d = v1 }
+            else continue
+
+            if (y !in 1990..2200) continue
             val epoch = runCatching {
                 java.time.LocalDate.of(y, mo, d).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
             }.getOrNull() ?: continue
             dateMentions += epoch
+        }
+
+        // Time extraction (HH:MM)
+        val timeRegex = Regex("""(\d{1,2}):(\d{2})(?:\s*(am|pm|ق\.ظ|ب\.ظ))?""", RegexOption.IGNORE_CASE)
+        for (m in timeRegex.findAll(ascii)) {
+            var hh = m.groupValues[1].toInt()
+            val mm = m.groupValues[2].toInt()
+            val ampm = m.groupValues[3].lowercase()
+            
+            if (ampm == "pm" || ampm == "ب.ظ") {
+                if (hh < 12) hh += 12
+            } else if (ampm == "am" || ampm == "ق.ظ") {
+                if (hh == 12) hh = 0
+            }
+            
+            if (hh in 0..23 && mm in 0..59) {
+                timeMentions += (hh * 60 + mm).toLong()
+            }
+        }
+
+        // Payment deadline detection
+        if (body.contains("مهلت") || body.contains("deadline") || body.contains("تسویه")) {
+            paymentDeadlineEpochMs = expiryEpochMs ?: dateMentions.firstOrNull()
         }
 
         // --- URL detection ---------------------------------------------------
@@ -149,6 +200,8 @@ object SmsExtractor {
             containsUrl = containsUrl,
             promoCode = promoCode,
             dateMentions = dateMentions,
+            timeMentions = timeMentions,
+            paymentDeadlineEpochMs = paymentDeadlineEpochMs,
             confidence = confidence,
             bucket = bucket,
         )
@@ -157,12 +210,15 @@ object SmsExtractor {
     private fun detectIntent(body: String, containsUrl: Boolean): SmsSemanticIntent? {
         val lower = body.lowercase()
         return when {
-            lower.contains("تخفیف") || lower.contains("discount") || lower.contains("off") -> SmsSemanticIntent.discount
+            lower.contains("تخفیف") || lower.contains("discount") || lower.contains("off") || lower.contains("حراج") -> SmsSemanticIntent.discount
             lower.contains("نوبت") || lower.contains("appointment") -> SmsSemanticIntent.appointment
+            lower.contains("رزرو") || lower.contains("booking") || lower.contains("reserved") -> SmsSemanticIntent.booking
             lower.contains("بانک") || lower.contains("bank") || lower.contains("تراکنش") ||
-                lower.contains("برداشت") || lower.contains("واریز") -> SmsSemanticIntent.bank
-            lower.contains("ارسال") || lower.contains("delivery") || lower.contains("مرسوله") -> SmsSemanticIntent.delivery
+                lower.contains("برداشت") || lower.contains("واریز") || lower.contains("مانده") -> SmsSemanticIntent.bank
+            lower.contains("ارسال") || lower.contains("delivery") || lower.contains("مرسوله") || lower.contains("پستی") -> SmsSemanticIntent.delivery
             lower.contains("پرداخت") || lower.contains("payment") || lower.contains("فاکتور") -> SmsSemanticIntent.payment
+            lower.contains("مهلت") || lower.contains("deadline") || lower.contains("تسویه") -> SmsSemanticIntent.deadline
+            lower.contains("تراکنش") || lower.contains("transaction") -> SmsSemanticIntent.transaction
             lower.contains("promo") || lower.contains("کد تخفیف") || lower.contains("جشنواره") -> SmsSemanticIntent.promo
             lower.contains("اطلاعیه") || lower.contains("info") || containsUrl -> SmsSemanticIntent.info
             else -> null
@@ -172,6 +228,10 @@ object SmsExtractor {
     /** First decimal/integer number found at the start of (or embedded in) a string. */
     private fun firstNumber(text: String): Double? =
         Regex("""\d[\d,]*(?:\.\d+)?""").find(text)?.value?.replace(",", "")?.toDoubleOrNull()
+
+    /** Last decimal/integer number found in a string. */
+    private fun lastNumber(text: String): Double? =
+        Regex("""\d[\d,]*(?:\.\d+)?""").findAll(text).lastOrNull()?.value?.replace(",", "")?.toDoubleOrNull()
 
     private fun empty() = SmsExtraction(
         keywords = emptyList(),
@@ -183,6 +243,8 @@ object SmsExtractor {
         containsUrl = false,
         promoCode = null,
         dateMentions = emptyList(),
+        timeMentions = emptyList(),
+        paymentDeadlineEpochMs = null,
         confidence = 0f,
         bucket = SmsConfidenceBucket.low,
     )

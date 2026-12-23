@@ -127,9 +127,9 @@ class SmsProcessingWorker(
                         notificationId = notificationId ?: 0,
                         channelId = channelId,
                         status = when {
-                            quiet -> "suppressed"
-                            notificationId != null -> "posted"
-                            else -> "failed"
+                            quiet -> SmsRoomStore.NOTIFY_SUPPRESSED
+                            notificationId != null -> SmsRoomStore.NOTIFY_DELIVERED
+                            else -> SmsRoomStore.NOTIFY_FAILED
                         },
                         postedAtEpochMs = now,
                         updatedAtEpochMs = now,

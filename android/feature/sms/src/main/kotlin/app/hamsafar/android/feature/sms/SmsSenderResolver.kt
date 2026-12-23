@@ -41,12 +41,13 @@ object SmsSenderResolver {
 
     /**
      * Resolve an alias / brand label.
-     * Returns "bank" for Iranian banking short codes starting with 3000,
+     * Returns "bank" for Iranian banking short codes starting with 1000, 2000, 3000, 5000, 9000,
        otherwise looks up the lowercased sender in brandMap.
      */
     fun resolveAlias(sender: String): String? {
         val norm = normalize(sender)
-        if (norm.startsWith("3000")) return "bank"
+        val shortCodePrefixes = listOf("1000", "2000", "3000", "5000", "9000", "98")
+        if (shortCodePrefixes.any { norm.startsWith(it) } && norm.length >= 8) return "bank"
         return brandMap[norm.lowercase()]
     }
 

@@ -61,6 +61,8 @@ class SmsNotifier(private val context: Context) {
         if (!nm.areNotificationsEnabled()) return null
 
         val notificationId = stableNotificationId(match.matchId)
+        
+        // Main tap intent - open Dashboard
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent(Intent.ACTION_MAIN).setPackage(context.packageName)
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -71,11 +73,34 @@ class SmsNotifier(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        // Action: View Details (opens the app)
+        val viewAction = Notification.Action.Builder(
+            null, "مشاهده جزئیات", contentIntent
+        ).build()
+
+        // Action: Dismiss (background)
+        val dismissIntent = Intent(context, SmsNotificationReceiver::class.java).apply {
+            action = SmsNotificationReceiver.ACTION_DISMISS
+            putExtra(SmsNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+            putExtra(SmsNotificationReceiver.EXTRA_MATCH_ID, match.matchId)
+        }
+        val dismissPendingIntent = PendingIntent.getBroadcast(
+            context,
+            notificationId + 100,
+            dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val dismissAction = Notification.Action.Builder(
+            null, "رد کردن", dismissPendingIntent
+        ).build()
+
         val notification = Notification.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle("پیامک رصد‌شده")
             .setContentText("فرستنده: ${match.senderLabel} · اطمینان: ${match.confidenceBucket}")
             .setContentIntent(contentIntent)
+            .addAction(viewAction)
+            .addAction(dismissAction)
             .setAutoCancel(true)
             .build()
 

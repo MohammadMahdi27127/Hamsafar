@@ -22,12 +22,17 @@ from app.agent.planner_read_tools import (
     register_planner_read_tools,
 )
 from app.agent.scanner_tools import register_scanner_tools
+from app.agent.tools.sms_tools import (
+    register_sms_tools,
+    make_sms_executors,
+)
 from app.agent.tool_registry import ToolRegistry
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
 from app.domains.calendar.service import CalendarService
 from app.domains.memory.service import MemoryService
 from app.domains.planner.service import PlannerService
+from app.feature.sms.sms_service import SmsService
 from app.providers.arvan.client import provider_from_settings
 from app.providers.google.client import GoogleHttpCalendarClient
 
@@ -55,18 +60,27 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
     registry = ToolRegistry()
     planner_service = PlannerService(session_factory)
     calendar_service = _calendar_service(settings, runtime)
+    sms_service = SmsService(session_factory)
+    memory_service = MemoryService(session_factory)
+
     planner_executor = make_planner_executor(planner_service)
     register_planner_tools(registry, planner_executor)
     register_planner_read_tools(registry)
     register_calendar_read_tools(registry)
     register_scanner_tools(registry)
+    register_sms_tools(registry)
+
     backend_executors = {(PLANNER_TOOL_NAME, PLANNER_TOOL_VERSION): planner_executor}
     for name, executor in make_planner_tool_executors(planner_service).items():
         backend_executors[(name, READ_TOOL_VERSION)] = executor
     for name, executor in make_calendar_tool_executors(calendar_service).items():
         backend_executors[(name, READ_TOOL_VERSION)] = executor
+    
+    sms_executors = make_sms_executors(sms_service, planner_service, memory_service)
+    for (name, version), executor in sms_executors.items():
+        backend_executors[(name, version)] = executor
+
     resolved_provider = provider if provider is not None else provider_from_settings(settings)
-    memory_service = MemoryService(session_factory)
     components = build_central_agent(
         repository=repository,
         provider=resolved_provider,
