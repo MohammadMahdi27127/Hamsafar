@@ -7,65 +7,62 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
-import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
  * Phase 8 (SMS Intelligence): SMS intelligence schema.
  *
- * Tables added (no existing tables modified):
+ * Tables added (no existing table modified):
  *
- * - `sms_messages` — raw SMS body records with retention limits; each row
- *   has a TTL column for automatic expiry. Messages are kept only as long as
- *   needed for local rule evaluation and retention policy; then purged.
- *   The complete body is NEVER transmitted to any remote endpoint.
+ * - `sms_messages` — on-device SMS records (raw body + processing state).
+ *   The raw body is retained only for local rule evaluation and is purged
+ *   per retention policy. It is NEVER transmitted to any remote endpoint.
  *
- * - `sms_rules` — persisted monitoring rule definitions (versioned schema,
- *   lifecycle status, approved conditions, authorized actions). Reference
- *   only; the authoritative source is the Android device local store.
+ * - `sms_rules` — persisted monitoring rule definitions (versioned spec JSON,
+ *   lifecycle status). The authoritative copy lives on the device.
  *
  * - `sms_rule_executions` — one row per rule-against-message evaluation
- *   result (sanitized, no raw body).
+ *   result (sanitized: no raw body).
  *
- * - `sms_matches` — record of messages that matched one or more active rules
- *   (structured extraction only).
+ * - `sms_matches` — sanitized structured matches (extraction only).
  *
- * - `sms_notification_deliveries` — persistent dedup tracking for
- *   notification posting.
+ * - `sms_notification_deliveries` — persistent notification dedup tracking.
  *
- * - `sms_pending_proposals` — proposals created from SMS extraction, awaiting
- *   user approval before Planner integration.
+ * - `sms_pending_proposals` — proposals awaiting explicit user approval.
  *
- * - `sms_feedback` — user feedback entries on matches; input to Learning
- *   Memory lifecycle.
+ * - `sms_feedback` — user feedback; input to the Learning Memory lifecycle.
  *
- * The composition root must register [MIGRATION_7_8_SMS] on the database
- * builder (deferred with the app DI scaffolding, B-08).
- *
- * No destructive fallback is used anywhere. The existing Planner, Calendar,
- * Conversation, and Scanner tables are untouched.
+ * The composition root registers [MIGRATION_7_8_SMS] on the database builder.
+ * No destructive fallback is used anywhere; Planner/Calendar/Conversation/
+ * Scanner tables are untouched.
  */
 
-/**
- * Raw SMS body retention record. Kept only as long as the retention policy
- * permits; purged automatically or on user request.
- */
+/** On-device SMS record (raw body + local processing state). */
 @Entity(
     tableName = "sms_messages",
-    indices = [Index(value = ["userId", "receivedAtEpochMs"])]
+    indices = [
+        Index(value = ["userId", "receivedAtEpochMs"]),
+        Index(value = ["fingerprint"], unique = true),
+    ]
 )
 data class SmsMessageEntity(
     @PrimaryKey val id: String,
     val userId: String,
+    val fingerprint: String,
     val sender: String,
     val body: String,
     val receivedAtEpochMs: Long,
     val retentionExpiryEpochMs: Long,
-    var status: String = "active" // active | purged
+    val partsTotal: Int,
+    val partsReceived: Int,
+    val processingStatus: String, // received | processing | processed | skipped | failed
+    val skipReason: String?,
+    val attemptCount: Int,
+    val updatedAtEpochMs: Long
 )
 
-/** Persisted monitoring rule definition. Versioned schema for forward compat. */
+/** Persisted monitoring rule definition. Versioned spec JSON for forward compat. */
 @Entity(
     tableName = "sms_rules",
     indices = [Index(value = ["userId", "status"])]
@@ -74,17 +71,16 @@ data class SmsRuleEntity(
     @PrimaryKey val ruleId: String,
     val userId: String,
     val name: String,
-    val status: String, // active | paused | deleted | failed
+    val status: String, // proposed | approved | active | paused | deleted | failed
     val schemaVersion: Int,
-    val conditionsJson: String, // versioned rule spec JSON
-    val actionsJson: String,
+    val specJson: String, // versioned rule spec JSON (v1)
     val createdInstruction: String?,
     val approvedAtEpochMs: Long?,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long
 )
 
-/** One rule-against-message evaluation execution. */
+/** One rule-against-message evaluation execution (sanitized). */
 @Entity(
     tableName = "sms_rule_executions",
     indices = [Index(value = ["userId", "startedAtEpochMs"])]
@@ -102,7 +98,7 @@ data class SmsRuleExecutionEntity(
     val detailJson: String?
 )
 
-/** Message that matched one or more active rules (sanitized extraction). */
+/** Message that matched an active rule (sanitized extraction, no raw body). */
 @Entity(
     tableName = "sms_matches",
     indices = [Index(value = ["userId", "matchedAtEpochMs"])]
@@ -112,6 +108,7 @@ data class SmsMatchEntity(
     val userId: String,
     val ruleId: String,
     val recordId: String, // sms_messages id
+    val senderLabel: String, // sanitized sender (brand or masked address)
     val matchedAtEpochMs: Long,
     val extractionJson: String,
     val confidenceScore: Float,
@@ -150,10 +147,10 @@ data class SmsPendingProposalEntity(
     val itemsJson: String,
     val status: String, // pending | approved | rejected | expired
     val createdAtEpochMs: Long,
-    var resolvedAtEpochMs: Long? = null
+    val resolvedAtEpochMs: Long?
 )
 
-/** User feedback entry on a match — input to Learning Memory lifecycle. */
+/** User feedback entry on a match — input to the Learning Memory lifecycle. */
 @Entity(
     tableName = "sms_feedback",
     indices = [Index(value = ["userId", "createdAtEpochMs"])]
@@ -170,30 +167,53 @@ data class SmsFeedbackEntity(
 
 /**
  * Blocking DAO (Room synchronous API). The feature adapter exposes the
- * suspending [SmsLocalStore] contract over these calls; callers must invoke
- * off the main thread (background worker / repository scope), exactly like
- * the Planner store adapter.
+ * suspending `SmsLocalStore` contract over these calls; callers must invoke
+ * off the main thread (background worker / repository scope).
  */
 @Dao
 interface SmsDao {
 
     // -- raw messages -------------------------------------------------------
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    fun insertMessage(msg: SmsMessageEntity)
+    /** @return the new rowId, or -1 when the unique fingerprint already exists. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertMessage(msg: SmsMessageEntity): Long
 
-    @Query("SELECT * FROM sms_messages WHERE userId = :userId ORDER BY receivedAtEpochMs DESC LIMIT 1")
-    fun latestMessage(userId: String): SmsMessageEntity?
+    @Query("SELECT * FROM sms_messages WHERE userId = :userId AND id = :id LIMIT 1")
+    fun messageById(userId: String, id: String): SmsMessageEntity?
 
-    @Query("SELECT * FROM sms_messages WHERE userId = :userId AND status = 'active' ORDER BY receivedAtEpochMs DESC LIMIT 50")
-    fun recentMessages(userId: String): List<SmsMessageEntity>
+    @Query("SELECT * FROM sms_messages WHERE userId = :userId AND fingerprint = :fingerprint LIMIT 1")
+    fun messageByFingerprint(userId: String, fingerprint: String): SmsMessageEntity?
 
-    @Query("DELETE FROM sms_messages WHERE status = 'purged' AND receivedAtEpochMs < :cutoff")
-    fun purgeMessages(cutoff: Long)
+    @Query(
+        "SELECT * FROM sms_messages WHERE userId = :userId " +
+            "AND processingStatus IN ('received', 'processing') ORDER BY receivedAtEpochMs ASC LIMIT :limit"
+    )
+    fun pendingMessages(userId: String, limit: Int): List<SmsMessageEntity>
 
-    @Query("UPDATE sms_messages SET status = 'purged' WHERE id IN ("
-        + "SELECT id FROM sms_messages WHERE receivedAtEpochMs < :cutoff AND status = 'active')")
-    fun markMessagesPurged(cutoff: Long)
+    @Query("SELECT * FROM sms_messages WHERE userId = :userId ORDER BY receivedAtEpochMs DESC LIMIT :limit")
+    fun recentMessages(userId: String, limit: Int): List<SmsMessageEntity>
+
+    @Query(
+        "UPDATE sms_messages SET processingStatus = :status, skipReason = :skipReason, " +
+            "attemptCount = attemptCount + 1, updatedAtEpochMs = :now WHERE userId = :userId AND id = :id"
+    )
+    fun updateMessageStatus(userId: String, id: String, status: String, skipReason: String?, now: Long)
+
+    @Query(
+        "UPDATE sms_messages SET body = :body, partsReceived = :partsReceived, updatedAtEpochMs = :now " +
+            "WHERE userId = :userId AND id = :id"
+    )
+    fun updateMessageBody(userId: String, id: String, body: String, partsReceived: Int, now: Long)
+
+    @Query("DELETE FROM sms_messages WHERE userId = :userId AND receivedAtEpochMs < :cutoffEpochMs")
+    fun deleteMessagesOlderThan(userId: String, cutoffEpochMs: Long): Int
+
+    @Query("DELETE FROM sms_messages WHERE userId = :userId")
+    fun deleteAllMessages(userId: String): Int
+
+    @Query("SELECT COUNT(*) FROM sms_messages WHERE userId = :userId")
+    fun countMessages(userId: String): Int
 
     // -- rules --------------------------------------------------------------
 
@@ -206,33 +226,48 @@ interface SmsDao {
     @Query("SELECT * FROM sms_rules WHERE userId = :userId ORDER BY createdAtEpochMs DESC")
     fun rulesForUser(userId: String): List<SmsRuleEntity>
 
-    @Query("UPDATE sms_rules SET status = :status WHERE userId = :userId AND ruleId = :ruleId")
-    fun setRuleStatus(userId: String, ruleId: String, status: String)
+    @Query("SELECT * FROM sms_rules WHERE userId = :userId AND status = 'active' ORDER BY createdAtEpochMs ASC")
+    fun activeRules(userId: String): List<SmsRuleEntity>
+
+    @Query("UPDATE sms_rules SET status = :status, updatedAtEpochMs = :now WHERE userId = :userId AND ruleId = :ruleId")
+    fun setRuleStatus(userId: String, ruleId: String, status: String, now: Long)
+
+    @Query("DELETE FROM sms_rules WHERE userId = :userId AND ruleId = :ruleId")
+    fun deleteRuleRow(userId: String, ruleId: String): Int
+
+    @Query("SELECT COUNT(*) FROM sms_rules WHERE userId = :userId")
+    fun countRules(userId: String): Int
 
     // -- executions ---------------------------------------------------------
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertExecution(exec: SmsRuleExecutionEntity)
 
-    @Query("SELECT * FROM sms_rule_executions WHERE userId = :userId AND ruleId = :ruleId ORDER BY startedAtEpochMs DESC LIMIT 50")
-    fun executionsForRule(userId: String, ruleId: String): List<SmsRuleExecutionEntity>
+    @Query("SELECT * FROM sms_rule_executions WHERE userId = :userId AND ruleId = :ruleId ORDER BY startedAtEpochMs DESC LIMIT :limit")
+    fun executionsForRule(userId: String, ruleId: String, limit: Int): List<SmsRuleExecutionEntity>
 
-    @Query("SELECT * FROM sms_rule_executions WHERE userId = :userId ORDER BY startedAtEpochMs DESC LIMIT 100")
-    fun recentExecutions(userId: String): List<SmsRuleExecutionEntity>
+    @Query("SELECT * FROM sms_rule_executions WHERE userId = :userId ORDER BY startedAtEpochMs DESC LIMIT :limit")
+    fun recentExecutions(userId: String, limit: Int): List<SmsRuleExecutionEntity>
 
     // -- matches ------------------------------------------------------------
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertMatch(match: SmsMatchEntity)
 
-    @Query("SELECT * FROM sms_matches WHERE userId = :userId AND ruleId = :ruleId ORDER BY matchedAtEpochMs DESC LIMIT 50")
-    fun matchesForRule(userId: String, ruleId: String): List<SmsMatchEntity>
+    @Query("SELECT * FROM sms_matches WHERE userId = :userId AND matchId = :matchId LIMIT 1")
+    fun matchById(userId: String, matchId: String): SmsMatchEntity?
 
-    @Query("SELECT * FROM sms_matches WHERE userId = :userId ORDER BY matchedAtEpochMs DESC LIMIT 100")
-    fun recentMatches(userId: String): List<SmsMatchEntity>
+    @Query("SELECT * FROM sms_matches WHERE userId = :userId AND ruleId = :ruleId ORDER BY matchedAtEpochMs DESC LIMIT :limit")
+    fun matchesForRule(userId: String, ruleId: String, limit: Int): List<SmsMatchEntity>
 
-    @Query("UPDATE sms_matches SET feedbackUseful = :useful, feedbackNote = :note WHERE matchId = :matchId")
-    fun updateMatchFeedback(matchId: String, useful: Boolean?, note: String?)
+    @Query("SELECT * FROM sms_matches WHERE userId = :userId ORDER BY matchedAtEpochMs DESC LIMIT :limit")
+    fun recentMatches(userId: String, limit: Int): List<SmsMatchEntity>
+
+    @Query("UPDATE sms_matches SET feedbackUseful = :useful, feedbackNote = :note WHERE userId = :userId AND matchId = :matchId")
+    fun updateMatchFeedback(userId: String, matchId: String, useful: Boolean?, note: String?)
+
+    @Query("SELECT COUNT(*) FROM sms_matches WHERE userId = :userId")
+    fun countMatches(userId: String): Int
 
     // -- notification deliveries --------------------------------------------
 
@@ -242,112 +277,146 @@ interface SmsDao {
     @Query("SELECT * FROM sms_notification_deliveries WHERE userId = :userId AND matchId = :matchId LIMIT 1")
     fun notificationByMatchId(userId: String, matchId: String): SmsNotificationDeliveryEntity?
 
-    @Query("SELECT * FROM sms_notification_deliveries WHERE userId = :userId ORDER BY postedAtEpochMs DESC LIMIT 100")
-    fun recentNotifications(userId: String): List<SmsNotificationDeliveryEntity>
+    @Query("SELECT * FROM sms_notification_deliveries WHERE userId = :userId ORDER BY postedAtEpochMs DESC LIMIT :limit")
+    fun recentNotifications(userId: String, limit: Int): List<SmsNotificationDeliveryEntity>
 
-    @Query("UPDATE sms_notification_deliveries SET status = :status, updatedAtEpochMs = :now WHERE id = :id")
-    fun updateNotificationStatus(deliveryId: String, status: String, now: Long)
+    @Query("UPDATE sms_notification_deliveries SET status = :status, updatedAtEpochMs = :now WHERE userId = :userId AND id = :deliveryId")
+    fun updateNotificationStatus(userId: String, deliveryId: String, status: String, now: Long)
+
+    @Query("SELECT COUNT(*) FROM sms_notification_deliveries WHERE userId = :userId")
+    fun countNotifications(userId: String): Int
 
     // -- pending proposals --------------------------------------------------
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertPendingProposal(proposal: SmsPendingProposalEntity)
 
-    @Query("SELECT * FROM sms_pending_proposals WHERE userId = :userId AND matchId = :matchId LIMIT 1")
-    fun pendingProposalById(userId: String, matchId: String): SmsPendingProposalEntity?
+    @Query("SELECT * FROM sms_pending_proposals WHERE userId = :userId AND proposalId = :proposalId LIMIT 1")
+    fun proposalById(userId: String, proposalId: String): SmsPendingProposalEntity?
 
     @Query("SELECT * FROM sms_pending_proposals WHERE userId = :userId ORDER BY createdAtEpochMs DESC")
     fun pendingProposals(userId: String): List<SmsPendingProposalEntity>
 
-    @Query("UPDATE sms_pending_proposals SET status = :status, resolvedAtEpochMs = :now WHERE proposalId = :proposalId")
-    fun updateProposalStatus(proposalId: String, status: String, now: Long)
+    @Query("UPDATE sms_pending_proposals SET status = :status, resolvedAtEpochMs = :now WHERE userId = :userId AND proposalId = :proposalId")
+    fun updateProposalStatus(userId: String, proposalId: String, status: String, now: Long)
+
+    @Query("SELECT COUNT(*) FROM sms_pending_proposals WHERE userId = :userId")
+    fun countProposals(userId: String): Int
 
     // -- feedback -----------------------------------------------------------
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertFeedback(feedback: SmsFeedbackEntity)
 
-    @Query("SELECT * FROM sms_feedback WHERE userId = :userId AND matchId = :matchId LIMIT 1")
+    @Query("SELECT * FROM sms_feedback WHERE userId = :userId AND matchId = :matchId ORDER BY createdAtEpochMs DESC LIMIT 1")
     fun feedbackForMatch(userId: String, matchId: String): SmsFeedbackEntity?
 
-    @Query("SELECT * FROM sms_feedback WHERE userId = :userId ORDER BY createdAtEpochMs DESC LIMIT 50")
-    fun recentFeedback(userId: String): List<SmsFeedbackEntity>
+    @Query("SELECT * FROM sms_feedback WHERE userId = :userId ORDER BY createdAtEpochMs DESC LIMIT :limit")
+    fun recentFeedback(userId: String, limit: Int): List<SmsFeedbackEntity>
+
+    @Query("DELETE FROM sms_feedback WHERE userId = :userId")
+    fun deleteAllFeedback(userId: String): Int
+
+    @Query("DELETE FROM sms_matches WHERE userId = :userId")
+    fun deleteAllMatches(userId: String): Int
+
+    @Query("DELETE FROM sms_pending_proposals WHERE userId = :userId")
+    fun deleteAllProposals(userId: String): Int
+
+    @Query("DELETE FROM sms_notification_deliveries WHERE userId = :userId")
+    fun deleteAllNotifications(userId: String): Int
+
+    @Query("DELETE FROM sms_rule_executions WHERE userId = :userId")
+    fun deleteAllExecutions(userId: String): Int
 }
 
 /**
- * v7 -> v8: adds SMS intelligence schema tables. Existing Planner,
- * Calendar, Conversation, Scanner tables are untouched.
+ * v7 -> v8: adds the SMS intelligence schema. Existing Planner,
+ * Calendar, Conversation and Scanner tables are untouched. The generated
+ * DDL matches the Room entity definitions exactly so post-migration
+ * schema validation passes.
  */
 val MIGRATION_7_8_SMS: Migration = object : Migration(7, 8) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_messages` (`id` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `sender` TEXT NOT NULL, `body` TEXT NOT NULL, " +
-            "`receivedAtEpochMs` INTEGER NOT NULL, `retentionExpiryEpochMs` INTEGER NOT NULL, " +
-            "`status` TEXT NOT NULL DEFAULT 'active', PRIMARY KEY(`id`))"
+            "CREATE TABLE IF NOT EXISTS `sms_messages` (" +
+                "`id` TEXT NOT NULL, `userId` TEXT NOT NULL, `fingerprint` TEXT NOT NULL, " +
+                "`sender` TEXT NOT NULL, `body` TEXT NOT NULL, `receivedAtEpochMs` INTEGER NOT NULL, " +
+                "`retentionExpiryEpochMs` INTEGER NOT NULL, `partsTotal` INTEGER NOT NULL, " +
+                "`partsReceived` INTEGER NOT NULL, `processingStatus` TEXT NOT NULL, `skipReason` TEXT, " +
+                "`attemptCount` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_messages_userId_receivedAtEpochMs` " +
                 "ON `sms_messages` (`userId`, `receivedAtEpochMs`)"
         )
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_rules` (`ruleId` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `name` TEXT, `status` TEXT, `schemaVersion` INTEGER, " +
-            "`conditionsJson` TEXT, `actionsJson` TEXT, `createdInstruction` TEXT, " +
-            "`approvedAtEpochMs` INTEGER, `createdAtEpochMs` INTEGER NOT NULL, " +
-            "`updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`ruleId`))"
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_messages_fingerprint` " +
+                "ON `sms_messages` (`fingerprint`)"
+        )
+
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `sms_rules` (" +
+                "`ruleId` TEXT NOT NULL, `userId` TEXT NOT NULL, `name` TEXT NOT NULL, " +
+                "`status` TEXT NOT NULL, `schemaVersion` INTEGER NOT NULL, `specJson` TEXT NOT NULL, " +
+                "`createdInstruction` TEXT, `approvedAtEpochMs` INTEGER, `createdAtEpochMs` INTEGER NOT NULL, " +
+                "`updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`ruleId`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_rules_userId_status` " +
                 "ON `sms_rules` (`userId`, `status`)"
         )
+
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_rule_executions` (`id` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, `recordId` TEXT NOT NULL, " +
-            "`startedAtEpochMs` INTEGER NOT NULL, `completedAtEpochMs` INTEGER, " +
-            "`outcome` TEXT, `confidenceScore` REAL, `errorCode` TEXT, `detailJson` TEXT, " +
-            "PRIMARY KEY(`id`))"
+            "CREATE TABLE IF NOT EXISTS `sms_rule_executions` (" +
+                "`id` TEXT NOT NULL, `userId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, `recordId` TEXT NOT NULL, " +
+                "`startedAtEpochMs` INTEGER NOT NULL, `completedAtEpochMs` INTEGER, `outcome` TEXT NOT NULL, " +
+                "`confidenceScore` REAL, `errorCode` TEXT, `detailJson` TEXT, PRIMARY KEY(`id`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_rule_executions_userId_startedAtEpochMs` " +
                 "ON `sms_rule_executions` (`userId`, `startedAtEpochMs`)"
         )
+
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_matches` (`matchId` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, `recordId` TEXT NOT NULL, " +
-            "`matchedAtEpochMs` INTEGER NOT NULL, `extractionJson` TEXT NOT NULL, " +
-            "`confidenceScore` REAL NOT NULL, `confidenceBucket` TEXT NOT NULL, " +
-            "`feedbackUseful` INTEGER, `feedbackNote` TEXT, PRIMARY KEY(`matchId`))"
+            "CREATE TABLE IF NOT EXISTS `sms_matches` (" +
+                "`matchId` TEXT NOT NULL, `userId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, `recordId` TEXT NOT NULL, " +
+                "`senderLabel` TEXT NOT NULL, `matchedAtEpochMs` INTEGER NOT NULL, `extractionJson` TEXT NOT NULL, " +
+                "`confidenceScore` REAL NOT NULL, `confidenceBucket` TEXT NOT NULL, `feedbackUseful` INTEGER, " +
+                "`feedbackNote` TEXT, PRIMARY KEY(`matchId`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_matches_userId_matchedAtEpochMs` " +
                 "ON `sms_matches` (`userId`, `matchedAtEpochMs`)"
         )
+
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_notification_deliveries` (`id` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, `notificationChannel` TEXT NOT NULL, " +
-            "`notificationId` INTEGER NOT NULL, `status` TEXT NOT NULL DEFAULT 'posted', " +
-            "`postedAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+            "CREATE TABLE IF NOT EXISTS `sms_notification_deliveries` (" +
+                "`id` TEXT NOT NULL, `userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, " +
+                "`notificationChannel` TEXT NOT NULL, `notificationId` INTEGER NOT NULL, `status` TEXT NOT NULL, " +
+                "`postedAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_notification_deliveries_userId_matchId` " +
                 "ON `sms_notification_deliveries` (`userId`, `matchId`)"
         )
+
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_pending_proposals` (`proposalId` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, " +
-            "`summary` TEXT NOT NULL, `itemsJson` TEXT NOT NULL, `status` TEXT NOT NULL DEFAULT 'pending', " +
-            "`createdAtEpochMs` INTEGER NOT NULL, `resolvedAtEpochMs` INTEGER, PRIMARY KEY(`proposalId`))"
+            "CREATE TABLE IF NOT EXISTS `sms_pending_proposals` (" +
+                "`proposalId` TEXT NOT NULL, `userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, " +
+                "`summary` TEXT NOT NULL, `itemsJson` TEXT NOT NULL, `status` TEXT NOT NULL, " +
+                "`createdAtEpochMs` INTEGER NOT NULL, `resolvedAtEpochMs` INTEGER, PRIMARY KEY(`proposalId`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_pending_proposals_userId_status` " +
                 "ON `sms_pending_proposals` (`userId`, `status`)"
         )
+
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `sms_feedback` (`id` TEXT NOT NULL, " +
-            "`userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, " +
-            "`feedbackType` TEXT NOT NULL, `feedbackNote` TEXT, `createdAtEpochMs` INTEGER NOT NULL, " +
-            "PRIMARY KEY(`id`))"
+            "CREATE TABLE IF NOT EXISTS `sms_feedback` (" +
+                "`id` TEXT NOT NULL, `userId` TEXT NOT NULL, `matchId` TEXT NOT NULL, `ruleId` TEXT NOT NULL, " +
+                "`feedbackType` TEXT NOT NULL, `feedbackNote` TEXT, `createdAtEpochMs` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`id`))"
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_sms_feedback_userId_createdAtEpochMs` " +

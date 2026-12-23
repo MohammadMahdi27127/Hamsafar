@@ -1,5 +1,7 @@
 package app.hamsafar.android.feature.sms
 
+import java.util.Locale
+
 /**
  * Normalization and alias resolution for sender addresses.
  *
@@ -46,5 +48,37 @@ object SmsSenderResolver {
         val norm = normalize(sender)
         if (norm.startsWith("3000")) return "bank"
         return brandMap[norm.lowercase()]
+    }
+
+    /**
+     * Does [sender] satisfy a rule sender condition ([value] / optional [alias])?
+     * Matches when either the normalized value or the resolved alias equals/contains
+     * the normalized sender (short codes and brand names both supported).
+     */
+    fun matches(value: String, alias: String?, sender: String): Boolean {
+        val normSender = normalize(sender)
+        if (normSender.isEmpty()) return false
+        val targets = buildList {
+            add(normalize(value))
+            alias?.let { add(normalize(it)) }
+            resolveAlias(sender)?.let { add(normalize(it)) }
+        }.filter { it.isNotEmpty() }
+        return targets.any { target ->
+            normSender == target || normSender.contains(target) || target.contains(normSender)
+        }
+    }
+
+    /**
+     * Privacy-preserving sender label for persistence. Phone numbers have their
+     * middle digits masked; short codes / brand names are returned trimmed.
+     * The full phone number is never stored in a match record.
+     */
+    fun masked(sender: String): String {
+        val trimmed = sender.trim()
+        val digits = trimmed.filter { it.isDigit() }
+        val isPhoneNumber = digits.length >= 7 && trimmed.all { it.isDigit() || it == '+' || it == ' ' }
+        if (!isPhoneNumber) return if (trimmed.length > 40) trimmed.take(40) + "…" else trimmed
+        if (digits.length <= 6) return trimmed
+        return digits.take(3) + "***" + digits.takeLast(3)
     }
 }

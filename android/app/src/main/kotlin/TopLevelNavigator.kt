@@ -21,6 +21,7 @@ object AppRoutes {
     const val CALENDAR  = "calendar"
     const val PLUGINS   = "plugins"
     const val HISTORY   = "history"
+    const val SMS       = "sms"
 }
 
 interface TopLevelNavigator {

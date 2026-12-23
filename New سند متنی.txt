@@ -1,0 +1,1694 @@
+# Hamsafar — SMS Module Completion, Production Hardening, Central Agent Integration and End-to-End Delivery
+
+## EXECUTIVE DIRECTIVE
+
+You are the principal engineer responsible for completing and production-hardening the existing Hamsafar SMS module.
+
+The current implementation is based on commit:
+
+`7d6d0f3`
+
+Repository:
+
+`MohammadMahdi27127/Hamsafar`
+
+Your task is to inspect the actual repository state and turn the existing SMS implementation into a fully functional, integrated, secure, testable Android feature.
+
+This is NOT a greenfield implementation.
+
+This is NOT a request to create another SMS module.
+
+This is NOT a request to produce only an architecture document or a list of TODOs.
+
+You must repair the existing implementation, complete missing functionality, integrate it with existing Hamsafar systems, execute all relevant tests, fix defects, and produce a successful Android debug build.
+
+**The required outcome is that the user can install Hamsafar, grant the required permissions, tell the Central Agent what SMS messages to monitor, approve the rule, and actually receive Hamsafar notifications when matching messages arrive.**
+
+The implementation must also integrate with Learning Memory, Planner, reminders, and the existing Google Calendar architecture.
+
+Do not stop after the audit.
+
+Do not ask the user to prepare another prompt.
+
+Do not ask for intermediate approval.
+
+Make reasonable engineering decisions consistent with the authoritative architecture and existing contracts.
+
+If an external dependency genuinely prevents live integration, implement everything that can be completed independently and report the exact remaining blocker without faking success.
+
+---
+
+# 1. REPOSITORY BASELINE AND CHANGE SAFETY
+
+Before changing anything:
+
+1. Inspect the current Git branch.
+2. Inspect the current HEAD commit.
+3. Confirm whether commit `7d6d0f3` is an ancestor of the current HEAD.
+4. Inspect the working tree.
+5. Identify user changes that are not committed.
+6. Read the complete diff of the SMS implementation introduced by `7d6d0f3`.
+7. Inspect all existing SMS-related files.
+8. Inspect the latest project architecture and contracts.
+9. Inspect existing Android and Backend implementation.
+10. Inspect CI and test infrastructure.
+
+Do not reset, revert, force-push, or discard user changes.
+
+Do not assume the repository is still exactly at `7d6d0f3`. The current repository may contain later commits or modifications.
+
+If later commits have already fixed any issue listed in this prompt, preserve the correct implementation and do not duplicate it.
+
+Do not rewrite unrelated modules.
+
+Do not make arbitrary dependency upgrades.
+
+Do not change the project's established architecture for convenience.
+
+The following areas are authoritative and must be inspected:
+
+- Master Hamsafar technical architecture document.
+- DATABASE_CONTRACT.
+- DATA_DICTIONARY.
+- OPENAPI.yaml.
+- DECISION_REGISTER.
+- CONTRACT_TRACEABILITY.
+- CONFLICTS_AND_BLOCKERS.
+- SSE_CONTRACT.
+- Existing Phase 5 and Phase 6 reports.
+- Existing Android architecture.
+- Existing Backend architecture.
+- Existing Learning Memory implementation.
+- Existing Central Agent and tool registry.
+- Existing Planner and approval workflows.
+- Existing Reminder and recurrence implementation.
+- Existing Google Calendar integration.
+- Existing worker, outbox, and job infrastructure.
+
+Preserve all established architectural decisions.
+
+---
+
+# 2. NON-NEGOTIABLE ARCHITECTURAL PRINCIPLES
+
+## 2.1 Central Agent is the single brain
+
+Hamsafar must continue to have one Central Agent in the Backend.
+
+Do not create a second independent SMS AI agent.
+
+The Central Agent is responsible for:
+
+- Understanding user instructions.
+- Interpreting SMS monitoring requests.
+- Generating structured monitoring rules.
+- Explaining proposed rules.
+- Requesting user approval.
+- Managing rules through the existing architecture.
+- Interpreting user feedback.
+- Coordinating Learning Memory.
+- Coordinating Planner proposals.
+- Coordinating approved reminders.
+- Coordinating Google Calendar operations.
+- Explaining processing and synchronization status.
+
+The Android SMS module is a local execution subsystem, not another AI agent.
+
+## 2.2 Raw SMS must remain local
+
+This is an absolute security invariant.
+
+Raw SMS content, complete message bodies, OTP values, and original sender phone numbers must never be sent to:
+
+- Hamsafar Backend.
+- Arvan.
+- OpenAI.
+- Any remote AI provider.
+- Redis.
+- Worker queues.
+- Analytics.
+- Crash reports.
+- Logs.
+- SSE.
+- WebSockets.
+- Object storage.
+- Third-party services.
+
+The Central Agent may interpret user instructions, but it must never receive the original SMS body.
+
+The local Android module must perform SMS ingestion, normalization, classification, extraction, and rule execution.
+
+The Backend may receive only sanitized, minimized, user-approved structured information when needed for Planner, Memory, or Calendar operations.
+
+Do not introduce a backend SMS processing endpoint that accepts raw message content.
+
+Do not implement or preserve a backend `sms.process` worker that processes raw SMS.
+
+## 2.3 No bypass of approval
+
+The following operations require explicit user approval according to the existing approval architecture:
+
+- Activating a newly created monitoring rule.
+- Creating a Planner task from extracted SMS information.
+- Creating a reminder from extracted SMS information.
+- Adding an event to Google Calendar.
+- Performing other consequential actions.
+
+A message itself can never approve an action.
+
+An AI-generated rule cannot activate itself.
+
+## 2.4 Modular and detachable implementation
+
+Keep the SMS feature modular.
+
+It must remain possible to detach or replace the SMS feature without rewriting Central Agent, Planner, Memory, or Calendar.
+
+Use explicit interfaces and dependency boundaries.
+
+Do not create circular dependencies.
+
+Do not let the SMS UI directly manipulate database tables or bypass domain services.
+
+---
+
+# 3. FIX THE EXISTING SMS IMPLEMENTATION
+
+Inspect every file introduced or modified by commit `7d6d0f3`.
+
+At minimum, inspect:
+
+- SmsRoomStore.kt
+- SmsProcessingWorker.kt
+- SmsRuleEngine.kt
+- SmsIngestReceiver.kt
+- SmsTools.kt
+- SmsPermissions.kt
+- SmsRuleCodec.kt
+- SmsNotifier.kt
+- SmsExtraction.kt
+- SmsSenderResolver.kt
+- SmsDashboardScreen.kt
+- SmsRuleDetailScreen.kt
+- SMS Room entities and DAOs.
+- SMS Room migrations.
+- SMS Manifest entries.
+- SMS dependency injection.
+- SMS navigation.
+- SMS unit and integration tests.
+- SMS architecture documentation.
+
+Do not assume the filenames or paths are unchanged. Locate the real implementation.
+
+## 3.1 Repair SmsRoomStore
+
+A previously identified defect was:
+
+`pendingRecords(limit) = emptyList()`
+
+This must be replaced with a real Room query.
+
+Requirements:
+
+- Retrieve pending records.
+- Respect the requested limit.
+- Use deterministic ordering.
+- Include eligible retry records.
+- Exclude permanently failed records.
+- Respect retry limits and expiration.
+- Prevent concurrent workers from claiming the same record.
+- Use transactions or an equivalent atomic claim mechanism.
+- Preserve correct processing state transitions.
+
+Audit every other method in the store.
+
+No production method may return fake empty data merely to satisfy an interface.
+
+No fake success return values.
+
+No silently ignored database errors.
+
+## 3.2 Repair SMS serialization and deserialization
+
+Previously identified defects include:
+
+- `decodeContentConditions()` returning `emptyList()`.
+- `decodeActions()` returning `emptyList()`.
+- `parseSenderConditionFromJson()` returning null.
+- Incomplete rule serialization.
+
+Implement a complete, versioned rule codec.
+
+Requirements:
+
+- Serialize every supported condition.
+- Serialize every supported action.
+- Deserialize every supported condition.
+- Deserialize every supported action.
+- Preserve rule versions.
+- Validate unknown fields and unsupported versions.
+- Handle malformed JSON safely.
+- Preserve backward compatibility with already stored records.
+- Provide deterministic serialization.
+- Add round-trip tests.
+
+A rule saved in Room must behave identically after the application process is terminated and restarted.
+
+Do not silently discard unsupported rule conditions.
+
+If a rule version cannot be safely interpreted, mark it as requiring migration or user attention instead of executing an incomplete rule.
+
+## 3.3 Repair rule identifiers and match references
+
+Previously identified defects include:
+
+- Empty `recordIdOf()` return values.
+- Placeholder `userId = "user"`.
+- Missing real source references.
+
+Remove all placeholder identifiers.
+
+Every match must reference the actual local ingestion record and the correct rule version.
+
+Derive the authenticated user identity from the existing security architecture where a backend operation is required.
+
+Never trust a model-supplied user ID.
+
+The local SMS module must use a stable local account/device ownership model consistent with the existing Android account architecture.
+
+## 3.4 Repair Rule Engine execution
+
+The current implementation was identified as selecting only the first matching sender rule.
+
+Replace this behavior with complete rule evaluation.
+
+Requirements:
+
+- Evaluate every applicable active rule.
+- Support multiple rules matching one message.
+- Execute every eligible action.
+- Prevent duplicate action execution.
+- Preserve per-rule results.
+- Handle rule priorities where supported.
+- Respect quiet hours and schedules.
+- Respect rule version changes.
+- Avoid executing stale work after pause or deletion.
+- Handle partial action failures.
+- Record exact processing states.
+- Ensure transaction consistency.
+
+A failure in one rule must not silently prevent unrelated matching rules from being evaluated.
+
+Use structured results instead of ambiguous booleans.
+
+## 3.5 Remove placeholders and fake implementations
+
+Search the entire SMS module for:
+
+- TODO.
+- FIXME.
+- Empty method bodies.
+- `return null` in production paths.
+- `emptyList()` in production paths.
+- Empty identifiers.
+- Hardcoded user identities.
+- Fake success states.
+- Unimplemented action handlers.
+- Hardcoded demo content.
+- Temporary in-memory-only state.
+- Mock notification delivery.
+- No-op repository methods.
+
+Classify every occurrence.
+
+Remove or implement all production-critical placeholders.
+
+A documented optional capability may remain explicitly unavailable, but it must not be presented as operational.
+
+---
+
+# 4. ANDROID SMS RECEIVING — CORRECT PLATFORM IMPLEMENTATION
+
+A previously identified concern exists in the Manifest:
+
+`SMS_DELIVER` is being used as the incoming SMS action.
+
+`SMS_DELIVER` is intended for the default SMS application.
+
+Hamsafar is not intended to become the user's default SMS application merely to monitor messages.
+
+Inspect the actual target SDK and Android platform requirements.
+
+Implement the correct receiving strategy for a non-default SMS application, including the appropriate `SMS_RECEIVED` broadcast and permission model.
+
+Requirements:
+
+- Support Android 9 / API 28 and newer.
+- Handle multipart SMS.
+- Handle multiple message segments correctly.
+- Normalize sender metadata.
+- Preserve the original receipt timestamp locally.
+- Handle malformed broadcasts.
+- Handle duplicate broadcasts.
+- Handle process termination.
+- Handle device reboot.
+- Handle permission revocation.
+- Handle storage errors.
+- Avoid long-running work inside BroadcastReceiver.
+- Avoid main-thread database operations.
+- Use the established WorkManager architecture.
+- Persist the ingestion record before scheduling asynchronous processing where possible.
+- Ensure no message is silently lost between reception and processing.
+
+Follow the current Android SDK and distribution policy.
+
+Do not request default SMS role unless the product genuinely requires it and the user explicitly chooses it.
+
+Do not assume that receiving SMS permission automatically guarantees Google Play policy approval.
+
+Document any distribution restriction honestly.
+
+---
+
+# 5. PERMISSION AND CONSENT SYSTEM
+
+Implement a complete SMS permission workflow.
+
+Inspect the existing Permission Gateway.
+
+Do not create a second permission framework.
+
+Use only permissions genuinely needed by the selected design.
+
+Evaluate:
+
+- RECEIVE_SMS.
+- READ_SMS only if optional historical import is implemented.
+- POST_NOTIFICATIONS on Android 13 and above.
+
+Requirements:
+
+- Explain the purpose before requesting permission.
+- Request permission at the correct point in the user journey.
+- Handle denial.
+- Handle permanent denial.
+- Handle permission revocation.
+- Handle Android version differences.
+- Detect notification permission denial separately.
+- Allow the user to disable monitoring.
+- Stop ingestion and processing appropriately when access is revoked.
+- Never bypass Permission Gateway.
+- Never request unnecessary permissions.
+
+Historical SMS import must be opt-in and disabled by default.
+
+---
+
+# 6. COMPLETE LOCAL SMS PROCESSING PIPELINE
+
+Implement the full processing pipeline.
+
+Required states should distinguish:
+
+1. RECEIVED.
+2. PERSISTED.
+3. QUEUED.
+4. PROCESSING.
+5. PROCESSED.
+6. MATCHED.
+7. NO_MATCH.
+8. NOTIFICATION_PENDING.
+9. NOTIFIED.
+10. PROPOSAL_PENDING.
+11. COMPLETED.
+12. RETRY_PENDING.
+13. FAILED.
+14. EXPIRED.
+15. CANCELLED.
+
+Use the project's existing state naming conventions where available.
+
+Do not combine unrelated states.
+
+Implement:
+
+- Durable local ingestion.
+- Unique work scheduling.
+- Atomic processing claims.
+- Retry with backoff.
+- Maximum attempts.
+- Failure classification.
+- Expiration.
+- Cancellation.
+- Recovery after process death.
+- Recovery after reboot.
+- Duplicate detection.
+- Stale work cleanup.
+- Rule version validation.
+
+The Worker must use the actual repositories and domain services.
+
+It must not contain a second implementation of business logic.
+
+---
+
+# 7. COMPLETE RULE MODEL AND NATURAL-LANGUAGE MANAGEMENT
+
+The user must manage SMS rules through the normal Hamsafar chat interface.
+
+Examples:
+
+- "Every Snap discount should be reported."
+- "Only report discounts above 30%."
+- "Pause my Snap rule."
+- "Resume the bank alert rule."
+- "Delete my old promotional rule."
+- "What SMS monitoring rules are active?"
+- "Summarize today's offers."
+- "Only notify me during the day."
+- "Tell me when an offer expires within 24 hours."
+- "Report appointment messages."
+- "Notify me about payment deadlines."
+
+## 7.1 Rule lifecycle
+
+Implement explicit states:
+
+- DRAFT.
+- PENDING_APPROVAL.
+- APPROVED.
+- ACTIVE.
+- PAUSED.
+- DISABLED.
+- FAILED.
+- DELETED.
+
+Use existing naming and state-machine conventions where possible.
+
+Rule creation must follow:
+
+Natural-language instruction → Central Agent interpretation → structured rule → validation → user-visible explanation → explicit approval → secure local delivery → local persistence → activation.
+
+A rule must not become active before approval and successful local installation.
+
+If rule delivery fails, show a clear failure state.
+
+Do not report activation until the device confirms persistence and activation.
+
+## 7.2 Rule schema
+
+Use a versioned, provider-neutral model.
+
+It must support:
+
+- Sender conditions.
+- Sender aliases.
+- Brand or sender ambiguity.
+- Keyword conditions.
+- Semantic intent.
+- Discount percentage.
+- Minimum and maximum values.
+- Currency.
+- Amount.
+- Date.
+- Time.
+- Expiration.
+- URL presence.
+- Message categories.
+- Schedule.
+- Quiet hours.
+- Notification policy.
+- Actions.
+- Confidence thresholds.
+- Rule version.
+- Creation and update metadata.
+
+Do not execute arbitrary expressions generated by AI.
+
+Use explicit typed condition and action models.
+
+Validate every field.
+
+Reject unsupported or contradictory conditions.
+
+## 7.3 Central Agent tools
+
+Integrate the following capabilities into the existing Central Agent tool registry:
+
+- create_sms_monitoring_rule
+- list_sms_monitoring_rules
+- get_sms_monitoring_rule
+- update_sms_monitoring_rule
+- pause_sms_monitoring_rule
+- resume_sms_monitoring_rule
+- delete_sms_monitoring_rule
+- get_sms_monitoring_history
+- get_sms_monitoring_statistics
+- submit_sms_extraction_feedback
+- create_sms_planner_proposal
+
+Use existing naming conventions if equivalent tools already exist.
+
+Every tool must:
+
+- Validate input.
+- Use authenticated user context.
+- Check ownership.
+- Respect permission boundaries.
+- Enforce approval requirements.
+- Be idempotent where required.
+- Return meaningful structured results.
+- Never accept raw SMS content.
+
+## 7.4 Backend-to-device command delivery
+
+Inspect the existing device registration, authenticated sessions, command delivery, polling, SSE, and synchronization architecture.
+
+Implement the correct secure mechanism for delivering approved rule specifications to Android.
+
+Requirements:
+
+- Bind commands to the correct authenticated user and device.
+- Prevent cross-user access.
+- Prevent replay.
+- Use command IDs and versions.
+- Make delivery idempotent.
+- Support retry.
+- Acknowledge local persistence.
+- Return actual device activation status.
+- Handle offline devices.
+- Handle account changes.
+- Handle logout.
+- Prevent old commands from reactivating deleted rules.
+
+Do not invent an unrelated transport architecture.
+
+Use existing infrastructure wherever possible.
+
+If no suitable mechanism exists, implement a minimal authenticated and versioned mechanism consistent with the architecture.
+
+Do not upload raw SMS to implement synchronization.
+
+---
+
+# 8. LOCAL INTELLIGENCE AND EXTRACTION
+
+The Android module must perform actual local analysis.
+
+Do not forward SMS to cloud AI.
+
+## 8.1 Deterministic extraction
+
+Implement:
+
+- Sender normalization.
+- Keyword matching.
+- Percentage extraction.
+- Currency extraction.
+- Amount extraction.
+- Discount code extraction.
+- Date extraction.
+- Time extraction.
+- Expiration extraction.
+- URL detection.
+- Category detection.
+- Appointment indicators.
+- Payment deadline indicators.
+- Booking indicators.
+- Delivery indicators.
+- Transaction indicators.
+
+Support Persian and English.
+
+Handle:
+
+- Persian digits.
+- Arabic digits.
+- English digits.
+- Persian punctuation.
+- Unicode normalization.
+- Different percent symbols.
+- Localized currency expressions.
+- Common date formats.
+
+Fix any regex group-index bugs.
+
+For every extraction rule, include positive and negative tests.
+
+## 8.2 Semantic local intelligence
+
+Support semantic rules such as:
+
+- Special food offers.
+- Important appointment messages.
+- Delivery delays.
+- Urgent deadlines.
+- Travel reservations.
+
+Inspect the current repository for an existing on-device inference provider.
+
+If one exists, integrate it.
+
+If none exists:
+
+1. Create a provider-neutral local inference interface.
+2. Implement an actual executable on-device baseline.
+3. Reuse existing local dependencies if suitable.
+4. Evaluate model size, RAM, CPU, startup time, battery, and API compatibility.
+5. Do not silently use cloud inference.
+6. Do not claim a local model exists if only deterministic code is running.
+7. Provide a clear unsupported or uncertain result when semantic analysis cannot be completed reliably.
+
+Use deterministic fallback where appropriate.
+
+Do not let uncertain semantic matches trigger consequential actions.
+
+---
+
+# 9. SENDER RESOLUTION
+
+Implement robust sender resolution.
+
+Support:
+
+- Brand display names.
+- Short codes.
+- Phone numbers.
+- Country-code normalization.
+- Formatting variations.
+- Known aliases.
+- User corrections.
+- Ambiguous senders.
+
+Do not assume a display name proves brand identity.
+
+Do not silently merge unrelated senders.
+
+Allow the user to confirm or correct sender identity.
+
+Store sender aliases locally where possible.
+
+Do not upload raw phone numbers to Backend.
+
+---
+
+# 10. OTP AND SENSITIVE MESSAGE PROTECTION
+
+Sensitive-message filters must run before general-purpose extraction.
+
+At minimum, exclude:
+
+- OTP.
+- Login codes.
+- Password reset codes.
+- Authentication messages.
+- Banking authentication codes.
+
+Do not extract or persist OTP values.
+
+Do not report OTP messages as discounts.
+
+Do not create Planner proposals from OTP messages.
+
+Do not store OTP values in Learning Memory.
+
+Do not log OTPs.
+
+Support conservative handling for sensitive financial messages.
+
+If the user explicitly asks for transaction alerts, process only the minimum required information.
+
+Implement configurable exclusions for non-OTP sensitive categories where appropriate.
+
+Add security tests proving that these filters run before general extraction.
+
+---
+
+# 11. MULTIPLE RULES AND MATCH EXECUTION
+
+This is a critical acceptance requirement.
+
+For each incoming message:
+
+1. Validate ingestion.
+2. Apply security filters.
+3. Normalize sender.
+4. Deduplicate.
+5. Load all relevant active rules.
+6. Evaluate sender conditions.
+7. Evaluate content conditions.
+8. Perform local semantic analysis if needed.
+9. Evaluate thresholds.
+10. Evaluate schedule.
+11. Calculate confidence.
+12. Persist all matching results.
+13. Execute all authorized actions.
+14. Record per-action status.
+15. Update processing state.
+
+Do not select only the first matching rule.
+
+One SMS may match multiple independent rules.
+
+Each matching rule must have independent execution and deduplication.
+
+A failure in one rule must not silently suppress another rule's actions.
+
+---
+
+# 12. REAL HAMSAFAR NOTIFICATIONS
+
+Complete the actual native Android notification system.
+
+The user must receive notifications after a valid local rule match.
+
+Do not treat the existence of `SmsNotifier.kt` as completion.
+
+## 12.1 Notification delivery
+
+Implement:
+
+- Real NotificationManager integration.
+- Proper notification channels.
+- Android 13+ permission handling.
+- Persistent delivery state.
+- Stable notification IDs.
+- Deduplication.
+- Retry-safe behavior.
+- Correct PendingIntent configuration.
+- Correct notification action routing.
+- Privacy-aware notification content.
+
+## 12.2 Notification channels
+
+Use suitable channels:
+
+- SMS Monitoring Alerts.
+- Important SMS Alerts.
+- Planner Reminders.
+- Proposal Approval.
+
+Reuse existing channels if available.
+
+Do not create unnecessary channels.
+
+## 12.3 Notification content
+
+Example:
+
+Title:
+"Hamsafar — New discount found"
+
+Body:
+"Snap sent a promotional offer. A discount was detected."
+
+Optional expanded details:
+
+- Discount percentage.
+- Expiration date.
+- Relevant product or service.
+- Rule name.
+
+Do not expose full SMS text by default.
+
+Respect lock-screen privacy settings.
+
+## 12.4 Notification actions
+
+Implement working actions where appropriate:
+
+- Open Hamsafar.
+- View match.
+- Review details.
+- Create Planner proposal.
+- Create reminder after approval.
+- Manage rule.
+- Dismiss.
+
+Every action must reference a real persisted record.
+
+No action may bypass approval.
+
+## 12.5 Deduplication
+
+The previous implementation used an in-memory MutableSet for notification deduplication.
+
+Replace this with persistent Room-backed delivery state.
+
+Process restarts must not cause duplicate notifications.
+
+Worker retries must not cause duplicate notifications.
+
+Duplicate broadcasts must not cause duplicate notifications.
+
+---
+
+# 13. LEARNING MEMORY INTEGRATION
+
+Integrate SMS feedback with the existing Hamsafar Learning Memory.
+
+Do not create another memory database or parallel memory service.
+
+Inspect the actual existing Memory domain and lifecycle.
+
+Use its existing repository and service interfaces.
+
+The system must learn from explicit feedback such as:
+
+- Useful.
+- Not relevant.
+- Wrong sender.
+- Incorrect category.
+- Incorrect discount extraction.
+- Preferred notification frequency.
+- Preferred discount threshold.
+- Preferred quiet hours.
+
+## 13.1 Memory lifecycle
+
+Preserve the established lifecycle:
+
+- Explicit.
+- Inferred.
+- Correction.
+- Rejection.
+- Superseded.
+
+Every memory record must have appropriate provenance and confidence.
+
+Never turn an uncertain inference into an established user preference.
+
+Never infer sensitive characteristics from SMS.
+
+Never store raw SMS content as long-term memory.
+
+## 13.2 Real feedback workflow
+
+When the user marks a match as irrelevant:
+
+1. Persist the local feedback.
+2. Identify the affected rule.
+3. Send only the minimum sanitized feedback information required by the existing Memory architecture.
+4. Let the Central Agent interpret the correction.
+5. Propose a rule adjustment if appropriate.
+6. Obtain confirmation when required.
+7. Apply the approved local rule change.
+8. Update Memory through the existing service.
+9. Preserve correction history.
+10. Prevent old rule versions from executing.
+
+Memory update and local rule update must have explicit failure handling.
+
+Do not report that learning occurred if the Memory service failed.
+
+Provide retry and reconciliation where needed.
+
+---
+
+# 14. PLANNER, TASKS AND REMINDERS
+
+Integrate SMS-derived information with the existing Planner.
+
+Do not create a second task manager.
+
+When local extraction identifies useful information, it may create a minimized structured candidate.
+
+Examples:
+
+- Doctor appointment.
+- Payment deadline.
+- Ticket reservation.
+- Hotel reservation.
+- Delivery date.
+- Event invitation.
+- Subscription renewal.
+- Important deadline.
+
+## 14.1 Proposal-first workflow
+
+Required:
+
+Local extraction → structured candidate → Planner proposal → user review → explicit approval → actual task or reminder.
+
+Never automatically create a consequential Planner task from an unapproved extraction.
+
+## 14.2 Real reminder creation
+
+After approval, use the existing Reminder and Planner services.
+
+Support:
+
+- One-time reminders.
+- Date and time.
+- User timezone.
+- Advance reminders.
+- Recurrence when explicitly requested.
+- Update.
+- Cancellation.
+- Completion.
+
+Reuse the existing recurrence engine.
+
+Do not implement another recurrence engine.
+
+## 14.3 Date handling
+
+Handle:
+
+- Persian dates.
+- Gregorian dates.
+- Relative dates.
+- Timezones.
+- Ambiguous dates.
+- Missing times.
+- SMS receipt time versus event time.
+
+Do not invent missing information.
+
+Ask the user when information is ambiguous.
+
+Use the correct timestamp as the reference for relative expressions.
+
+## 14.4 Planner acceptance
+
+The user must see approved tasks and reminders in the existing Planner UI.
+
+Do not write directly from the SMS presentation layer into Planner database tables.
+
+Use established authenticated APIs, services, and state transitions.
+
+Preserve idempotency.
+
+---
+
+# 15. GOOGLE CALENDAR INTEGRATION
+
+Use the existing secure Google Calendar integration.
+
+Do not create a second OAuth architecture.
+
+## 15.1 Event workflow
+
+1. Local SMS extraction identifies an event.
+2. A Planner proposal is created.
+3. The user reviews it.
+4. The user approves it.
+5. The user chooses Google Calendar synchronization.
+6. Backend validates the connected account and write authorization.
+7. Backend creates the real event through the existing Calendar domain.
+8. Google event ID is persisted.
+9. Hamsafar displays the synchronization status.
+10. User receives a real success or failure result.
+
+Do not create Calendar events before explicit approval.
+
+## 15.2 Current OAuth constraints
+
+The current Google Cloud setup has Gmail and Calendar APIs enabled.
+
+Existing scopes include:
+
+- openid
+- https://www.googleapis.com/auth/gmail.readonly
+- https://www.googleapis.com/auth/calendar.readonly
+
+The existing Calendar scope is read-only.
+
+Calendar event creation requires an appropriate write scope, such as:
+
+https://www.googleapis.com/auth/calendar.events
+
+The OAuth client creation and public HTTPS setup are intentionally paused until the server administrator provides the public HTTPS endpoint.
+
+**Do not bypass this decision.**
+
+Do not create a client secret in the Android application.
+
+Do not store OAuth refresh tokens on Android.
+
+Do not invent an insecure callback.
+
+Do not switch to a different OAuth architecture merely to avoid HTTPS.
+
+Implement the write integration, permission checks, API contracts, idempotency, and tests.
+
+Until HTTPS and write authorization are available:
+
+- Local Planner reminders must work.
+- The user must see Calendar connection status.
+- The app must explain missing authorization.
+- Events must remain eligible for later synchronization.
+- The app must not claim Calendar success.
+- Synchronization must retry safely when connection becomes available.
+
+## 15.3 Calendar failure cases
+
+Handle:
+
+- No connected account.
+- Missing write scope.
+- Expired authorization.
+- Revoked authorization.
+- Network failure.
+- API rate limits.
+- Invalid dates.
+- Duplicate synchronization.
+- Partial synchronization.
+- User disconnect.
+- Retry.
+- Recovery.
+
+Reuse the existing backend Calendar domain, worker, and outbox.
+
+---
+
+# 16. USER INTERFACE
+
+Complete the native Jetpack Compose interface.
+
+Use the existing Hamsafar design system.
+
+Preserve:
+
+- Dark theme.
+- Coral accent `#E94560`.
+- Background `#1A1A2E`.
+- Surface `#16213E`.
+- Vazirmatn typography.
+- RTL support.
+- Existing navigation.
+- Existing component conventions.
+
+Do not use HTML.
+
+## 16.1 SMS dashboard
+
+Must show:
+
+- Monitoring status.
+- Permission status.
+- Notification permission status.
+- Active rules.
+- Paused rules.
+- Recent matches.
+- Pending proposals.
+- Processing status.
+- Privacy status.
+- Calendar connection status.
+
+## 16.2 Rules management
+
+Allow:
+
+- Create through chat.
+- View.
+- Edit.
+- Pause.
+- Resume.
+- Delete.
+- View history.
+- View last execution.
+- View failures.
+- Change notification preferences.
+
+## 16.3 Rule details
+
+Show:
+
+- Rule name.
+- Sender condition.
+- Content conditions.
+- Thresholds.
+- Schedule.
+- Actions.
+- Status.
+- Creation date.
+- Last execution.
+- Match count.
+- Notification count.
+- Execution history.
+
+## 16.4 Match details
+
+Show sanitized extracted information.
+
+Provide:
+
+- Mark useful.
+- Not relevant.
+- Wrong sender.
+- Incorrect classification.
+- Change rule.
+- Create Planner proposal.
+- Create reminder after approval.
+
+Do not expose original SMS by default.
+
+If local original-message preview exists, keep it strictly on-device and respect privacy settings.
+
+## 16.5 Complete UI states
+
+Implement:
+
+- No permission.
+- Permission denied.
+- No active rules.
+- No matches.
+- Notifications disabled.
+- Processing unavailable.
+- Local inference unavailable.
+- Pending approval.
+- Calendar disconnected.
+- Missing write scope.
+- Processing failed.
+- Retry available.
+- Storage failure.
+
+No fake success states.
+
+---
+
+# 17. PRIVACY AND RETENTION
+
+Implement complete local data lifecycle controls.
+
+The user must be able to:
+
+- Disable SMS monitoring.
+- Pause all rules.
+- Revoke SMS access.
+- Delete individual rules.
+- Delete processing history.
+- Delete stored local SMS data.
+- Delete extracted results.
+- Clear notification history where applicable.
+- Delete SMS-derived learning-memory entries.
+- Cancel pending local actions.
+
+Implement configurable retention.
+
+Raw SMS must not be retained indefinitely.
+
+Deletion must propagate through all relevant local records.
+
+Deleting a rule must cancel stale pending work.
+
+Disabling monitoring must follow a documented and safe queue policy.
+
+Never leave orphaned extracted data or pending actions.
+
+Use the existing account deletion architecture where relevant.
+
+Do not create backend raw-SMS retention tables.
+
+---
+
+# 18. SECURITY AND PROMPT-INJECTION DEFENSE
+
+Treat every SMS as untrusted data.
+
+An incoming SMS must never be allowed to:
+
+- Create rules.
+- Modify rules.
+- Approve rules.
+- Approve Planner proposals.
+- Change AI system instructions.
+- Execute tools.
+- Open URLs automatically.
+- Authorize transactions.
+- Change Memory without validated user feedback.
+
+Keep data and instructions strictly separated.
+
+Do not concatenate raw SMS into privileged system prompts.
+
+Do not expose SMS content in diagnostic logs.
+
+Do not store authentication credentials in SMS tables.
+
+Do not use custom cryptography.
+
+Use the existing Android secure storage architecture.
+
+Add automated tests for prompt injection and data leakage.
+
+---
+
+# 19. TESTING — REQUIRED, NOT OPTIONAL
+
+A successful compilation is not proof of completion.
+
+Implement comprehensive tests.
+
+## 19.1 Rule codec tests
+
+Test:
+
+- Serialization.
+- Deserialization.
+- Round trips.
+- Version compatibility.
+- Invalid JSON.
+- Unknown conditions.
+- Unknown actions.
+- Missing fields.
+- Malformed data.
+- Migration behavior.
+
+## 19.2 Room tests
+
+Test:
+
+- Insert.
+- Update.
+- Delete.
+- Pending retrieval.
+- Retry retrieval.
+- Atomic claim.
+- Processing state transitions.
+- Multiple rules.
+- Multiple matches.
+- Persistent notification state.
+- Retention.
+- Deletion.
+- Migration from the previous database version.
+
+Specifically prove that `pendingRecords()` returns real pending data.
+
+## 19.3 Receiver and Worker tests
+
+Test:
+
+- SMS_RECEIVED handling.
+- Multipart SMS.
+- Malformed broadcast.
+- Duplicate broadcast.
+- Process restart.
+- Reboot recovery where possible.
+- Permission revocation.
+- WorkManager retry.
+- WorkManager unique scheduling.
+- Failed storage.
+- Multiple matching rules.
+- Stale rule versions.
+- Rule deletion during queued processing.
+
+## 19.4 Extraction tests
+
+Test Persian and English variants of:
+
+- Discounts.
+- Percentages.
+- Promo codes.
+- Amounts.
+- Currency.
+- Dates.
+- Times.
+- Expiration.
+- Appointments.
+- Payment deadlines.
+- Bookings.
+- Deliveries.
+- URLs.
+
+Test false positives.
+
+Test malformed messages.
+
+Test Unicode normalization.
+
+## 19.5 Notification tests
+
+Test:
+
+- Real channel creation.
+- Permission denied.
+- Notification scheduling.
+- Duplicate prevention.
+- Process restart.
+- Retry.
+- PendingIntent routing.
+- Open match.
+- Manage rule.
+- Dismiss.
+- Privacy settings.
+
+## 19.6 Memory tests
+
+Test:
+
+- Useful feedback.
+- Irrelevant feedback.
+- Wrong sender.
+- Incorrect classification.
+- Preference update.
+- Correction lifecycle.
+- Confidence.
+- Provenance.
+- Superseding memory.
+- Memory service failure.
+- Reconciliation.
+
+## 19.7 Planner tests
+
+Test:
+
+- Candidate creation.
+- Proposal creation.
+- Pending approval.
+- Rejection.
+- Approval.
+- Reminder creation.
+- Reminder update.
+- Reminder cancellation.
+- Recurrence.
+- Duplicate prevention.
+- Ambiguous dates.
+- Timezones.
+
+## 19.8 Calendar tests
+
+Test:
+
+- Connected account.
+- Missing write scope.
+- Event creation.
+- Event update.
+- Event cancellation.
+- Idempotency.
+- API failure.
+- Expired authorization.
+- Revocation.
+- Retry.
+- Pending external HTTPS state.
+
+Do not claim live Google API verification unless an actual authorized Google API request succeeded.
+
+## 19.9 Privacy security tests
+
+Explicitly verify:
+
+1. Raw SMS never appears in backend request bodies.
+2. Raw SMS never reaches remote AI.
+3. Raw SMS never appears in logs.
+4. OTP values are never stored as extracted content.
+5. SMS cannot create or modify a rule.
+6. SMS cannot approve a proposal.
+7. SMS cannot execute arbitrary tools.
+8. SMS cannot inject privileged system instructions.
+9. Notification actions cannot bypass approval.
+10. Deleted rules cannot execute stale work.
+11. Cross-user access is prevented.
+12. OAuth tokens never reach Android.
+
+These must be automated tests wherever technically possible.
+
+---
+
+# 20. REQUIRED END-TO-END ACCEPTANCE SCENARIOS
+
+Do not mark the feature complete without validating these scenarios.
+
+## Scenario A — Snap discounts
+
+1. User asks: "Report every Snap SMS containing a discount."
+2. Central Agent creates a structured rule.
+3. User reviews and approves.
+4. Android receives the rule command.
+5. Android persists and activates it.
+6. A simulated incoming Snap discount message arrives.
+7. Local processing detects the match.
+8. Hamsafar notification appears.
+9. Match history is updated.
+10. Duplicate broadcast does not create another notification.
+
+## Scenario B — Threshold
+
+1. User asks for Snap discounts above 30%.
+2. Rule is approved and activated.
+3. A 20% discount is ignored.
+4. A 35% discount is reported.
+5. Extracted percentage is correct.
+
+## Scenario C — Multiple rules
+
+1. User creates two active rules that may match the same message.
+2. One incoming SMS matches both.
+3. Both rule evaluations execute.
+4. Both match records are saved.
+5. Each action follows its own idempotency key.
+6. Failure of one rule does not suppress the other.
+
+## Scenario D — OTP
+
+1. An OTP SMS arrives.
+2. Security filter identifies it.
+3. No OTP value is extracted or persisted.
+4. No notification contains the code.
+5. No backend request contains the message.
+
+## Scenario E — Learning
+
+1. A discount message matches.
+2. User marks it irrelevant.
+3. Feedback is persisted.
+4. Learning Memory is updated through the existing service.
+5. The Central Agent can use the correction in future decisions.
+6. No unsupported preference is silently inferred.
+
+## Scenario F — Appointment
+
+1. An appointment SMS arrives.
+2. Local extraction creates a structured candidate.
+3. A Planner proposal is created.
+4. User approves.
+5. A real reminder is created.
+6. User receives the reminder notification.
+
+## Scenario G — Calendar
+
+1. An event proposal is created and approved.
+2. User requests Calendar synchronization.
+3. If HTTPS and write authorization are available, the real backend Calendar integration creates the event.
+4. Event ID is persisted.
+5. Duplicate synchronization does not create duplicate events.
+6. If authorization is unavailable, the UI shows the exact pending state without fake success.
+
+## Scenario H — Privacy
+
+1. Incoming SMS is processed.
+2. Inspect all outgoing Android network requests.
+3. Confirm raw message body is absent.
+4. Confirm phone number is not unnecessarily transmitted.
+5. Confirm logs contain no SMS content.
+6. Confirm only approved minimized structured data leaves the device.
+
+---
+
+# 21. CONTRACTS AND DOCUMENTATION
+
+Update all affected documentation.
+
+At minimum:
+
+- Master architecture.
+- DATABASE_CONTRACT.
+- DATA_DICTIONARY.
+- OPENAPI.yaml.
+- DECISION_REGISTER.
+- CONTRACT_TRACEABILITY.
+- CONFLICTS_AND_BLOCKERS.
+- Relevant SMS architecture documents.
+- Phase 6 report.
+- Android module documentation.
+- Backend integration documentation.
+
+Do not shrink the master architecture document into a short summary.
+
+Preserve existing architectural decisions and details.
+
+Correct any previous false COMPLETE status.
+
+A requirement may be marked COMPLETE only when its implementation and tests actually exist.
+
+Use accurate statuses:
+
+- COMPLETE.
+- PARTIAL.
+- BLOCKED.
+- NOT_IMPLEMENTED.
+- NOT_LIVE_VERIFIED.
+
+Distinguish between implemented functionality and externally blocked functionality.
+
+Do not introduce an API that accepts raw SMS.
+
+Do not document a backend SMS worker that violates the local-only boundary.
+
+Ensure OpenAPI drift validation passes.
+
+---
+
+# 22. BUILD, QUALITY AND CI
+
+Run the actual project-supported commands.
+
+At minimum, inspect and execute the relevant equivalents of:
+
+- Android unit tests.
+- Android integration tests.
+- Android lint.
+- Android debug build.
+- Backend unit tests.
+- Backend integration tests.
+- Database migration validation.
+- OpenAPI drift checks.
+- Contract validation.
+- Architecture checks.
+- CI workflows.
+
+Build the actual Android debug application.
+
+Do not merely compile the SMS module in isolation if the application does not include it.
+
+Verify:
+
+- SMS module is included in settings.gradle.
+- App module depends on it.
+- Manifest is merged correctly.
+- Receiver is registered.
+- Navigation is reachable.
+- Dependency injection bindings resolve.
+- Room database includes the new entities.
+- Migrations are registered.
+- WorkManager workers are correctly constructed.
+- Notification channels are registered.
+- ProGuard/R8 rules are correct where required.
+- No duplicate dependency or module registration exists.
+
+Fix all failures caused by your changes.
+
+Do not weaken tests.
+
+Do not suppress lint errors to get a green result.
+
+Do not claim a physical device test unless it actually occurred.
+
+The final debug APK must build successfully.
+
+Report the exact APK path only if it exists.
+
+---
+
+# 23. GIT AND DELIVERY
+
+Do not commit or push unless explicitly requested.
+
+Do not amend or rewrite existing commits.
+
+Preserve user changes.
+
+At the end, report:
+
+- Current branch.
+- Current HEAD.
+- Whether `7d6d0f3` is an ancestor.
+- Modified files.
+- Added files.
+- Deleted files.
+- Database migrations.
+- API changes.
+- Tests executed.
+- Test counts.
+- Failures.
+- Skips.
+- Build result.
+- Lint result.
+- APK location.
+- External blockers.
+- Remaining limitations.
+
+Do not claim CI success unless the actual workflow result was inspected.
+
+Do not claim Google Calendar live success without a real authorized API call.
+
+---
+
+# 24. STRICT DEFINITION OF DONE
+
+The SMS module is complete only if:
+
+- [ ] Existing SMS implementation has been audited.
+- [ ] Existing defects have been fixed.
+- [ ] Room persistence works.
+- [ ] Pending records are actually retrieved.
+- [ ] Rule serialization and deserialization work.
+- [ ] All matching rules are evaluated.
+- [ ] Correct Android SMS receiving is implemented.
+- [ ] Permission flow works.
+- [ ] WorkManager processing is durable.
+- [ ] Local extraction works.
+- [ ] Persian and English are supported.
+- [ ] OTP protection works.
+- [ ] Natural-language rule creation works through Central Agent.
+- [ ] Rule approval works.
+- [ ] Backend-to-device rule delivery works.
+- [ ] Rule pause/resume/delete works.
+- [ ] Real Android notifications work.
+- [ ] Notification deduplication is persistent.
+- [ ] Learning Memory integration works.
+- [ ] User feedback changes future behavior appropriately.
+- [ ] Planner proposals work.
+- [ ] Proposal approval works.
+- [ ] Real reminders are created after approval.
+- [ ] Google Calendar write integration is implemented.
+- [ ] Calendar authorization is enforced.
+- [ ] Privacy and retention controls work.
+- [ ] Raw SMS never leaves the device.
+- [ ] Security tests pass.
+- [ ] End-to-end tests pass.
+- [ ] Documentation is accurate.
+- [ ] Android application builds successfully.
+
+If an external prerequisite prevents an item from being live-tested, do not mark it fully verified. Implement all code that can be implemented safely and document the exact blocker.
+
+---
+
+# 25. EXECUTION INSTRUCTIONS
+
+Execute all work in one continuous implementation effort:
+
+1. Audit repository and current Git state.
+2. Inspect the existing SMS module.
+3. Identify existing reusable systems.
+4. Fix storage and codec defects.
+5. Fix ingestion and Android permission behavior.
+6. Complete the local processing pipeline.
+7. Complete rule execution.
+8. Complete Central Agent integration.
+9. Complete secure command delivery.
+10. Complete Learning Memory integration.
+11. Complete native notifications.
+12. Complete Planner and reminders.
+13. Complete Calendar write integration within current OAuth constraints.
+14. Complete UI.
+15. Complete privacy and deletion.
+16. Implement all relevant tests.
+17. Run all validation commands.
+18. Fix failures.
+19. Build the Android debug APK.
+20. Update documentation.
+21. Produce the final report.
+
+Do not stop after producing a plan.
+
+Do not leave production-critical TODOs.
+
+Do not replace missing behavior with mocks.
+
+Do not mark incomplete features as complete.
+
+Do not ask the user for another prompt.
+
+**The primary acceptance criterion is real user-visible behavior: after installing the built application and granting SMS permissions, the user must be able to tell Hamsafar what SMS messages to monitor, approve the rule, receive real notifications for matching messages, provide feedback that reaches Learning Memory, and approve useful Planner reminders. Google Calendar synchronization must become operational through the existing secure OAuth flow when its external HTTPS and write-scope prerequisites are available.**

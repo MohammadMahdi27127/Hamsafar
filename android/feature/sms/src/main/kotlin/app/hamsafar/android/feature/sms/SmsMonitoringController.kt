@@ -1,0 +1,131 @@
+package app.hamsafar.android.feature.sms
+
+import java.util.UUID
+
+/**
+ * Local orchestration behind the SMS UI. It is deliberately thin: it reads
+ * sanitized records from the local store and drives the rule lifecycle through
+ * the same validation the Central Agent tools use ([SmsRuleCodec]).
+ *
+ * Everything here is on-device; no method performs a network call and no method
+ * accepts or exposes a raw SMS body.
+ */
+class SmsMonitoringController(
+    private val store: SmsLocalStore,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+
+    /** Rules for the management screen (newest first), optionally filtered. */
+    suspend fun rules(status: SmsRuleStatus? = null): List<SmsRuleRecord> =
+        store.allRules()
+            .filter { status == null || it.status == status.name }
+            .sortedByDescending { it.updatedAtEpochMs }
+
+    suspend fun recentMatches(limit: Int = 50): List<SmsMatchRecord> = store.recentMatches(limit)
+
+    suspend fun matchesForRule(ruleId: String, limit: Int = 50): List<SmsMatchRecord> =
+        store.matchesForRule(ruleId, limit)
+
+    suspend fun executionsForRule(ruleId: String, limit: Int = 50): List<SmsRuleExecutionRecord> =
+        store.executionsForRule(ruleId, limit)
+
+    suspend fun pendingProposals(): List<SmsPendingProposalRecord> = store.pendingProposals()
+
+    suspend fun feedbackForMatch(matchId: String): SmsFeedbackRecord? = store.feedbackForMatch(matchId)
+
+    /** Last execution outcome for a rule, if any (for the details screen). */
+    suspend fun lastExecution(ruleId: String): SmsRuleExecutionRecord? = store.executionsForRule(ruleId, 1).firstOrNull()
+
+    // ---- lifecycle -------------------------------------------------------------
+
+    /** proposed → approved (records approval time; does not yet activate). */
+    suspend fun approveRule(ruleId: String): Boolean = transition(ruleId, SmsRuleStatus.approved) { rule ->
+        rule.copy(approvedAtEpochMs = clockMs())
+    }
+
+    /** approved → active (starts local monitoring). */
+    suspend fun activateRule(ruleId: String): Boolean = transition(ruleId, SmsRuleStatus.active)
+
+    /** active/approved → paused. */
+    suspend fun pauseRule(ruleId: String): Boolean = transition(ruleId, SmsRuleStatus.paused)
+
+    /** paused → active. */
+    suspend fun resumeRule(ruleId: String): Boolean = transition(ruleId, SmsRuleStatus.active)
+
+    /** any non-deleted → deleted. Idempotent. */
+    suspend fun deleteRule(ruleId: String): Boolean = transition(ruleId, SmsRuleStatus.deleted)
+
+    /** Approve a pending local proposal (the Planner handoff itself is not wired here). */
+    suspend fun approveProposal(proposalId: String): Boolean {
+        val proposal = store.pendingProposalById(proposalId) ?: return false
+        if (proposal.status != "pending") return false
+        store.updateProposalStatus(proposalId, "approved", clockMs())
+        return true
+    }
+
+    suspend fun rejectProposal(proposalId: String): Boolean {
+        val proposal = store.pendingProposalById(proposalId) ?: return false
+        if (proposal.status != "pending") return false
+        store.updateProposalStatus(proposalId, "rejected", clockMs())
+        return true
+    }
+
+    /** Record user feedback for a match (the local Learning-Memory input). */
+    suspend fun submitFeedback(matchId: String, feedbackType: String, note: String?): Boolean {
+        val match = store.matchById(matchId) ?: return false
+        val useful = when (feedbackType) {
+            "useful" -> true
+            "not_relevant" -> false
+            else -> null
+        }
+        store.insertFeedback(
+            SmsFeedbackRecord(
+                id = UUID.randomUUID().toString(),
+                matchId = matchId,
+                ruleId = match.ruleId,
+                feedbackType = feedbackType,
+                feedbackNote = note,
+                createdAtEpochMs = clockMs(),
+            ),
+        )
+        store.updateMatchFeedback(matchId, useful, note)
+        return true
+    }
+
+    // ---- privacy ---------------------------------------------------------------
+
+    /** Delete every stored raw body (user-triggered privacy action). */
+    suspend fun purgeRawBodies(): Int = store.purgeAllRaw()
+
+    /** Delete all SMS-derived data (raw + matches + proposals + feedback + notifications). */
+    suspend fun purgeAll(): Int = store.purgeAllSmsData()
+
+    // ---- internals -------------------------------------------------------------
+
+    private suspend fun transition(
+        ruleId: String,
+        target: SmsRuleStatus,
+        mutate: (SmsRuleRecord) -> SmsRuleRecord = { it },
+    ): Boolean {
+        val rule = store.ruleById(ruleId) ?: return false
+        val from = SmsRuleStatus.entries.firstOrNull { it.name == rule.status } ?: return false
+        if (from == target) return true // idempotent
+        if (from == SmsRuleStatus.deleted && target != SmsRuleStatus.deleted) return false
+        if (!SmsRuleCodec.validateStatusTransition(from, target)) return false
+
+        val updated = mutate(rule).copy(status = target.name, updatedAtEpochMs = clockMs())
+        store.upsertRule(
+            updated.copy(
+                specJson = reencodeSpec(updated.specJson, rule.ruleId, target) ?: updated.specJson,
+            ),
+        )
+        return true
+    }
+
+    /** Keep the embedded spec status consistent with the row status when parseable. */
+    private fun reencodeSpec(specJson: String, ruleId: String, status: SmsRuleStatus): String? =
+        runCatching {
+            val spec = SmsRuleCodec.decode(specJson)
+            SmsRuleCodec.encode(spec.copy(ruleId = ruleId, status = status))
+        }.getOrNull()
+}

@@ -15,103 +15,106 @@ interface SmsLocalStore {
 
     /** Insert a new incoming-message record; returns false if the fingerprint
      * already exists (duplicate broadcast / retry). */
-    fun insertIngestRecord(record: SmsIngestRecord): Boolean
+    suspend fun insertIngestRecord(record: SmsIngestRecord): Boolean
 
     /** Mark an ingested message as processed (rule engine completed). */
-    fun markProcessed(recordId: String, processedAtEpochMs: Long)
+    suspend fun markProcessed(recordId: String, processedAtEpochMs: Long)
+
+    /** Mark an ingested message as currently processing (in-flight gate). */
+    suspend fun markProcessing(recordId: String)
 
     /** Mark an ingested message as skipped (sensitive / filtered / permission revoked). */
-    fun markSkipped(recordId: String, reason: String)
+    suspend fun markSkipped(recordId: String, reason: String)
 
     /** Load records still pending processing (for process-death recovery). */
-    fun pendingRecords(limit: Int): List<SmsIngestRecord>
+    suspend fun pendingRecords(limit: Int): List<SmsIngestRecord>
 
     /** Get a single record by id. */
-    fun recordById(id: String): SmsIngestRecord?
+    suspend fun recordById(id: String): SmsIngestRecord?
 
     // -- raw message retention ----------------------------------------------
 
     /** Update the raw body of a record (used for multipart reassembly). */
-    fun appendBodyPart(recordId: String, partIndex: Int, partCount: Int, part: String, receivedAtEpochMs: Long)
+    suspend fun appendBodyPart(recordId: String, partIndex: Int, partCount: Int, part: String, receivedAtEpochMs: Long)
 
     /** Purge raw bodies older than [retentionMs]; returns the purged row count. */
-    fun purgeExpiredRaw(retentionMs: Long, nowEpochMs: Long): Int
+    suspend fun purgeExpiredRaw(retentionMs: Long, nowEpochMs: Long): Int
 
     /** Delete every stored raw body (user-triggered purge). */
-    fun purgeAllRaw(): Int
+    suspend fun purgeAllRaw(): Int
 
     // -- rules ----------------------------------------------------------------
 
     /** Upsert a rule (approved activation or user edit); [ruleId] identity. */
-    fun upsertRule(rule: SmsRuleRecord)
+    suspend fun upsertRule(rule: SmsRuleRecord)
 
-    fun ruleById(ruleId: String): SmsRuleRecord?
+    suspend fun ruleById(ruleId: String): SmsRuleRecord?
 
     /** Active (non-paused, non-deleted) rules, evaluation order. */
-    fun activeRules(): List<SmsRuleRecord>
+    suspend fun activeRules(): List<SmsRuleRecord>
 
     /** All rules including paused/deleted for the management UI. */
-    fun allRules(): List<SmsRuleRecord>
+    suspend fun allRules(): List<SmsRuleRecord>
 
-    fun deleteRule(ruleId: String)
+    suspend fun deleteRule(ruleId: String)
 
     /** Permanently remove the rule row (retention purge). */
-    fun hardDeleteRule(ruleId: String)
+    suspend fun hardDeleteRule(ruleId: String)
 
     // -- execution ------------------------------------------------------------
 
-    fun insertExecution(execution: SmsRuleExecutionRecord)
+    suspend fun insertExecution(execution: SmsRuleExecutionRecord)
 
-    fun executionsForRule(ruleId: String, limit: Int): List<SmsRuleExecutionRecord>
+    suspend fun executionsForRule(ruleId: String, limit: Int): List<SmsRuleExecutionRecord>
 
-    fun recentExecutions(limit: Int): List<SmsRuleExecutionRecord>
+    suspend fun recentExecutions(limit: Int): List<SmsRuleExecutionRecord>
 
     // -- matches ---------------------------------------------------------------
 
-    fun insertMatch(match: SmsMatchRecord)
+    suspend fun insertMatch(match: SmsMatchRecord)
 
-    fun matchById(matchId: String): SmsMatchRecord?
+    suspend fun matchById(matchId: String): SmsMatchRecord?
 
-    fun matchesForRule(ruleId: String, limit: Int): List<SmsMatchRecord>
+    suspend fun matchesForRule(ruleId: String, limit: Int): List<SmsMatchRecord>
 
-    fun recentMatches(limit: Int): List<SmsMatchRecord>
+    suspend fun recentMatches(limit: Int): List<SmsMatchRecord>
 
     /** Update user feedback on a match (learning-memory input). */
-    fun updateMatchFeedback(matchId: String, useful: Boolean?, feedbackNote: String?)
+    suspend fun updateMatchFeedback(matchId: String, useful: Boolean?, feedbackNote: String?)
 
     // -- notifications ---------------------------------------------------------
 
-    fun insertNotificationDelivery(delivery: SmsNotificationDeliveryRecord)
+    suspend fun insertNotificationDelivery(delivery: SmsNotificationDeliveryRecord)
 
-    fun notificationByMatchId(matchId: String): SmsNotificationDeliveryRecord?
+    suspend fun notificationByMatchId(matchId: String): SmsNotificationDeliveryRecord?
 
     /** True if a notification for [matchId] was already posted (dedup gate). */
-    fun notificationDelivered(matchId: String): Boolean
+    suspend fun notificationDelivered(matchId: String): Boolean
 
-    fun updateNotificationStatus(deliveryId: String, status: String, atEpochMs: Long)
+    suspend fun updateNotificationStatus(deliveryId: String, status: String, atEpochMs: Long)
 
     // -- pending proposals -----------------------------------------------------
 
-    fun insertPendingProposal(proposal: SmsPendingProposalRecord)
+    suspend fun insertPendingProposal(proposal: SmsPendingProposalRecord)
 
-    fun pendingProposalById(proposalId: String): SmsPendingProposalRecord?
+    suspend fun pendingProposalById(proposalId: String): SmsPendingProposalRecord?
 
-    fun pendingProposals(): List<SmsPendingProposalRecord>
+    suspend fun pendingProposals(): List<SmsPendingProposalRecord>
 
-    fun updateProposalStatus(proposalId: String, status: String, atEpochMs: Long)
+    suspend fun updateProposalStatus(proposalId: String, status: String, atEpochMs: Long)
 
     // -- feedback / learning ------------------------------------------------------
 
-    fun insertFeedback(feedback: SmsFeedbackRecord)
+    suspend fun insertFeedback(feedback: SmsFeedbackRecord)
 
-    fun feedbackForMatch(matchId: String): SmsFeedbackRecord?
+    suspend fun feedbackForMatch(matchId: String): SmsFeedbackRecord?
 
-    fun recentFeedback(limit: Int): List<SmsFeedbackRecord>
+    suspend fun recentFeedback(limit: Int): List<SmsFeedbackRecord>
 
     // -- purge ----------------------------------------------------------------------
 
     /** Delete all SMS-derived data (raw, matches, proposals, feedback, notifications). */
-    fun purgeAllSmsData(): Int
+    suspend fun purgeAllSmsData(): Int
 }
 
 /** Incoming-message processing record. */
@@ -130,15 +133,12 @@ data class SmsIngestRecord(
     val updatedAtEpochMs: Long
 )
 
-/** Persisted monitoring rule. */
+/** Persisted monitoring rule (spec JSON is the authoritative condition set). */
 data class SmsRuleRecord(
     val ruleId: String,
     val name: String,
-    val status: String, // active | paused | deleted | failed
-    val senderConditionJson: String,
-    val contentConditionsJson: String,
-    val scheduleJson: String?,
-    val actionsJson: String,
+    val status: String, // proposed | approved | active | paused | deleted | failed
+    val specJson: String, // versioned SmsRuleSpec JSON (v1)
     val version: Int,
     val createdInstruction: String?,
     val approvedAtEpochMs: Long?,

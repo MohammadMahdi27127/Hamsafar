@@ -1,118 +1,98 @@
 package app.hamsafar.android.feature.sms
 
-import android.content.Context
-import kotlinx.coroutines.*
+import java.util.UUID
 
 /**
- * Evaluation pipeline: [SmsIngestRecord] → extraction (SmsExtraction) →
- * rule evaluation against active rules.
+ * On-device evaluation pipeline: one [SmsIngestRecord] against the active rule
+ * set. All work happens locally; the raw body is used only for matching and is
+ * never copied into a persisted record (matches carry sanitized extraction only).
  *
- * For each rule:
- *   1. sender match (normalized sender vs. rule.senderCondition.value)
- *   2. content conditions evaluated against extracted fields
- *   3. schedule / quiet-hours check (active windows + user's local timezone)
- *   4. confidence threshold (rule.confidenceScore >= extraction.confidence)
+ * Per rule (sender match first, then all content conditions AND-ed):
+ *   1. sender condition (normalized sender / brand alias vs. rule.senderCondition)
+ *   2. content conditions against the sanitized [SmsExtraction]
+ *   3. schedule gating (active windows; quiet hours recorded but only suppress
+ *      notification, never the match itself)
  *
- * Returns matches with sanitized extraction JSON and a unique matchId per pair.
+ * An empty `contentConditions` list means "match on sender only".
  */
-class SmsRuleEngine {
+class SmsRuleEngine(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
 
-    private val now = System.currentTimeMillis()
+    /** Evaluations for every candidate rule plus the matches produced by them. */
+    data class Outcome(
+        val evaluations: List<SmsRuleEvaluation>,
+        val matches: List<SmsMatchRecord>,
+    )
 
-    fun evaluate(record: SmsIngestRecord, rules: List<SmsRuleRecord>): List<SmsMatchRecord> {
-        if (rules.isEmpty()) return emptyList()
+    fun evaluateAll(
+        record: SmsIngestRecord,
+        rules: List<SmsRuleRecord>,
+        extraction: SmsExtraction,
+    ): Outcome {
+        val now = clockMs()
+        val evaluations = mutableListOf<SmsRuleEvaluation>()
         val matches = mutableListOf<SmsMatchRecord>()
+
         for (rule in rules) {
-            if (senderMatches(record.senderAddress, rule)) {
-                if (contentConditionsAllMatch(extraction(record.body), rule)) {
-                    val matchId = UUID.randomUUID().toString()
-                    matches += SmsMatchRecord(
-                        matchId = matchId,
-                        ruleId = rule.ruleId,
-                        recordId = record.id,
-                        senderLabel = sanitizeSender(record.senderAddress),
-                        matchedAtEpochMs = System.currentTimeMillis(),
-                        extractionJson = extraction.toJson(),
-                        confidenceScore = extraction.confidence,
-                        confidenceBucket = extraction.bucket.name,
-                        feedbackUseful = null,
-                        feedbackNote = null,
-                    )
+            val spec = SmsRuleCodec.decodeOrNull(rule.specJson)
+            if (spec == null) {
+                evaluations += SmsRuleEvaluation(
+                    ruleId = rule.ruleId,
+                    matched = false,
+                    confidence = 0f,
+                    bucket = SmsConfidenceBucket.uncertain,
+                    matchedConditions = emptyList(),
+                    skipReason = "invalid_spec",
+                )
+                continue
+            }
+
+            if (!SmsSenderResolver.matches(spec.senderCondition.value, spec.senderCondition.alias, record.senderAddress)) {
+                continue // sender does not target this message; not even a candidate
+            }
+
+            if (!isWithinActiveWindows(spec.schedule, now)) {
+                evaluations += SmsRuleEvaluation(
+                    ruleId = rule.ruleId,
+                    matched = false,
+                    confidence = extraction.confidence,
+                    bucket = extraction.bucket,
+                    matchedConditions = emptyList(),
+                    skipReason = "outside_schedule",
+                )
+                continue
+            }
+
+            val matchedConditions = mutableListOf<String>()
+            var allMatch = true
+            for (condition in spec.contentConditions) {
+                val conditionMatches = conditionMatches(condition, record.body, extraction, now)
+                if (conditionMatches) {
+                    matchedConditions += conditionLabel(condition)
+                } else {
+                    allMatch = false
+                    break
                 }
             }
-        }
-        return matches
-    }
+            val matched = allMatch // empty conditions => sender-only rule
 
-    /** Extract structured fields from an SMS body into SmsExtraction. */
-    private fun extraction(body: String): SmsExtraction = SmsExtraction.extract(body)
+            evaluations += SmsRuleEvaluation(
+                ruleId = rule.ruleId,
+                matched = matched,
+                confidence = extraction.confidence,
+                bucket = extraction.bucket,
+                matchedConditions = matchedConditions,
+                skipReason = if (matched) null else "conditions_not_met",
+            )
 
-    /** Check whether any rule's sender condition matches the given sender. */
-    private fun senderMatches(sender: String, rule: SmsRuleRecord): Boolean {
-        val normalizedSender = normalize(sender)
-        val value = rule.senderCondition.value?.trim().lowercase() ?: ""
-        return normalizedSender.contains(value) || value.contains(normalizedSender)
-    }
-
-    /** Evaluate the list of content conditions for a rule against the extracted fields. */
-    private fun contentConditionsAllMatch(extraction: SmsExtraction, rule: SmsRuleRecord): Boolean {
-        // keyword match
-        val keywords = extraction.keywords.filter { it.isNotBlank() }
-        val hasKeyword = keywords.any { keyword ->
-            when (keyword) {
-                is String -> keyword.toLowerCase().contains(keyword.lowercase())
-                else -> false
-            }
-        }
-        // semantic intent
-        val hasIntent = extraction.intent?.name?.let { intentType ->
-            when (intentType) {
-                "discount" -> true, "otp" -> true, "appointment" -> true, "bank" -> true,
-                "delivery" -> true, "payment" -> true, "promo" -> true, "info" -> true, "notification" -> true, "custom" -> true
-                else -> false
-            }
-        } else false
-        // minimum/maximum discount
-        val minDiscount = rule.contentConditions.find { it is SmsContentCondition.MinimumDiscount }?.percent
-        val maxDiscount = rule.contentConditions.find { it is SmsContentCondition.MaximumDiscount }?.percent
-        // expiration window
-        val expWindowDays = rule.contentConditions.find { it is SmsContentCondition.ExpirationWindow }?.days
-        val daysExpired = if (expWindowDays != null && expWindowDays > 0) {
-            extraction.dateMentions?.find { it == expWindowDays } ?: 0
-        } else 0
-        // currency threshold
-        val curThreshold = rule.contentConditions.find { it is SmsContentCondition.CurrencyThreshold }?.amount
-        val comparator = rule.contentConditions.find { it is SmsContentCondition.CurrencyThreshold }?.comparator
-        // contains url
-        val containsUrl = rule.contentConditions.find { it is SmsContentCondition.ContainsUrl }?.expected
-        // contains promo code
-        val containsPromoCode = rule.contentConditions.find { it is SmsContentCondition.ContainsPromoCode }?.expected
-
-        var totalConfidence = 0f
-        if (keywords.size > 0) totalConfidence += keywords.size * 0.1
-        totalConfidence += intentScore * 0.2
-        totalConfidence += (minDiscount ?: 0).toInt() * 0.2
-        totalConfidence += (maxDiscount ?: 0).toInt() * 0.2
-        totalConfidence += (curThreshold ?: 0) * 0.3
-
-        return (hasKeyword || hasIntent || minDiscount != null || maxDiscount != null ||
-                daysExpired > 0 || curThreshold != null || containsUrl || containsPromoCode) &&
-                totalConfidence >= 0.0
-    }
-
-    /** Build the list of matches for this record across all rules. */
-    private fun buildMatches(extraction: SmsExtraction, senderMatch: SmsRuleRecord): List<SmsMatchRecord> {
-        val matches = mutableListOf<SmsMatchRecord>()
-        for (rule in rules) {
-            if (rule.ruleId != senderMatch.ruleId) continue
-            if (rule.contentConditionsAllMatch(extraction)) {
-                val matchId = UUID.randomUUID().toString()
+            if (matched) {
                 matches += SmsMatchRecord(
-                    matchId = matchId,
+                    matchId = UUID.randomUUID().toString(),
                     ruleId = rule.ruleId,
-                    recordId = senderMatch.senderAddress?.let { "" } ?: "",
-                    senderLabel = sanitizeSender(senderMatch.senderAddress),
-                    matchedAtEpochMs = System.currentTimeMillis(),
+                    recordId = record.id,
+                    senderLabel = SmsSenderResolver.masked(record.senderAddress),
+                    matchedAtEpochMs = now,
                     extractionJson = extraction.toJson(),
                     confidenceScore = extraction.confidence,
                     confidenceBucket = extraction.bucket.name,
@@ -121,18 +101,85 @@ class SmsRuleEngine {
                 )
             }
         }
-        return matches
+        return Outcome(evaluations = evaluations, matches = matches)
     }
 
-    private fun sanitizeSender(sender: String): String =
-        if (sender.trim().length > 40) sender.trim().take(40) + "…" else sender.trim()
+    /** True when quiet hours are configured and [now] falls inside them. */
+    fun isWithinQuietHours(schedule: SmsSchedule?, nowEpochMs: Long): Boolean {
+        val quiet = schedule?.quietHours ?: return false
+        val minutes = minutesOfDay(nowEpochMs)
+        return minutesInWindow(minutes, quiet.startMinutesOfDay, quiet.endMinutesOfDay)
+    }
 
-    companion object {
-        private fun normalize(sender: String): String = sendToLowerCaseAndTrim(sender)
-
-        private fun sendToLowerCaseAndTrim(sender: String): String {
-            val trimmed = sender.trim().lowercase(Locale.ROOT)
-            return trimmed.replace(Regex("[^a-z0-9@.\\-]"), "")
+    private fun isWithinActiveWindows(schedule: SmsSchedule?, nowEpochMs: Long): Boolean {
+        val windows = schedule?.activeWindows ?: return true
+        if (windows.isEmpty()) return true
+        val day = dayOfWeek(nowEpochMs)
+        val minutes = minutesOfDay(nowEpochMs)
+        return windows.any { w ->
+            val dayOk = w.dayOfWeek == null || w.dayOfWeek == day
+            dayOk && minutesInWindow(minutes, w.startMinutesOfDay, w.endMinutesOfDay)
         }
     }
+
+    private fun conditionMatches(
+        condition: SmsContentCondition,
+        body: String,
+        extraction: SmsExtraction,
+        nowEpochMs: Long,
+    ): Boolean = when (condition) {
+        is SmsContentCondition.Keyword ->
+            condition.value.isNotBlank() && body.contains(condition.value, ignoreCase = true)
+        is SmsContentCondition.SemanticIntent ->
+            extraction.intent == condition.intentType && extraction.confidence >= condition.confidenceThreshold
+        is SmsContentCondition.MinimumDiscount ->
+            extraction.discountPercent?.let { it >= condition.percent } == true
+        is SmsContentCondition.MaximumDiscount ->
+            extraction.discountPercent?.let { it <= condition.percent } == true
+        is SmsContentCondition.ExpirationWindow -> {
+            val expiry = extraction.expiryEpochMs
+            if (expiry != null) {
+                val remaining = expiry - (if (condition.fromReceipt) nowEpochMs else nowEpochMs)
+                remaining in 0..(condition.days.toLong() * 24L * 60L * 60L * 1000L)
+            } else {
+                extraction.dateMentions.any { it in nowEpochMs..(nowEpochMs + condition.days.toLong() * 24L * 60L * 60L * 1000L) }
+            }
+        }
+        is SmsContentCondition.CurrencyThreshold -> {
+            val amount = extraction.amount
+            amount != null && when (condition.comparator) {
+                SmsCurrencyComparator.greater -> amount > condition.amount
+                SmsCurrencyComparator.less -> amount < condition.amount
+                SmsCurrencyComparator.equal -> amount == condition.amount
+            }
+        }
+        is SmsContentCondition.ContainsUrl -> extraction.containsUrl == condition.expected
+        is SmsContentCondition.ContainsPromoCode -> (extraction.promoCode != null) == condition.expected
+    }
+
+    private fun conditionLabel(condition: SmsContentCondition): String = when (condition) {
+        is SmsContentCondition.Keyword -> "keyword:${condition.value}"
+        is SmsContentCondition.SemanticIntent -> "intent:${condition.intentType}"
+        is SmsContentCondition.MinimumDiscount -> "min_discount:${condition.percent}"
+        is SmsContentCondition.MaximumDiscount -> "max_discount:${condition.percent}"
+        is SmsContentCondition.ExpirationWindow -> "expiry:${condition.days}d"
+        is SmsContentCondition.CurrencyThreshold -> "amount:${condition.comparator}:${condition.amount}"
+        is SmsContentCondition.ContainsUrl -> "url:${condition.expected}"
+        is SmsContentCondition.ContainsPromoCode -> "promo_code:${condition.expected}"
+    }
+
+    private fun minutesOfDay(epochMs: Long): Int {
+        val local = java.time.Instant.ofEpochMilli(epochMs)
+            .atZone(java.time.ZoneId.systemDefault())
+        return local.hour * 60 + local.minute
+    }
+
+    private fun dayOfWeek(epochMs: Long): Int =
+        java.time.Instant.ofEpochMilli(epochMs)
+            .atZone(java.time.ZoneId.systemDefault())
+            .dayOfWeek.value % 7 // ISO Mon=1..Sun=7 -> Sun=0..Sat=6
+
+    /** [now] inside [start]..[end]; supports windows that wrap past midnight. */
+    private fun minutesInWindow(now: Int, start: Int, end: Int): Boolean =
+        if (start <= end) now in start..end else now >= start || now <= end
 }

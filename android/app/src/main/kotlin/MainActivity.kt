@@ -119,6 +119,8 @@ import app.hamsafar.android.feature.scanner.ScannerScreen
 import app.hamsafar.android.feature.scanner.ScannerSectionState
 import app.hamsafar.android.feature.scanner.StorageUi
 import app.hamsafar.android.feature.settings.SettingsScreen
+import app.hamsafar.android.feature.sms.SmsDashboardScreen
+import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -480,6 +482,11 @@ private fun HamsafarAppHost(
                     )
                     AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.goHome() })
                     AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
+                    AppRoutes.SMS      -> SmsRouteHost(
+                        container  = container,
+                        onOpenChat = { navigator.navigateTo(AppRoutes.CHAT) },
+                        onBack     = { navigator.goHome() },
+                    )
                     else               -> WorkspaceRouteHost(container, navigator)
                 }
             }
@@ -487,7 +494,44 @@ private fun HamsafarAppHost(
     }
 }
 
-// â”€â”€â”€ Placeholder for screens not yet implemented â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── SMS monitoring route (dashboard ⇄ rule details) ─────────────────────────
+
+@Composable
+private fun SmsRouteHost(
+    container: DefaultHamsafarAppContainer,
+    onOpenChat: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val controller = remember { container.smsController }
+    var selectedRuleId by remember { mutableStateOf<String?>(null) }
+
+    val ruleId = selectedRuleId
+    if (ruleId == null) {
+        SmsDashboardScreen(
+            controller = controller,
+            onRequestPermission = {
+                context.startActivity(
+                    android.content.Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null),
+                    ),
+                )
+            },
+            onOpenRule  = { selectedRuleId = it },
+            onOpenChat  = onOpenChat,
+            onBack      = onBack,
+        )
+    } else {
+        SmsRuleDetailsScreen(
+            controller = controller,
+            ruleId     = ruleId,
+            onBack     = { selectedRuleId = null },
+        )
+    }
+}
+
+// ─── Placeholder for screens not yet implemented ────────────────────────────
 
 @Composable
 private fun PlaceholderScreen(title: String, onBack: () -> Unit) {

@@ -32,6 +32,8 @@ dependencies {
     implementation(project(":core:database"))
     implementation(project(":core:permissions"))
     implementation(project(":core:notifications"))
+    // Local Tool contract: SMS tools are Central Agent capabilities run on-device.
+    implementation(project(":core:tool-api"))
     // WorkManager: durable, process-death-safe SMS processing.
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)

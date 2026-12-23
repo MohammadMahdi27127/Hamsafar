@@ -1,199 +1,166 @@
 package app.hamsafar.android.feature.sms
 
 import android.content.Context
-import androidx.room.Room
-import androidx.work.Data
-import androidx.work.Worker
+import android.util.Log
+import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 
 /**
- * CoroutineWorker that processes a single SMS ingestion record against the
- * active rule set (simplified but complete foundation stage).
+ * Durable, process-death-safe processing of one SMS ingestion record against the
+ * active rule set. Runs entirely on-device.
  *
  * Lifecycle:
- * 1. Load ingest record + active rules.
- * 2. If record already processed/skipped → no-op (idempotent).
- * 3. Sensitive filter: OTP / sensitive content → record becomes skipped.
- * 4. Sender condition evaluation.
- * 5. Deterministic local extraction (SmsExtraction).
- * 6. Rule evaluation against extracted fields → create matches.
- * 7. Post-processing: insert match records, create pending Planner proposals
- *    for matched rules that have a CreatePlannerProposal action, and respect
- *    notification dedup.
+ *  1. Load the ingest record; no-op if already processed/skipped (idempotent).
+ *  2. Sensitive filter (OTP / auth) runs BEFORE extraction — such messages are
+ *     marked skipped and never evaluated, extracted, or notified.
+ *  3. Load active rules; if none, mark processed.
+ *  4. Deterministic local extraction ([SmsExtractor]).
+ *  5. Rule evaluation ([SmsRuleEngine]) → executions + sanitized matches.
+ *  6. Post-processing: persist matches, post deduped privacy-aware notifications
+ *     (respecting quiet hours) and create pending Planner proposals. Raw bodies
+ *     are never copied into any of these records.
+ *  7. Mark processed and purge expired raw bodies per retention policy.
  *
- * Security invariants: no raw SMS body leaves this Worker; extracted data
- * is sanitized before storage; notification dedup is enforced.
+ * Security invariants: no raw SMS body leaves this worker; no network call is
+ * made here; notification dedup is enforced by the persistent store.
  */
 class SmsProcessingWorker(
     appContext: Context,
-    params: WorkerParameters
-) : Worker(appContext, params) {
+    params: WorkerParameters,
+    private val dependencies: SmsDependencies,
+) : CoroutineWorker(appContext, params) {
 
-    private val appDb by lazy {
-        Room.databaseBuilder(
-            appContext,
-            HamsafarDatabase::class.java,
-            "hamsafar.db"
-        ).build()
-    }
+    override suspend fun doWork(): Result {
+        val recordId = inputData.getString(SmsScheduler.KEY_RECORD_ID) ?: return Result.failure()
+        val store = dependencies.store()
 
-    override fun doWork(): Result {
-        try {
-            val input = inputData
-            val userId = input.getString("userId") ?: return Result.failure()
-            val recordId = input.getString("recordId") ?: return Result.failure()
-
-            // Load the ingest record (blocking DAO calls must be off main thread;
-            // for simplicity here we accept the DAO calls are executed on a
-            // background executor by WorkManager, which satisfies the contract).
-            val record = appDb.smsDao().recordById(recordId) ?: run {
-                return Result.success()
-            }
-
-            if (record.processingStatus == "processed" || record.processingStatus == "skipped") {
-                return Result.success()
-            }
-
-            // Mark as processing first (idempotent gate).
-            appDb.smsDao().markProcessed(recordId, System.currentTimeMillis())
-
-            // Load active rules.
-            val rules = appDb.smsDao().rulesForUser(userId).filter { it.status == "active" }
-            if (rules.isEmpty()) {
-                return Result.success()
-            }
-
-            // Step 1: Sensitive filter (OTP, auth messages).
-            if (SmsSensitiveFilter.isSensitiveAuto(record.body)) {
-                appDb.smsDao().markSkipped(record.id, "sensitive_otp")
-                return Result.success()
-            }
-
-            // Step 2: Sender condition evaluation.
-            val sender = record.senderAddress
-            val senderMatch = firstRuleWhoseSenderConditionMatches(sender, rules)
-            if (senderMatch == null) {
-                // Sender does not match any rule — nothing to do.
-                return Result.success()
-            }
-
-            // Step 3: Deterministic local intelligence extraction.
-            val extraction = SmsExtraction.extract(record.body)
-
-            // Step 4: Rule evaluation against extracted fields.
-            val matches = evaluateRules(extraction, senderMatch, rules)
-
-            // Step 5: Post-processing (persist matches, proposals, notifications).
-            persistMatches(matches)
-
+        return try {
+            process(recordId, store)
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure()
-        }
-    }
-
-    /** Find the first rule whose sender condition matches the sender. */
-    private fun firstRuleWhoseSenderConditionMatches(
-        sender: String,
-        rules: List<SmsRuleRecord>
-    ): SmsRuleRecord? {
-        for (rule in rules) {
-            if (senderMatchesSenderCondition(sender, rule)) {
-                return rule
+            Log.e(TAG, "SMS processing failed (record=$recordId, attempt=${runAttemptCount + 1})", e)
+            if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else {
+                runCatching { store.markSkipped(recordId, "processing_error") }
+                Result.failure()
             }
         }
-        return null
     }
 
-    private fun senderMatchesSenderCondition(sender: String, rule: SmsRuleRecord): Boolean {
-        // For this foundation stage, rules store sender conditions as JSON;
-        // we use a minimal parser. A full JSON implementation is added in a
-        // later stage (SmsRuleCodec).
-        val condition = parseSenderConditionFromJson(rule.senderConditionJson)
-        return condition != null && senderMatches(condition, sender)
-    }
+    private suspend fun process(recordId: String, store: SmsLocalStore) {
+        val startedAt = dependencies.clockMs()
+        val record = store.recordById(recordId) ?: return
 
-    private fun parseSenderConditionFromJson(json: String?): SmsSenderCondition? {
-        // Minimal placeholder — replaced by SmsRuleCodec in Stage 4.
-        return null
-    }
+        if (record.processingStatus == SmsRoomStore.STATUS_PROCESSED ||
+            record.processingStatus == SmsRoomStore.STATUS_SKIPPED
+        ) {
+            return // already handled
+        }
+        store.markProcessing(recordId)
 
-    private fun senderMatches(condition: SmsSenderCondition, sender: String): Boolean {
-        val normalizedSender = sender.trim().lowercase()
-        val value = condition.value.trim().lowercase()
-        return normalizedSender.contains(value) || value.contains(normalizedSender)
-    }
-
-    /**
-     * Evaluate each active rule whose sender condition matches, and create
-     * match records for those whose content conditions are satisfied by the
-     * extraction.
-     */
-    private fun evaluateRules(
-        extraction: SmsExtractionResult,
-        senderMatch: SmsRuleRecord,
-        rules: List<SmsRuleRecord>
-    ): List<SmsMatchRecord> {
-        val matches = mutableListOf<SmsMatchRecord>()
-
-        for (rule in rules) {
-            if (rule.ruleId != senderMatch.ruleId) continue
-            if (rule.contentConditionsAllMatch(extraction)) {
-                val matchId = UUID.randomUUID().toString()
-                matches += SmsMatchRecord(
-                    matchId = matchId,
-                    ruleId = rule.ruleId,
-                    recordId = senderMatch.senderAddress.let { _ -> recordIdOf(senderMatch) },
-                    senderLabel = sanitizeSender(senderMatch.senderAddress),
-                    matchedAtEpochMs = System.currentTimeMillis(),
-                    extractionJson = extraction.jsonRepresentation,
-                    confidenceScore = extraction.confidence,
-                    confidenceBucket = extraction.bucket.name,
-                    feedbackUseful = null,
-                    feedbackNote = null
-                )
-            }
+        // 1. Sensitive pre-filter — before any extraction or derived storage.
+        if (SmsSensitiveFilter.isSensitiveAuto(record.body)) {
+            store.markSkipped(recordId, "sensitive_otp")
+            return
         }
 
-        return matches
-    }
+        // 2. Active monitoring rules.
+        val rules = store.activeRules()
+        if (rules.isEmpty()) {
+            store.markProcessed(recordId, dependencies.clockMs())
+            return
+        }
 
-    private fun recordIdOf(rule: SmsRuleRecord): String {
-        // Placeholder — real implementation uses the record id; kept for
-        // compile-only. The real match record stores recordId from the
-        // ingest record; for now we leave it empty-safe.
-        return ""
-    }
+        // 3. Deterministic local extraction.
+        val extraction = SmsExtractor.extract(record.body)
 
-    private fun sanitizeSender(sender: String): String {
-        // Never store full phone numbers in match records.
-        val cleaned = sender.trim()
-        return if (cleaned.length > 40) cleaned.take(40) + "…" else cleaned
-    }
+        // 4. Evaluate every rule.
+        val engine = SmsRuleEngine(dependencies.clockMs)
+        val outcome = engine.evaluateAll(record, rules, extraction)
+        val now = dependencies.clockMs()
 
-    /** Persist matches, pending proposals, and notification dedup records. */
-    private fun persistMatches(matches: List<SmsMatchRecord>) {
-        for (match in matches) {
-            appDb.smsDao().insertMatch(match)
-            // Notification dedup: check if a delivery record already exists.
-            val delivery = appDb.smsDao().notificationByMatchId(match.matchId)
-            if (delivery == null) {
-                // Dedup gate: mark as pending delivery; the notification
-                // dispatcher (Stage 7) checks this before posting.
-                appDb.smsDao().insertNotificationDelivery(
+        // 5. Persist sanitized executions.
+        for (evaluation in outcome.evaluations) {
+            store.insertExecution(
+                SmsRuleExecutionRecord(
+                    id = UUID.randomUUID().toString(),
+                    ruleId = evaluation.ruleId,
+                    recordId = record.id,
+                    startedAtEpochMs = startedAt,
+                    completedAtEpochMs = now,
+                    outcome = when {
+                        evaluation.matched -> "matched"
+                        evaluation.skipReason == "outside_schedule" -> "skipped_schedule"
+                        evaluation.skipReason == "invalid_spec" -> "error"
+                        else -> "not_matched"
+                    },
+                    confidenceScore = evaluation.confidence,
+                    errorCode = evaluation.skipReason,
+                    detailJson = "{\"matchedConditions\":${evaluation.matchedConditions.size}}",
+                ),
+            )
+        }
+
+        // 6. Persist matches + notifications + proposals.
+        val notifier = dependencies.notifier(applicationContext)
+        notifier.ensureChannels()
+
+        for (match in outcome.matches) {
+            store.insertMatch(match)
+
+            val spec = SmsRuleCodec.decodeOrNull(store.ruleById(match.ruleId)?.specJson)
+            val quiet = engine.isWithinQuietHours(spec?.schedule, now)
+
+            if (!store.notificationDelivered(match.matchId)) {
+                val notifyAction = spec?.actions?.filterIsInstance<SmsAction.NotifyUser>()?.firstOrNull()
+                val channelId = notifyAction?.channelId?.takeIf { it.isNotBlank() }
+                    ?: if (notifyAction?.importance == "high") SmsNotifier.CHANNEL_IMPORTANT
+                    else SmsNotifier.CHANNEL_DEFAULT
+                val notificationId = notifier.notifyMatch(match, channelId, suppress = quiet)
+                store.insertNotificationDelivery(
                     SmsNotificationDeliveryRecord(
                         id = UUID.randomUUID().toString(),
-                        userId = "user",
                         matchId = match.matchId,
-                        notificationChannel = "sms_monitoring_default",
-                        notificationId = 0,
+                        notificationId = notificationId ?: 0,
+                        channelId = channelId,
+                        status = when {
+                            quiet -> "suppressed"
+                            notificationId != null -> "posted"
+                            else -> "failed"
+                        },
+                        postedAtEpochMs = now,
+                        updatedAtEpochMs = now,
+                    ),
+                )
+            }
+
+            val proposalAction = spec?.actions?.filterIsInstance<SmsAction.CreatePlannerProposal>()?.firstOrNull()
+            if (proposalAction != null) {
+                store.insertPendingProposal(
+                    SmsPendingProposalRecord(
+                        proposalId = UUID.randomUUID().toString(),
+                        matchId = match.matchId,
+                        ruleId = match.ruleId,
+                        summary = proposalAction.proposalSummary,
+                        itemsJson = match.extractionJson,
                         status = "pending",
-                        postedAtEpochMs = System.currentTimeMillis(),
-                        updatedAtEpochMs = System.currentTimeMillis()
-                    )
+                        createdAtEpochMs = now,
+                        resolvedAtEpochMs = null,
+                    ),
                 )
             }
         }
+
+        // 7. Finish + retention.
+        store.markProcessed(recordId, dependencies.clockMs())
+        runCatching { store.purgeExpiredRaw(SmsRoomStore.DEFAULT_RETENTION_MS, dependencies.clockMs()) }
+    }
+
+    private companion object {
+        const val TAG = "SmsProcessingWorker"
+        const val MAX_ATTEMPTS = 3
     }
 }

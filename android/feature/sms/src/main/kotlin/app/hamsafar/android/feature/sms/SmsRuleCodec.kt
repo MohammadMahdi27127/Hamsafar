@@ -6,7 +6,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.decodeFromString
 import kotlinx.serialization.json.jsonObject
 
 /**
@@ -64,7 +63,9 @@ object SmsRuleCodec {
             is SmsContentCondition.SemanticIntent -> {
                 if (c.confidenceThreshold < 0f || c.confidenceThreshold > 1f) throw InvalidSpecException("confidenceThreshold out of range")
             }
-            is SmsContentCondition.MinimumDiscount,
+            is SmsContentCondition.MinimumDiscount -> {
+                if (c.percent !in 0..100) throw InvalidSpecException("discount percent out of range")
+            }
             is SmsContentCondition.MaximumDiscount -> {
                 if (c.percent !in 0..100) throw InvalidSpecException("discount percent out of range")
             }
@@ -73,6 +74,10 @@ object SmsRuleCodec {
             }
             is SmsContentCondition.CurrencyThreshold -> {
                 if (c.amount < 0) throw InvalidSpecException("amount must be non-negative")
+            }
+            is SmsContentCondition.ContainsUrl,
+            is SmsContentCondition.ContainsPromoCode -> {
+                // Boolean presence conditions carry nothing further to validate.
             }
         }
     }
@@ -140,7 +145,7 @@ object SmsRuleCodec {
                 else -> {}
             }
         }
-        walk(node)
+        if (node != null) walk(node)
     }
 
     // ---- domain -> DTO -------------------------------------------------------
@@ -237,9 +242,16 @@ object SmsRuleCodec {
         if (s.isNullOrBlank()) throw InvalidSpecException("missing required field '$field'")
         return s
     }
-    private fun requireNonNull(t: Any?, field: String): Any {
+    private fun <T : Any> requireNonNull(t: T?, field: String): T {
         if (t == null) throw InvalidSpecException("missing required field '$field'")
         return t
+    }
+
+    /** Best-effort decode for read paths (e.g. quiet-hours lookup); null on any invalid spec. */
+    fun decodeOrNull(specJson: String?): SmsRuleSpec? = try {
+        if (specJson.isNullOrBlank()) null else decode(specJson)
+    } catch (_: InvalidSpecException) {
+        null
     }
     private fun statusOrThrow(s: String): SmsRuleStatus =
         SmsRuleStatus.entries.firstOrNull { it.name == s } ?: throw InvalidSpecException("unknown status '$s'")

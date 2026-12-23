@@ -6,6 +6,10 @@ package app.hamsafar.android.feature.sms
  * Rule schema is versioned: [SmsRuleSpec.version] starts at 1 and the
  * Central Agent always produces v1 specs; this module validates them with
  * [SmsRuleCodec] before a rule can be activated.
+ *
+ * Persisted record types (rule rows, ingest rows, matches, deliveries,
+ * proposals, feedback) live in `SmsLocalStore.kt` next to the store
+ * contract they belong to.
  */
 
 enum class SmsRuleStatus { proposed, approved, active, paused, failed, deleted }
@@ -63,6 +67,7 @@ data class SmsSchedule(
 data class SmsActiveWindow(val dayOfWeek: Int?, val startMinutesOfDay: Int, val endMinutesOfDay: Int)
 data class SmsQuietHours(val startMinutesOfDay: Int, val endMinutesOfDay: Int)
 
+/** Deterministic, sanitized extraction result for one message body. */
 data class SmsExtraction(
     val keywords: List<String>,
     val intent: SmsSemanticIntent?,
@@ -76,24 +81,29 @@ data class SmsExtraction(
     val confidence: Float,
     val bucket: SmsConfidenceBucket
 ) {
+    /** Sanitized JSON representation stored in a match. Never contains the raw body. */
     fun toJson(): String = buildString {
         append('{')
         append("\"keywords\":[")
-        keywords.forEachIndexed { i, kw -> if (i > 0) append(','); append('"').append(kw).append('"') }
+        keywords.forEachIndexed { i, kw -> if (i > 0) append(','); append('"').append(escapeJson(kw)).append('"') }
         append(']')
-        append(",\"intent\":").append(intent?.name)
-        append(",\"discountPercent\":").append(discountPercent)
-        append(",\"amount\":").append(amount)
-        append(",\"currency\":").append(currency)
-        append(",\"expiryEpochMs\":").append(expiryEpochMs)
+        append(",\"intent\":").append(intent?.let { "\"${it.name}\"" } ?: "null")
+        append(",\"discountPercent\":").append(discountPercent ?: "null")
+        append(",\"amount\":").append(amount ?: "null")
+        append(",\"currency\":").append(currency?.let { "\"${escapeJson(it)}\"" } ?: "null")
+        append(",\"expiryEpochMs\":").append(expiryEpochMs ?: "null")
         append(",\"containsUrl\":").append(containsUrl)
-        append(",\"promoCode\":\"").append(promoCode ?: "").append('"')
+        append(",\"promoCode\":").append(promoCode?.let { "\"${escapeJson(it)}\"" } ?: "null")
         append(",\"confidence\":").append(confidence)
+        append(",\"bucket\":\"").append(bucket.name).append('"')
         append('}')
     }
+
+    private fun escapeJson(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
-/** Result of evaluating one rule against one message extraction. */
+/** Result of evaluating one rule against one message. */
 data class SmsRuleEvaluation(
     val ruleId: String,
     val matched: Boolean,
@@ -101,78 +111,4 @@ data class SmsRuleEvaluation(
     val bucket: SmsConfidenceBucket,
     val matchedConditions: List<String>,
     val skipReason: String? = null
-)
-
-/** Persisted monitoring-rule row (local Room representation). */
-data class SmsRuleRecord(
-    val ruleId: String,
-    val name: String,
-    val status: String, // active | paused | deleted | failed
-    val specJson: String,
-    val createdInstruction: String?,
-    val approvedAtEpochMs: Long?,
-    val createdAtEpochMs: Long,
-    val updatedAtEpochMs: Long
-)
-
-/** Matched-message sanitized record. */
-data class SmsMatchRecord(
-    val matchId: String,
-    val ruleId: String,
-    val recordId: String,
-    val senderLabel: String,
-    val matchedAtEpochMs: Long,
-    val extractionJson: String,
-    val confidenceScore: Float,
-    val confidenceBucket: String,
-    val feedbackUseful: Boolean?,
-    val feedbackNote: String?
-)
-
-/** Incoming-message processing record. */
-data class SmsIngestRecord(
-    val id: String,
-    val fingerprint: String,
-    val senderAddress: String,
-    val body: String,
-    val receivedAtEpochMs: Long,
-    val partsTotal: Int,
-    val partsReceived: Int,
-    val processingStatus: String,
-    val skipReason: String?,
-    val attemptCount: Int,
-    val updatedAtEpochMs: Long
-)
-
-/** Notification delivery tracking record (dedup gate). */
-data class SmsNotificationDelivery(
-    val id: String,
-    val matchId: String,
-    val notificationChannel: String,
-    val notificationId: Int,
-    val status: String,
-    val postedAtEpochMs: Long,
-    val updatedAtEpochMs: Long
-)
-
-/** Pending local proposal from SMS extraction. */
-data class SmsPendingProposal(
-    val proposalId: String,
-    val matchId: String,
-    val ruleId: String,
-    val summary: String,
-    val itemsJson: String,
-    val status: String,
-    val createdAtEpochMs: Long,
-    val resolvedAtEpochMs: Long?
-)
-
-/** User feedback on a match — learning-memory input. */
-data class SmsFeedback(
-    val id: String,
-    val matchId: String,
-    val ruleId: String,
-    val feedbackType: String,
-    val feedbackNote: String?,
-    val createdAtEpochMs: Long
 )

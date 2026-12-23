@@ -1,8 +1,14 @@
 package app.hamsafar.android
 
 import android.app.Application
+import android.content.Context
 import androidx.work.Configuration
+import androidx.work.ListenableWorker
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
 import app.hamsafar.android.feature.scanner.ScannerWorkerFactory
+import app.hamsafar.android.feature.sms.SmsRuntime
+import app.hamsafar.android.feature.sms.SmsWorkerFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -15,7 +21,7 @@ import kotlinx.coroutines.launch
  * bootstrap runs off the main thread at startup; failures leave features
  * fully usable offline. WorkManager is custom-configured via
  * [Configuration.Provider] (default initializer disabled in the manifest)
- * so [ScannerWorkerFactory] receives real dependencies.
+ * so the scanner and SMS worker factories receive real dependencies.
  */
 class HamsafarApplication : Application(), Configuration.Provider {
 
@@ -25,6 +31,10 @@ class HamsafarApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        // Make SMS dependencies available to the broadcast receiver Android
+        // instantiates itself (SmsIngestReceiver) before any broadcast arrives.
+        SmsRuntime.dependencies = container.smsDependencies
+
         val sessionManager = container.sessionManager ?: return
         applicationScope.launch {
             runCatching { sessionManager.ensureSession() }
@@ -33,6 +43,30 @@ class HamsafarApplication : Application(), Configuration.Provider {
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
-            .setWorkerFactory(ScannerWorkerFactory(container.scannerDependencies))
+            .setWorkerFactory(
+                DelegatingWorkerFactory(
+                    listOf(
+                        ScannerWorkerFactory(container.scannerDependencies),
+                        SmsWorkerFactory(container.smsDependencies),
+                    ),
+                ),
+            )
             .build()
+}
+
+/** Dispatches worker creation to the first delegate that recognises the class. */
+private class DelegatingWorkerFactory(
+    private val delegates: List<WorkerFactory>,
+) : WorkerFactory() {
+    override fun createWorker(
+        appContext: Context,
+        workerClassName: String,
+        workerParameters: WorkerParameters,
+    ): ListenableWorker? {
+        for (delegate in delegates) {
+            val worker = delegate.createWorker(appContext, workerClassName, workerParameters)
+            if (worker != null) return worker
+        }
+        return null
+    }
 }

@@ -1,91 +1,43 @@
 package app.hamsafar.android.feature.sms
 
-import android.app.Activity
+import android.Manifest
 import android.content.Context
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import androidx.appcompat.app.AppCompatActivity
-import app.hamsafar.android.core.permissions.PermissionGateway
-import app.hamsafar.android.core.permissions.PermissionState
 
 /**
- * Permission integration for the SMS monitoring feature.
+ * Permission integration for SMS monitoring.
  *
- * - `hasSmsPermission`: true when RECEIVE_SMS is granted and, if
- *   historical import is enabled, READ_SMS is also granted.
- * - `requestSmsPermission`: launches the system permission dialog via
- *   the existing [PermissionGateway] pattern (UI-driven only).
- * - `getCurrentUserId`: reads the stored user identity from SharedPreferences;
- *   falls back to the device identity store when absent.
+ * Monitoring needs [Manifest.permission.RECEIVE_SMS] to observe incoming
+ * messages. Historical import additionally needs [Manifest.permission.READ_SMS]
+ * and is opt-in. Permission *requests* are always UI-driven
+ * (ActivityResultContracts.RequestPermission), never from a background worker or
+ * a tool executor — this object only *reports* state.
+ *
+ * Uses `androidx.activity.ComponentActivity` for requests (the app has no
+ * AppCompat dependency), exposing the required permission ids for the UI layer.
  */
-class SmsPermissions private constructor(
-    private val gateway: PermissionGateway,
-    private val prefs: SharedPreferences,
-) {
+object SmsPermissions {
 
-    companion object {
-        @Volatile private var INSTANCE: SmsPermissions? = null
+    /** Permission required to observe incoming SMS messages. */
+    const val RECEIVE_SMS: String = Manifest.permission.RECEIVE_SMS
 
-        fun get(context: Context): SmsPermissions {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: SmsPermissions(
-                    // The concrete gateway is provided by the DI root; this default
-                    // uses the system permission check directly.
-                    DefaultGateway(context),
-                    context.getSharedPreferences("hamsafar_sms", Context.MODE_PRIVATE),
-                ).also { INSTANCE = it }
-            }
-        }
-    }
+    /** Optional permission for importing historical messages. */
+    const val READ_SMS: String = Manifest.permission.READ_SMS
 
-    suspend fun hasSmsPermission(): Boolean {
-        val receive = gateway.state("RECEIVE_SMS")
-        if (receive != PermissionState.Granted) return false
-        val importHistorical = prefs.getBoolean("historical_import", false)
-        if (!importHistorical) return true
-        val read = gateway.state("READ_SMS")
-        return read == PermissionState.Granted
-    }
+    /** Permissions the UI should request for the monitoring feature. */
+    fun requiredPermissions(): Array<String> = arrayOf(RECEIVE_SMS)
 
-    suspend fun requestSmsPermission(activity: AppCompatActivity): Boolean {
-        val receive = gateway.requestPermission("RECEIVE_SMS")
-        if (receive != PermissionState.Granted) return false
-        val importHistorical = prefs.getBoolean("historical_import", false)
-        if (!importHistorical) return true
-        val read = gateway.requestPermission("READ_SMS")
-        return read == PermissionState.Granted
-    }
+    fun hasReceiveSms(context: Context): Boolean = hasPermission(context, RECEIVE_SMS)
 
-    fun getCurrentUserId(context: Context): String {
-        val cached = prefs.getString("user_id", null)
-        if (cached != null && cached.isNotBlank()) return cached
-        val deviceId = try {
-            val store = app.hamsafar.android.core.security.DeviceIdentityStore.get(context)
-            store.serverDeviceId() ?: "local-unregistered"
-        } catch (_: Exception) {
-            "local-unregistered"
-        }
-        prefs.edit().putString("user_id", deviceId).apply()
-        return deviceId
-    }
+    fun hasReadSms(context: Context): Boolean = hasPermission(context, READ_SMS)
+
+    /** True when SMS monitoring can run (RECEIVE_SMS granted). */
+    fun hasMonitoringPermission(context: Context): Boolean = hasReceiveSms(context)
+
+    /** True when match notifications may be posted (always true below API 33). */
+    fun hasNotificationsPermission(context: Context): Boolean =
+        android.os.Build.VERSION.SDK_INT < 33 || hasPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+
+    private fun hasPermission(context: Context, permission: String): Boolean =
+        context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 }
-
-/** Default gateway using Android's runtime permissions API. */
-class DefaultGateway(private val context: Context) : PermissionGateway {
-    override suspend fun state(permissionId: String): PermissionState {
-        val androidPerm = when (permissionId) {
-            "RECEIVE_SMS" -> android.Manifest.permission.RECEIVE_SMS
-            "READ_SMS" -> android.Manifest.permission.READ_SMS
-            else -> return PermissionState.Unsupported
-        }
-        return if (context.checkSelfPermission(androidPerm) == PackageManager.PERMISSION_GRANTED)
-            PermissionState.Granted else PermissionState.Denied
-    }
-
-    override suspend fun requestPermission(permissionId: String): PermissionState {
-        return state(permissionId)
-    }
-}
-
-/** Inline helper for context.getSharedPreferences without boilerplate. */
-fun Context.prefs(name: String): SharedPreferences = getSharedPreferences(name, Context.MODE_PRIVATE)

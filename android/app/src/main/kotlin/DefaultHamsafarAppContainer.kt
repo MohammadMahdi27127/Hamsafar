@@ -10,6 +10,7 @@ import app.hamsafar.android.core.database.MIGRATION_3_4_ATTACHMENTS
 import app.hamsafar.android.core.database.MIGRATION_4_5_QUESTION_ANSWERS
 import app.hamsafar.android.core.database.MIGRATION_5_6_BOOKMARKED_CONVERSATIONS
 import app.hamsafar.android.core.database.MIGRATION_6_7_CALENDAR_EVENTS
+import app.hamsafar.android.core.database.MIGRATION_7_8_SMS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.AuthenticatedApiTransport
 import app.hamsafar.android.core.network.BackendChatCompletionProvider
@@ -47,6 +48,8 @@ import app.hamsafar.android.feature.scanner.ScannerCollectors
 import app.hamsafar.android.feature.scanner.ScannerController
 import app.hamsafar.android.feature.scanner.ScannerDependencies
 import app.hamsafar.android.feature.scanner.ScannerLocalStore
+import app.hamsafar.android.feature.sms.SmsDependencies
+import app.hamsafar.android.feature.sms.SmsMonitoringController
 import java.time.Instant
 
 /**
@@ -107,6 +110,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             .addMigrations(MIGRATION_4_5_QUESTION_ANSWERS)
             .addMigrations(MIGRATION_5_6_BOOKMARKED_CONVERSATIONS)
             .addMigrations(MIGRATION_6_7_CALENDAR_EVENTS)
+            .addMigrations(MIGRATION_7_8_SMS)
             .build()
     }
 
@@ -198,6 +202,18 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             taskDao = database.plannerTasks(),
             clock = { clock.nowEpochMs() },
         )
+
+    // SMS intelligence (Phase 8): local-only. The store is the same
+    // production Room database scoped to the local owner key; there is no
+    // remote endpoint and raw bodies never leave the device.
+    val smsDependencies: SmsDependencies = SmsDependencies(
+        database = database,
+        ownerKey = LOCAL_OWNER_KEY,
+        clockMs = { clock.nowEpochMs() },
+    )
+
+    /** Local orchestration behind the SMS monitoring UI. */
+    val smsController: SmsMonitoringController = SmsMonitoringController(smsDependencies.store())
 
     companion object {
         const val DATABASE_NAME = "hamsafar.db"

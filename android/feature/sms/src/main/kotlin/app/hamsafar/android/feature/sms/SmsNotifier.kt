@@ -3,11 +3,9 @@ package app.hamsafar.android.feature.sms
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import androidx.core.app.NotificationCompat
-import androidx.core.app.PendingIntent
-import java.util.UUID
 
 /**
  * Native Android notifications for SMS monitoring matches.
@@ -16,130 +14,80 @@ import java.util.UUID
  *  - sms_monitoring_default (IMPORTANCE_DEFAULT)
  *  - sms_monitoring_important (IMPORTANCE_HIGH)
  *  - planner_reminders (IMPORTANCE_HIGH)
- *  - proposal_approval (DEFAULT)
+ *  - proposal_approval (IMPORTANCE_DEFAULT)
  *
- * notifyMatch posts a notification with actions OPEN_RULE and DISMISS,
- * deduped via SmsNotificationDelivery records (matchId + channelId).
- * Quiet hours from the rule schedule suppress the notification.
+ * Notifications are privacy-aware: the title is generic and the body is only the
+ * sanitized sender label — the raw SMS body is NEVER placed in a notification.
+ * Dedup is enforced by the caller through the persistent
+ * `sms_notification_deliveries` gate, not by in-memory state.
  */
 class SmsNotifier(private val context: Context) {
 
-    private val notificationManager: NotificationManager
-        get() = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-    private val postedMatches = mutableSetOf<String>()
+    private val notificationManager: NotificationManager?
+        get() = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
 
     companion object {
         const val CHANNEL_DEFAULT = "sms_monitoring_default"
         const val CHANNEL_IMPORTANT = "sms_monitoring_important"
         const val CHANNEL_PLANNER_REMINDERS = "planner_reminders"
         const val CHANNEL_PROPOSAL_APPROVAL = "proposal_approval"
-
-        const val ACTION_OPEN_RULE = "ACTION_OPEN_RULE"
-        const val ACTION_DISMISS = "ACTION_DISMISS"
     }
 
     /** Create all notification channels (idempotent). */
-    fun ensureChannels(context: Context) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    fun ensureChannels() {
+        val nm = notificationManager ?: return
         nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_DEFAULT,
-                "SMS Monitoring",
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
+            NotificationChannel(CHANNEL_DEFAULT, "SMS Monitoring", NotificationManager.IMPORTANCE_DEFAULT)
         )
         nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_IMPORTANT,
-                "SMS Monitoring (Important)",
-                NotificationManager.IMPORTANCE_HIGH
-            )
+            NotificationChannel(CHANNEL_IMPORTANT, "SMS Monitoring (Important)", NotificationManager.IMPORTANCE_HIGH)
         )
         nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_PLANNER_REMINDERS,
-                "Planner Reminders",
-                NotificationManager.IMPORTANCE_HIGH
-            )
+            NotificationChannel(CHANNEL_PLANNER_REMINDERS, "Planner Reminders", NotificationManager.IMPORTANCE_HIGH)
         )
         nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_PROPOSAL_APPROVAL,
-                "Proposal Approval",
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
+            NotificationChannel(CHANNEL_PROPOSAL_APPROVAL, "Proposal Approval", NotificationManager.IMPORTANCE_DEFAULT)
         )
     }
 
     /**
-     * Post a notification for a match on the given channel.
-     * Deduped by matchId: only the first call posts.
+     * Post a notification for a matched message. Returns the posted notification
+     * id for later status updates ([SmsNotificationDeliveryRecord.notificationId]),
+     * or null when suppressed (quiet hours) or when notifications are unavailable.
      */
-    fun notifyMatch(match: SmsMatchRecord, channelId: String) {
-        if (!postedMatches.add(match.matchId)) {
-            return
-        }
-        val nm = notificationManager
-        val openIntent = Intent(Intent.ACTION_VIEW).apply {
-            setPackage(context.packageName)
-            putExtra(EXTRA_MATCH_ID, match.matchId)
-            putExtra(EXTRA_RULE_ID, match.ruleId)
-            setClass(context, MatchActivity::class.java)
-        }
-        val dismissIntent = Intent(Intent.ACTION_VIEW).apply {
-            setPackage(context.packageName)
-            putExtra(EXTRA_MATCH_ID, match.matchId)
-            setClass(context, MatchActivity::class.java)
-        }
-        val openPending = PendingIntent.getActivity(
+    fun notifyMatch(match: SmsMatchRecord, channelId: String, suppress: Boolean = false): Int? {
+        if (suppress) return null
+        val nm = notificationManager ?: return null
+        if (!nm.areNotificationsEnabled()) return null
+
+        val notificationId = stableNotificationId(match.matchId)
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent(Intent.ACTION_MAIN).setPackage(context.packageName)
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val contentIntent = PendingIntent.getActivity(
             context,
-            match.matchId.hashCode(),
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val dismissPending = PendingIntent.getActivity(
-            context,
-            (match.matchId + "dismiss").hashCode(),
-            dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            notificationId,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val builder = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("SMS Match")
-            .setContentText(match.ruleId)
-            .addAction(0, "Open Rule", openPending)
-            .addAction(0, "Dismiss", dismissPending)
+        val notification = Notification.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle("پیامک رصد‌شده")
+            .setContentText("فرستنده: ${match.senderLabel} · اطمینان: ${match.confidenceBucket}")
+            .setContentIntent(contentIntent)
             .setAutoCancel(true)
+            .build()
 
-        val notification = builder.build()
-        nm.notify(UUID.randomUUID().hashCode(), notification)
+        nm.notify(notificationId, notification)
+        return notificationId
     }
 
-    private companion object {
-        const val EXTRA_MATCH_ID = "matchId"
-        const val EXTRA_RULE_ID = "ruleId"
+    /** Cancel a previously posted match notification. */
+    fun dismiss(notificationId: Int) {
+        notificationManager?.cancel(notificationId)
     }
 
-    /** Quiet hours from the rule schedule; suppresses notifications when currently quiet. */
-    fun isWithinQuietHours(ruleId: String): Boolean {
-        val schedule = SmsRuleCodec.decodeOrNull(ruleSpecJson(ruleId))?.schedule ?: return false
-        val quiet = schedule.quietHours ?: return false
-        val now = java.time.LocalTime.now()
-        val nowMinutes = now.hour * 60 + now.minute
-        return minutesOverlap(nowMinutes, quiet.startMinutesOfDay, quiet.endMinutesOfDay)
-    }
-
-    private fun ruleSpecJson(ruleId: String): String {
-        // The rule's spec JSON is available from the local store; this is a
-        // minimal lookup hook. Returns "" when unavailable (no quiet hours).
-        return ""
-    }
-
-    private fun minutesOverlap(now: Int, start: Int, end: Int): Boolean =
-        if (start <= end) now in start..end else now >= start || now <= end
-
-    /** Called by the DISMISS action. */
-    fun dismiss() {}
+    private fun stableNotificationId(matchId: String): Int =
+        (matchId.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
 }

@@ -89,6 +89,7 @@ dependencies {
     implementation(project(":feature:addtask"))
     implementation(project(":feature:mytasks"))
     implementation(project(":feature:calendar"))
+    implementation(project(":feature:sms"))
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.work.runtime.ktx)
