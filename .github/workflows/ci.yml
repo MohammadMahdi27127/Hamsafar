@@ -495,7 +495,8 @@ jobs:
             :feature:extensions:compileDebugKotlin \
             :feature:settings:compileDebugKotlin \
             :feature:addtask:compileDebugKotlin \
-            :feature:mytasks:compileDebugKotlin
+            :feature:mytasks:compileDebugKotlin \
+            :feature:sms:compileDebugKotlin
 
   android-unit-tests:
     name: Android unit tests (all modules)
@@ -551,7 +552,8 @@ jobs:
             :feature:extensions:testDebugUnitTest \
             :feature:settings:testDebugUnitTest \
             :feature:addtask:testDebugUnitTest \
-            :feature:mytasks:testDebugUnitTest
+            :feature:mytasks:testDebugUnitTest \
+            :feature:sms:testDebugUnitTest
       - name: Upload Android test reports
         if: always()
         uses: actions/upload-artifact@v4

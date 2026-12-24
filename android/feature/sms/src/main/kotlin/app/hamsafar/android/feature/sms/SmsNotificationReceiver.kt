@@ -3,8 +3,9 @@ package app.hamsafar.android.feature.sms
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
@@ -22,28 +23,31 @@ class SmsNotificationReceiver : BroadcastReceiver() {
         const val EXTRA_MATCH_ID = "matchId"
     }
 
-    @OptIn(DelicateCoroutinesApi::class)
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        if (action != ACTION_DISMISS) return
         val deps = SmsRuntime.dependencies ?: return
-        val store = deps.store()
-        val now = deps.clockMs()
+        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
+        val matchId = intent.getStringExtra(EXTRA_MATCH_ID) ?: return
 
-        when (action) {
-            ACTION_DISMISS -> {
-                val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                val matchId = intent.getStringExtra(EXTRA_MATCH_ID) ?: return
-                
-                // Cancel the notification
-                SmsNotifier(context).dismiss(notificationId)
-                
-                // Update persistent status
-                GlobalScope.launch {
-                    val delivery = store.notificationByMatchId(matchId)
-                    if (delivery != null) {
-                        store.updateNotificationStatus(delivery.id, "dismissed", now)
-                    }
+        SmsNotifier(context.applicationContext).dismiss(notificationId)
+
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val store = deps.store()
+                val delivery = store.notificationByMatchId(matchId)
+                if (delivery != null &&
+                    delivery.status != SmsRoomStore.NOTIFY_CANCELLED
+                ) {
+                    store.updateNotificationStatus(
+                        delivery.id,
+                        SmsRoomStore.NOTIFY_CANCELLED,
+                        deps.clockMs(),
+                    )
                 }
+            } finally {
+                pendingResult.finish()
             }
         }
     }

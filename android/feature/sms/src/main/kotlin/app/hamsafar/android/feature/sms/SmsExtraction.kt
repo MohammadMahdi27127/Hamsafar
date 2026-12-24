@@ -85,18 +85,18 @@ object SmsExtractor {
         for ((sym, unit) in currencySymbols) {
             val idx = body.indexOf(sym)
             if (idx >= 0) {
-                // Check both before and after the symbol
-                val prefix = ascii.substring(0, idx).trim()
-                val suffix = ascii.substring(idx + sym.length).trim()
-                
-                val numAfter = firstNumber(suffix)
+                val prefix = ascii.substring(0, idx).trimEnd(' ', '\u00A0', ',', ':')
+                val suffix = ascii.substring(idx + sym.length).trimStart(' ', '\u00A0', ',', ':')
+
+                // Prefer a number directly adjacent to the currency symbol.
+                val numAfter = if (suffix.firstOrNull()?.isDigit() == true) firstNumber(suffix) else null
                 if (numAfter != null) {
                     amount = numAfter
                     currency = unit
                     break
                 }
-                
-                val numBefore = lastNumber(prefix)
+
+                val numBefore = if (prefix.lastOrNull()?.isDigit() == true) lastNumber(prefix) else null
                 if (numBefore != null) {
                     amount = numBefore
                     currency = unit

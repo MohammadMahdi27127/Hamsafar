@@ -33,16 +33,27 @@ object SmsSensitiveFilter {
 
     private val otpPatternsFa = listOf(
         // Persian OTP patterns
-        "کد\\s*(?:تأیید|تایید|ورود|احراز|امنیت|بازنشانی|فراموشی|تغییر)\\s*(?:رمز|کد|شماره|توکن)\\s*(?:است|:)\\s*\\d{4,8}",
-        "\\d{4,8}\\s*(?:کد|شماره)\\s*(?:تأیید|تایید|ورود|احراز|امنیت|بازنشانی|فراموشی|تغییر)\\s*(?:رمز|کد|شماره|توکن)",
-        "رمز\\s*(?:یکبار مصرف|موقت|تأیید|تایید|ورود)\\s*(?:است|:)\\s*\\d{4,8}",
+        "کد\\s*(?:تأیید|تایید|ورود|احراز|امنیت|بازنشانی|فراموشی|تغییر)\\s*(?:رمز|کد|شماره|توکن)?\\s*(?:است|:)?\\s*\\d{4,8}",
+        "\\d{4,8}\\s*(?:کد|شماره)\\s*(?:تأیید|تایید|ورود|احراز|امنیت|بازنشانی|فراموشی|تغییر)\\s*(?:رمز|کد|شماره|توکن)?",
+        "رمز\\s*(?:یکبار مصرف|موقت|تأیید|تایید|ورود)\\s*(?:است|:)?\\s*\\d{4,8}",
         "\\d{4,8}\\s*(?:رمز|کد|شماره)\\s*(?:یکبار مصرف|موقت|تأیید|تایید|ورود)",
-        "کد\\s*(?:تأیید|تایید|ورود|احراز)\\s*(?:است|:)\\s*\\d{4,8}",
+        "کد\\s*(?:تأیید|تایید|ورود|احراز)\\s*(?:است|:)?\\s*\\d{4,8}",
         "\\d{4,8}\\s*(?:است|:)\\s*کد\\s*(?:تأیید|تایید|ورود|احراز|امنیت|بازنشانی|فراموشی|تغییر)",
         "برای\\s*(?:تأیید|تایید|ورود|احراز)\\s*(?:کد|شماره)\\s*\\d{4,8}\\s*(?:را|را)?\\s*(?:وارد|استفاده)\\s*(?:کنید|نمایید)",
         "رمز\\s*\\d{4,8}\\s*(?:برای|است)",
         "کد\\s*\\d{4,8}"
     ).map { Pattern.compile(it) }
+
+    private val persianDigits = mapOf(
+        '۰' to '0', '۱' to '1', '۲' to '2', '۳' to '3', '۴' to '4',
+        '۵' to '5', '۶' to '6', '۷' to '7', '۸' to '8', '۹' to '9',
+        '٠' to '0', '١' to '1', '٢' to '2', '٣' to '3', '٤' to '4',
+        '٥' to '5', '٦' to '6', '٧' to '7', '٨' to '8', '٩' to '9',
+    )
+
+    private fun normalizeDigits(text: String): String = buildString(text.length) {
+        for (c in text) append(persianDigits[c] ?: c)
+    }
 
     // Sensitive categories beyond OTP
     private val sensitivePatternsEn = listOf(
@@ -79,7 +90,7 @@ object SmsSensitiveFilter {
      * matched, otherwise the specific classification.
      */
     fun classify(text: String, locale: String = "en"): Result {
-        val normalized = text.trim()
+        val normalized = normalizeDigits(text.trim())
         if (normalized.isBlank()) return Result.Clean
 
         val patterns = when (locale.lowercase(Locale.ROOT)) {

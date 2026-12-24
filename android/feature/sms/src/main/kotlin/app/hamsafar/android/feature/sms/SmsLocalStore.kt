@@ -179,7 +179,7 @@ data class SmsNotificationDeliveryRecord(
     val matchId: String,
     val notificationId: Int,
     val channelId: String,
-    val status: String, // posted | dismissed | tapped | failed
+    val status: String, // pending | claimed | delivered | suppressed | failed | cancelled
     val postedAtEpochMs: Long,
     val updatedAtEpochMs: Long
 )

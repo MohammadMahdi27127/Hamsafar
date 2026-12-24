@@ -78,41 +78,23 @@ PostgreSQL is the server system of record. Room holds the same entities locally 
 
 B-01 (PostgreSQL plan/persistence limits), B-03 (object storage config) → C-11 storage fields stay at §47 shape; B-09 (RPO/RTO/retention numbers), B-11 (recurrence model beyond stored RRULE), B-12 (token TTLs/hash params). None block the table/constraint design above.
 
-## 9. SMS Intelligence extension tables (local-only)
+## 9. SMS Intelligence extension tables (Phase 7)
 
-These tables are additive extensions owned by SMS Intelligence (migration `0011_sms_intelligence`). They are **local-only**: no backend tables for raw SMS text exist. Raw SMS body never leaves the Android device. They preserve the canonical 36-table count.
+These tables are additive extensions owned by SMS Intelligence (migration `0011_sms_intelligence`, following `0010_gmail_integration`). Raw SMS bodies never reach the backend: there are no backend tables for raw SMS text. The tables hold the rule specification, per-rule match/execution history metadata (fingerprints and safe summaries) and user feedback. They preserve the canonical 36-table count and are validated separately by `test_schema_parity_postgres.py` (`PHASE7_EXTENSION_TABLES`). Ownership follows the composite `(user_id, id)` pattern; both child FKs are `ON DELETE CASCADE`.
 
-### sms_messages
-SMS message records stored locally on Android; also mirrored as lightweight backend metadata (not body). TTL-limited by retention policy.
+### sms_monitoring_rules
+SMS monitoring rule specifications; rule lifecycle managed by Central Agent tools and device acknowledgements.
 
-- `id UUID NN PK` · `user_id UUID NN FK` · `sender VARCHAR(120) Y` sanitized sender address · `direction VARCHAR(16) NN` incoming/outgoing · `content_hash CHAR(64) Y` body fingerprint only · `body_ttl_at TIMESTAMPTZ Y` retention expiry · `received_at TIMESTAMPTZ Y` · `created_at, updated_at NN`
+- `id UUID NN PK` · `user_id UUID NN` FK→users(id) `fk_sms_monitoring_rules_user` (CASCADE) · `UQ(user_id, id)` · `name VARCHAR(255) NN` · `status smsrulestatus NN` enum proposed/approved/active/paused/failed/deleted · `spec_json TEXT NN` canonical rule spec (no bodies/OTPs) · `version INTEGER NN` optimistic lock · `last_execution_at TIMESTAMPTZ Y` · `match_count INTEGER NN` · `created_at, updated_at TIMESTAMPTZ NN` · indexes `ix_sms_monitoring_rules_user_id`, `ix_sms_monitoring_rules_user_status`
 
-### sms_rules
-SMS monitoring rule definitions; rule lifecycle managed by Central Agent tools.
+Lifecycle: `proposed` (created, awaiting user approval) → `approved` (user approved; device installation requested, not yet active) → `active` (device acknowledged installation) → `paused`/`deleted`/`failed`. Backend never marks a rule `active` before the device confirms.
 
-- `id UUID NN PK` · `user_id UUID NN FK` · `name VARCHAR(120) NN` · `status VARCHAR(20) NN` proposed/active/paused/deleted · `sender_condition JSONB Y` sender filter (normalized) · `content_conditions JSONB Y` extraction conditions (discount keywords, dates, amounts, semantic intents) · `schedule JSONB Y` active windows, quiet hours · `actions JSONB Y` notification/planner/reminder actions · `version BIGINT NN >0` optimistic lock · `created_at, updated_at NN`
+### sms_monitoring_history
+Per-match/execution history metadata for a rule (never raw SMS bodies).
 
-### sms_rule_executions
-Per-message execution trace for rule evaluation.
+- `id UUID NN PK` · `user_id, rule_id UUID NN` composite FK→sms_monitoring_rules(user_id, id) `fk_sms_monitoring_history_rule` (CASCADE) · `UQ(user_id, id)` · `message_fingerprint VARCHAR(64) NN` truncated SHA-256 only · `received_at TIMESTAMPTZ NN` · `outcome VARCHAR(50) NN` matched/not_matched/skipped_sensitive/error · `matched_at TIMESTAMPTZ Y` · `extraction_summary TEXT NN` safe summary · `notification_sent BOOLEAN NN` · `proposal_created BOOLEAN NN` · `proposal_id UUID Y` · indexes `ix_sms_monitoring_history_user_id`, `ix_sms_monitoring_history_rule_id`, `ix_sms_monitoring_history_message_fingerprint`
 
-- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `message_id UUID NN FK` · `outcome VARCHAR(20) NN` matched/not_matched/skipped_sensitive/error · `matched_at TIMESTAMPTZ Y` · `extracted_data JSONB Y` structured extraction result · `notification_sent BOOLEAN NN default false` · `proposal_created BOOLEAN NN default false` · `created_at NN`
+### sms_extraction_feedback
+User feedback on extraction outcomes (records a learning signal, never raw SMS).
 
-### sms_matches
-Match records linking a message to a matched rule with extraction results.
-
-- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `message_id UUID NN FK` · `match_score NUMERIC(4,3) Y` confidence score · `extraction_result JSONB Y` deterministic extraction output · `matched_at TIMESTAMPTZ Y` · `feedback_status VARCHAR(16) NN default pending`
-
-### sms_notification_deliveries
-Notification delivery tracking for dedup and delivery status.
-
-- `id UUID NN PK` · `user_id UUID NN FK` · `match_id UUID NN FK` · `notification_channel VARCHAR(32) NN default sms_monitoring_default` · `notified_at TIMESTAMPTZ Y` · `delivery_status VARCHAR(16) NN default pending posted dismissed failed` · `dismissed_at Y` · `tapped BOOLEAN NN default false`
-
-### sms_pending_proposals
-Pending Planner proposals awaiting user approval.
-
-- `id UUID NN PK` · `user_id UUID NN FK` · `rule_id UUID NN FK` · `match_id UUID NN FK` · `proposal_summary TEXT NN` · `proposal_status VARCHAR(16) NN default pending approved/rejected/expired` · `created_at NN` · `approved_at Y`
-
-### sms_feedback
-User feedback on match results, syncable to Learning Memory.
-
-- `id UUID NN PK` · `user_id UUID NN FK` · `match_id UUID NN FK` · `feedback_type VARCHAR(32) NN useful/not_relevant/wrong_sender/wrong_classification/threshold_correction` · `feedback_note TEXT Y` · `created_at NN`
+- `id UUID NN PK` · `user_id, match_id UUID NN` composite FK→sms_monitoring_history(user_id, id) `fk_sms_extraction_feedback_match` (CASCADE) · `feedback_type VARCHAR(50) NN` useful/not_relevant/wrong_sender/wrong_classification/threshold_correction · `feedback_note TEXT Y` · `created_at TIMESTAMPTZ NN` · indexes `ix_sms_extraction_feedback_user_id`, `ix_sms_extraction_feedback_match_id`

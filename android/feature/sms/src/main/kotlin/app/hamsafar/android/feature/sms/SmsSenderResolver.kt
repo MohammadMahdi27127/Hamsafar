@@ -59,13 +59,16 @@ object SmsSenderResolver {
     fun matches(value: String, alias: String?, sender: String): Boolean {
         val normSender = normalize(sender)
         if (normSender.isEmpty()) return false
-        val targets = buildList {
-            add(normalize(value))
-            alias?.let { add(normalize(it)) }
-            resolveAlias(sender)?.let { add(normalize(it)) }
-        }.filter { it.isNotEmpty() }
-        return targets.any { target ->
-            normSender == target || normSender.contains(target) || target.contains(normSender)
+        val senderAlias = resolveAlias(sender)?.let(::normalize)
+        val senderTargets = listOfNotNull(normSender, senderAlias).filter { it.isNotEmpty() }
+        val ruleTargets = listOfNotNull(
+            normalize(value),
+            alias?.let(::normalize),
+        ).filter { it.isNotEmpty() }
+        return senderTargets.any { s ->
+            ruleTargets.any { target ->
+                s == target || s.contains(target) || target.contains(s)
+            }
         }
     }
 

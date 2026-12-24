@@ -19,7 +19,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from app.feature.sms.sms_models import SmsRuleStatus
+from app.core.errors import ValidationAppError
+from app.feature.sms.sms_models import SmsRuleSpec, SmsRuleStatus, SmsSpecError
 from app.agent.tool_registry import ToolManifest, ToolRegistry
 
 # ---------------------------------------------------------------------------
@@ -274,62 +275,42 @@ TOOL_VERSION = "1.0.0"
 
 
 def create_sms_monitoring_rule(request: CreateSmsMonitoringRuleRequest) -> CreateSmsMonitoringRuleResponse:
-    instruction, user_summary, confirmation_question = _interpret_instruction(request.instruction)
+    """Pure spec-building entrypoint (no persistence; executor persists via SmsService).
 
-    rule_id = (
-        request.suggested_name
-        if request.suggested_name
-        else str(__import__("uuid").uuid4())
-    )
-
+    Always generates a real UUID rule id (never reuses ``suggested_name`` as an
+    id) and derives a concrete sender + at least one content condition from
+    the instruction. Ambiguous instructions raise ``ValidationAppError``.
+    """
+    from app.feature.sms.sms_instruction import parse_rule_instruction
     from app.feature.sms.sms_rule_codec import SmsRuleCodec
-    from app.feature.sms.sms_models import (
-        SmsRuleSpec,
-        SmsSenderCondition,
-    )
 
-    spec_json = SmsRuleCodec.encode(
-        SmsRuleSpec(
-            rule_id=rule_id,
-            name=request.suggested_name or "New SMS Rule",
-            status="proposed",
-            sender_condition=SmsSenderCondition(value=""),
-            content_conditions=[],
-        )
+    rule_id = str(uuid.uuid4())
+    parsed = parse_rule_instruction(
+        request.instruction,
+        rule_id=rule_id,
+        suggested_name=request.suggested_name,
+        constraints=request.constraints,
     )
+    try:
+        spec_json = SmsRuleCodec.encode(parsed.spec)
+    except SmsSpecError as exc:
+        raise ValidationAppError(str(exc)) from exc
 
     return CreateSmsMonitoringRuleResponse(
         rule_id=rule_id,
-        name=request.suggested_name or "New SMS Rule",
-        status="proposed",
+        name=parsed.spec.name,
+        status=SmsRuleStatus.proposed.value,
         rule_spec=spec_json,
-        user_summary=user_summary,
-        confirmation_question=confirmation_question,
+        user_summary=parsed.summary,
+        confirmation_question=parsed.confirmation_question,
     )
 
 
-def _interpret_instruction(instruction: str) -> tuple[str, str, str]:
-    lower = instruction.lower()
-
-    if "snap" in lower and any(x in lower for x in ["discount", "promo", "کد"]):
-        return (
-            instruction,
-            "I will monitor Snap messages for discount offers. Should I activate this rule?",
-            "I will monitor incoming SMS messages from Snap and notify you when I detect a discount offer. Should I activate this rule?",
-        )
-
-    if "bank" in lower:
-        return (
-            instruction,
-            "I will monitor bank messages for transaction alerts. Should I activate this rule?",
-            "I will monitor incoming SMS messages from your bank and notify you about transaction alerts. Should I activate this rule?",
-        )
-
-    return (
-        instruction,
-        "I will create a new SMS monitoring rule. Should I activate it?",
-        "I will create a new SMS monitoring rule. Should I activate it?",
-    )
+def _require_user_id(context: dict) -> str:
+    user_id = context.get("user_id") if isinstance(context, dict) else None
+    if not user_id:
+        raise ValidationAppError("Authenticated user context is required for SMS tools.")
+    return user_id
 
 
 # ---------------------------------------------------------------------------
@@ -502,88 +483,116 @@ def make_sms_executors(sms_service, planner_service, memory_service):
     executors = {}
 
     async def create_rule_exec(arguments: dict, context: dict) -> dict:
-        request = CreateSmsMonitoringRuleRequest(
-            instruction=arguments["instruction"],
-            suggested_name=arguments.get("suggested_name"),
-            constraints=arguments.get("constraints"),
+        user_id = _require_user_id(context)
+        instruction = arguments.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValidationAppError("instruction is required.")
+        suggested_name = arguments.get("suggested_name")
+        if suggested_name is not None and not isinstance(suggested_name, str):
+            raise ValidationAppError("suggested_name must be a string.")
+        constraints = arguments.get("constraints")
+        if constraints is not None and not isinstance(constraints, dict):
+            raise ValidationAppError("constraints must be an object.")
+        result = await sms_service.create_monitoring_rule(
+            user_id, instruction, suggested_name, constraints=constraints,
         )
-        response = create_sms_monitoring_rule(request)
         return {
-            "rule_id": response.rule_id,
-            "name": response.name,
-            "status": response.status,
-            "rule_spec": response.rule_spec,
-            "user_summary": response.user_summary,
-            "confirmation_question": response.confirmation_question,
+            "rule_id": result["rule_id"],
+            "name": result["name"],
+            "status": result["status"],
+            "rule_spec": result["rule_spec"],
+            "version": result["version"],
+            "user_summary": result["user_summary"],
+            "confirmation_question": result["confirmation_question"],
         }
     executors[(CREATE_RULE_TOOL, TOOL_VERSION)] = create_rule_exec
 
     async def list_rules_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        only_active = arguments.get("only_active", False)
+        user_id = _require_user_id(context)
+        only_active = bool(arguments.get("only_active", False))
         rules = await sms_service.list_rules(user_id, only_active=only_active)
         return {"rules": rules}
     executors[(LIST_RULES_TOOL, TOOL_VERSION)] = list_rules_exec
 
     async def get_rule_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        rule_id = arguments["rule_id"]
-        rule = await sms_service.get_rule(user_id, rule_id)
-        return rule
+        user_id = _require_user_id(context)
+        rule_id = arguments.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValidationAppError("rule_id is required.")
+        return await sms_service.get_rule(user_id, rule_id)
     executors[(GET_RULE_TOOL, TOOL_VERSION)] = get_rule_exec
 
     async def update_rule_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        rule_id = arguments["rule_id"]
-        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.active)
+        user_id = _require_user_id(context)
+        rule_id = arguments.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValidationAppError("rule_id is required.")
+        updated = await sms_service.update_rule(
+            user_id,
+            rule_id,
+            new_name=arguments.get("new_name"),
+            new_conditions=arguments.get("new_conditions"),
+            new_schedule=arguments.get("new_schedule"),
+            new_actions=arguments.get("new_actions"),
+        )
         return {
-            "rule_id": updated.get("rule_id", rule_id),
-            "status": updated.get("status", "active"),
-            "updated_at_epoch_ms": updated.get("updated_at_epoch_ms", 0),
+            "rule_id": updated["rule_id"],
+            "status": updated["status"],
+            "version": updated["version"],
+            "updated_at_epoch_ms": updated["updated_at_epoch_ms"],
         }
     executors[(UPDATE_RULE_TOOL, TOOL_VERSION)] = update_rule_exec
 
     async def pause_rule_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        rule_id = arguments["rule_id"]
-        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.paused)
+        user_id = _require_user_id(context)
+        rule_id = arguments.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValidationAppError("rule_id is required.")
+        updated = await sms_service.pause_rule(user_id, rule_id)
         return {
-            "rule_id": updated.get("rule_id", rule_id),
-            "status": updated.get("status", "paused"),
+            "rule_id": updated["rule_id"],
+            "status": updated["status"],
             "paused_at_epoch_ms": updated.get("updated_at_epoch_ms"),
         }
     executors[(PAUSE_RULE_TOOL, TOOL_VERSION)] = pause_rule_exec
 
     async def resume_rule_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        rule_id = arguments["rule_id"]
-        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.active)
+        user_id = _require_user_id(context)
+        rule_id = arguments.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValidationAppError("rule_id is required.")
+        updated = await sms_service.resume_rule(user_id, rule_id)
         return {
-            "rule_id": updated.get("rule_id", rule_id),
-            "status": updated.get("status", "active"),
+            "rule_id": updated["rule_id"],
+            "status": updated["status"],
         }
     executors[(RESUME_RULE_TOOL, TOOL_VERSION)] = resume_rule_exec
 
     async def delete_rule_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        rule_id = arguments["rule_id"]
-        updated = await sms_service.update_rule_status(user_id, rule_id, new_status=SmsRuleStatus.deleted)
+        user_id = _require_user_id(context)
+        rule_id = arguments.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValidationAppError("rule_id is required.")
+        updated = await sms_service.delete_rule(user_id, rule_id)
         return {
-            "rule_id": updated.get("rule_id", rule_id),
+            "rule_id": updated["rule_id"],
+            "status": updated["status"],
             "deleted_at_epoch_ms": updated.get("updated_at_epoch_ms"),
         }
     executors[(DELETE_RULE_TOOL, TOOL_VERSION)] = delete_rule_exec
 
     async def get_history_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
+        user_id = _require_user_id(context)
         rule_id = arguments.get("rule_id")
+        if rule_id is not None and not isinstance(rule_id, str):
+            raise ValidationAppError("rule_id must be a string or null.")
         limit = arguments.get("limit", 50)
         history = await sms_service.get_history(user_id, rule_id=rule_id, limit=limit)
         return {"entries": history}
     executors[(GET_HISTORY_TOOL, TOOL_VERSION)] = get_history_exec
 
     async def get_stats_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
+        user_id = _require_user_id(context)
         stats = await sms_service.get_statistics(user_id)
         return {
             "total_messages_processed": stats.get("total_messages", 0),
@@ -595,9 +604,13 @@ def make_sms_executors(sms_service, planner_service, memory_service):
     executors[(GET_STATS_TOOL, TOOL_VERSION)] = get_stats_exec
 
     async def submit_feedback_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        match_id = arguments["match_id"]
-        feedback_type = arguments["feedback_type"]
+        user_id = _require_user_id(context)
+        match_id = arguments.get("match_id")
+        feedback_type = arguments.get("feedback_type")
+        if not isinstance(match_id, str) or not match_id.strip():
+            raise ValidationAppError("match_id is required.")
+        if not isinstance(feedback_type, str) or not feedback_type.strip():
+            raise ValidationAppError("feedback_type is required.")
         result = await sms_service.submit_feedback(
             user_id=user_id,
             match_id=match_id,
@@ -608,23 +621,33 @@ def make_sms_executors(sms_service, planner_service, memory_service):
         return {
             "match_id": result.get("match_id", match_id),
             "updated_at_epoch_ms": result.get("updated_at_epoch_ms", 0),
+            "memory_item_id": result.get("memory_item_id"),
         }
     executors[(SUBMIT_FEEDBACK_TOOL, TOOL_VERSION)] = submit_feedback_exec
 
     async def create_proposal_exec(arguments: dict, context: dict) -> dict:
-        user_id = context.get("user_id")
-        match_id = arguments["match_id"]
+        user_id = _require_user_id(context)
+        match_id = arguments.get("match_id")
+        summary = arguments.get("proposal_summary")
+        items = arguments.get("proposal_items")
+        if not isinstance(match_id, str) or not match_id.strip():
+            raise ValidationAppError("match_id is required.")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValidationAppError("proposal_summary is required.")
+        if not isinstance(items, list) or not items:
+            raise ValidationAppError("proposal_items must be a non-empty array.")
         result = await sms_service.create_planner_proposal(
             user_id=user_id,
             match_id=match_id,
-            summary=arguments["proposal_summary"],
-            items=arguments["proposal_items"],
+            summary=summary,
+            items=items,
             planner_service=planner_service,
         )
         return {
-            "proposal_id": result.get("proposal_id", match_id),
-            "status": result.get("status", "pending"),
+            "proposal_id": result.get("proposal_id"),
+            "status": result.get("status", "pending_approval"),
             "created_at_epoch_ms": result.get("created_at_epoch_ms", 0),
+            "idempotent_replay": bool(result.get("idempotent_replay", False)),
         }
     executors[(CREATE_PROPOSAL_TOOL, TOOL_VERSION)] = create_proposal_exec
 

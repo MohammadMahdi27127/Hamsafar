@@ -1,170 +1,703 @@
+"""SMS Intelligence domain service (Phase 7).
+
+Responsibilities:
+- Persist rule specifications (never raw SMS bodies) through
+  :class:`SmsRuleRepository`.
+- Enforce the user-approved lifecycle: ``proposed`` -> ``approved`` (device
+  installation pending) -> ``active`` (only after device acknowledgement).
+- Publish versioned rule commands into the existing sync change stream
+  (``sync_changes`` with ``entity_type='sms_rule'``) so devices receive each
+  rule version through the existing ``/sync/pull`` transport.
+- Integrate with Memory (lifecycle-aware learning signals) and Planner
+  (proposals through the real :class:`PlannerService`).
+"""
 from __future__ import annotations
 
 import uuid
-import time
-from datetime import datetime, timezone
-from typing import Any, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-from app.feature.sms.sms_repository import (
-    SmsRuleRepository,
-    SmsHistoryRepository,
-    SmsStatisticsRepository,
-    SmsMatchRepository,
-    SmsFeedbackRepository
+from app.core.errors import (
+    ConflictAppError,
+    ForbiddenError,
+    NotFoundAppError,
+    ValidationAppError,
 )
-from app.feature.sms.sms_models import SmsRuleSpec, SmsSenderCondition, SmsRuleStatus
+from app.db.models.agent import Device
+from app.domains.planner import repository as planner_repo
+from app.feature.sms.sms_instruction import parse_rule_instruction
+from app.feature.sms.sms_models import (
+    SmsAction,
+    SmsContentCondition,
+    SmsRuleSpec,
+    SmsRuleStatus,
+    SmsSenderCondition,
+    SmsSpecError,
+    can_transition_rule_status,
+)
 from app.feature.sms.sms_rule_codec import SmsRuleCodec
-from app.core.errors import ValidationAppError, NotFoundAppError
+from app.feature.sms.sms_repository import (
+    SmsFeedbackRepository,
+    SmsHistoryRepository,
+    SmsMatchRepository,
+    SmsRuleRepository,
+    SmsStatisticsRepository,
+)
+
+_FEEDBACK_TYPES = frozenset({
+    "useful", "not_relevant", "wrong_sender", "wrong_classification",
+    "threshold_correction",
+})
+_CORRECTION_FEEDBACK_TYPES = frozenset({
+    "wrong_sender", "wrong_classification", "threshold_correction",
+})
+_COMMAND_TTL = timedelta(hours=24)
+
+
+def _uid(value, field: str = "user_id") -> uuid.UUID:
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        raise ValidationAppError(
+            f"{field} must be a valid UUID.",
+            details=[{"field": field, "type": "invalid"}],
+        )
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
 
 
 class SmsService:
     def __init__(self, session_factory):
         self._factory = session_factory
 
-    async def create_monitoring_rule(
-        self, user_id: uuid.UUID, instruction: str, suggested_name: str | None = None
-    ) -> dict:
-        summary, confirmation = self._interpret_instruction(instruction)
-        rule_id = str(uuid.uuid4())
-        
-        spec = SmsRuleSpec(
-            rule_id=rule_id,
-            name=suggested_name or "New SMS Rule",
-            status=SmsRuleStatus.proposed,
-            sender_condition=SmsSenderCondition(value=""),
-            content_conditions=[],
+    # -- helpers -------------------------------------------------------------
+
+    @staticmethod
+    async def _append_rule_change(
+        session, user_id: uuid.UUID, rule, spec: SmsRuleSpec | None,
+        operation: str,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        payload = {
+            "command": {
+                "command_id": str(uuid.uuid4()),
+                "rule_id": spec.rule_id if spec else str(rule.id),
+                "rule_version": spec.version if spec else int(rule.version),
+                "operation": operation,
+                "status": spec.status.value if spec else SmsRuleStatus.deleted.value,
+                "spec": spec.to_wire() if spec else None,
+                "issued_at": _iso(now),
+                "expires_at": _iso(now + _COMMAND_TTL),
+                "idempotency_key": (
+                    f"sms:{spec.rule_id if spec else rule.id}:"
+                    f"v{spec.version if spec else rule.version}:{operation}"
+                ),
+            }
+        }
+        await planner_repo.append_change(
+            session,
+            user_id=user_id,
+            entity_type="sms_rule",
+            entity_id=rule.id,
+            entity_version=int(spec.version if spec else rule.version),
+            operation=operation,
+            payload=payload,
         )
-        spec_json = SmsRuleCodec.encode(spec)
-        
+
+    @staticmethod
+    def _parse_conditions_payload(payload: Any) -> tuple[SmsSenderCondition | None, list[SmsContentCondition] | None]:
+        if not isinstance(payload, dict) or not payload:
+            raise ValidationAppError(
+                "new_conditions must be a non-empty object with senderCondition "
+                "and/or contentConditions.",
+                details=[{"field": "new_conditions", "type": "invalid"}],
+            )
+        aliases = {
+            "senderCondition": "senderCondition",
+            "sender_condition": "senderCondition",
+            "contentConditions": "contentConditions",
+            "content_conditions": "contentConditions",
+        }
+        normalized: dict[str, Any] = {}
+        for key, value in payload.items():
+            if key not in aliases:
+                raise ValidationAppError(
+                    f"Unsupported field in new_conditions: {key!r}",
+                    details=[{"field": f"new_conditions.{key}", "type": "unknown"}],
+                )
+            normalized[aliases[key]] = value
+        if "body" in payload or "rawBody" in payload or "raw_body" in payload:
+            raise ValidationAppError("Raw SMS content is not allowed in rule conditions.")
+        sender = None
+        conditions = None
+        try:
+            if "senderCondition" in normalized:
+                sender = SmsSenderCondition.from_wire(normalized["senderCondition"])
+            if "contentConditions" in normalized:
+                conditions = SmsRuleCodec.parse_content_conditions(normalized["contentConditions"])
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+        return sender, conditions
+
+    @staticmethod
+    def _parse_actions_payload(payload: Any) -> list[SmsAction]:
+        if isinstance(payload, dict) and "actions" in payload:
+            raw_actions = payload["actions"]
+        else:
+            raw_actions = payload
+        if not isinstance(raw_actions, list) or not raw_actions:
+            raise ValidationAppError(
+                "new_actions must provide a non-empty actions array.",
+                details=[{"field": "new_actions", "type": "invalid"}],
+            )
+        try:
+            SmsRuleCodec._assert_no_body_keys(raw_actions)
+            actions = [SmsAction.from_wire(item) for item in raw_actions]
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+        if not any(a.type == "notify_user" for a in actions):
+            raise ValidationAppError(
+                "actions must include a notify_user action so matches are visible to the user."
+            )
+        return actions
+
+    @staticmethod
+    def _validate_schedule(schedule: Any) -> dict:
+        if not isinstance(schedule, dict):
+            raise ValidationAppError("new_schedule must be an object or null.")
+        allowed = {"activeWindows", "quietHours"}
+        unknown = set(schedule) - allowed
+        if unknown:
+            raise ValidationAppError(f"Unknown schedule fields: {sorted(unknown)}")
+        try:
+            SmsRuleCodec._assert_no_body_keys(schedule)
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+        windows = schedule.get("activeWindows", [])
+        if not isinstance(windows, list):
+            raise ValidationAppError("activeWindows must be an array.")
+        for window in windows:
+            if not isinstance(window, dict):
+                raise ValidationAppError("activeWindows entries must be objects.")
+            if set(window) - {"dayOfWeek", "startMinutesOfDay", "endMinutesOfDay"}:
+                raise ValidationAppError("Unknown activeWindow fields.")
+            day = window.get("dayOfWeek")
+            if day is not None and (
+                isinstance(day, bool) or not isinstance(day, int) or not (0 <= day <= 6)
+            ):
+                raise ValidationAppError("dayOfWeek must be an integer in [0, 6].")
+            start = window.get("startMinutesOfDay", 0)
+            end = window.get("endMinutesOfDay", 1439)
+            for name, val in (("startMinutesOfDay", start), ("endMinutesOfDay", end)):
+                if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 1439):
+                    raise ValidationAppError(f"{name} must be an integer in [0, 1439].")
+        quiet = schedule.get("quietHours")
+        if quiet is not None:
+            if not isinstance(quiet, dict) or set(quiet) - {"startMinutesOfDay", "endMinutesOfDay"}:
+                raise ValidationAppError("quietHours must be an object with start/end minutes.")
+            for name in ("startMinutesOfDay", "endMinutesOfDay"):
+                val = quiet.get(name, 0)
+                if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 1439):
+                    raise ValidationAppError(f"quietHours.{name} must be an integer in [0, 1439].")
+        return schedule
+
+    # -- rule creation -------------------------------------------------------
+
+    async def create_monitoring_rule(
+        self, user_id: uuid.UUID, instruction: str, suggested_name: str | None = None,
+        *, constraints: dict | None = None,
+    ) -> dict:
+        owner = _uid(user_id)
+        rule_id = str(uuid.uuid4())
+        parsed = parse_rule_instruction(
+            instruction, rule_id=rule_id, suggested_name=suggested_name,
+            constraints=constraints,
+        )
+        spec = parsed.spec
+        try:
+            spec_json = SmsRuleCodec.encode(spec)
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+
         async with self._factory() as session:
-            await SmsRuleRepository.upsert(session, user_id, {
+            rule = await SmsRuleRepository.upsert(session, owner, {
                 "rule_id": rule_id,
                 "name": spec.name,
-                "status": "proposed",
+                "status": SmsRuleStatus.proposed,
                 "spec_json": spec_json,
-                "version": 1
+                "version": spec.version,
             })
+            await self._append_rule_change(session, owner, rule, spec, "upsert")
             await session.commit()
-            
+
         return {
             "rule_id": rule_id,
             "name": spec.name,
-            "status": "proposed",
+            "status": SmsRuleStatus.proposed.value,
             "rule_spec": spec_json,
-            "user_summary": summary,
-            "confirmation_question": confirmation,
+            "version": spec.version,
+            "user_summary": parsed.summary,
+            "confirmation_question": parsed.confirmation_question,
+            "requires_user_approval": True,
         }
 
-    def _interpret_instruction(self, instruction: str) -> Tuple[str, str]:
-        lower = instruction.lower()
-        if "snap" in lower and any(x in lower for x in ["discount", "promo", "کد"]):
-            return (
-                "I will monitor Snap messages for discount offers. Should I activate this rule?",
-                "I will monitor incoming SMS messages from Snap and notify you when I detect a discount offer. Should I activate this rule?",
-            )
-        if "bank" in lower:
-            return (
-                "I will monitor bank messages for transaction alerts. Should I activate this rule?",
-                "I will monitor incoming SMS messages from your bank and notify you about transaction alerts. Should I activate this rule?",
-            )
-        return (
-            "I will create a new SMS monitoring rule. Should I activate it?",
-            "I will create a new SMS monitoring rule. Should I activate it?",
-        )
-
-    async def list_rules(self, user_id: uuid.UUID, only_active: bool = False) -> List[dict]:
+    async def list_rules(self, user_id: uuid.UUID, only_active: bool = False) -> list[dict]:
         async with self._factory() as session:
-            return await SmsRuleRepository.list_for_user(session, user_id, only_active)
+            return await SmsRuleRepository.list_for_user(session, _uid(user_id), only_active)
 
     async def get_rule(self, user_id: uuid.UUID, rule_id: str) -> dict:
         async with self._factory() as session:
-            rule = await SmsRuleRepository.get_by_id(session, user_id, rule_id)
+            rule = await SmsRuleRepository.get_by_id(session, _uid(user_id), rule_id)
             if not rule:
                 raise NotFoundAppError("SMS rule not found")
             return rule
 
-    async def update_rule_status(self, user_id: uuid.UUID, rule_id: str, new_status: SmsRuleStatus) -> dict:
+    # -- rule updates --------------------------------------------------------
+
+    async def update_rule(
+        self, user_id: uuid.UUID, rule_id: str, *, new_name: str | None = None,
+        new_conditions: dict | None = None, new_schedule: dict | None = None,
+        new_actions: dict | list | None = None,
+    ) -> dict:
+        owner = _uid(user_id)
+        if new_name is None and new_conditions is None and new_schedule is None and new_actions is None:
+            raise ValidationAppError("At least one field must be provided to update the rule.")
+        if new_name is not None:
+            if not isinstance(new_name, str) or not new_name.strip():
+                raise ValidationAppError("new_name must be a non-empty string.")
+            if len(new_name.strip()) > 255:
+                raise ValidationAppError("new_name exceeds 255 characters.")
+
         async with self._factory() as session:
-            rule = await SmsRuleRepository.get_by_id(session, user_id, rule_id)
-            if not rule:
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
                 raise NotFoundAppError("SMS rule not found")
-            
-            rule["status"] = new_status.value
-            rule["updated_at_epoch_ms"] = int(time.time() * 1000)
-            await SmsRuleRepository.upsert(session, user_id, rule)
+            if row.status == SmsRuleStatus.deleted:
+                raise ConflictAppError(
+                    "Deleted SMS rules cannot be updated.",
+                    code="INVALID_STATE_TRANSITION",
+                )
+            existing = SmsRuleCodec.decode_or_none(row.spec_json)
+            if existing is None:
+                raise ValidationAppError("Stored SMS rule specification is invalid.")
+            if existing.rule_id != str(row.id):
+                raise ValidationAppError("Stored SMS rule specification does not match the rule id.")
+
+            sender = existing.sender_condition
+            conditions = existing.content_conditions
+            if new_conditions is not None:
+                parsed_sender, parsed_conditions = self._parse_conditions_payload(new_conditions)
+                if parsed_sender is not None:
+                    sender = parsed_sender
+                if parsed_conditions is not None:
+                    conditions = parsed_conditions
+            schedule = existing.schedule
+            if new_schedule is not None:
+                schedule = self._validate_schedule(new_schedule)
+            actions = existing.actions
+            if new_actions is not None:
+                actions = self._parse_actions_payload(new_actions)
+
+            # An active rule whose spec changes must wait for the device to
+            # acknowledge the new version before it is considered active again.
+            new_status = (
+                SmsRuleStatus.approved if row.status == SmsRuleStatus.active else row.status
+            )
+            new_version = int(row.version) + 1
+            new_spec = SmsRuleSpec(
+                rule_id=existing.rule_id,
+                name=new_name.strip() if new_name is not None else existing.name,
+                status=new_status,
+                sender_condition=sender,
+                content_conditions=list(conditions),
+                schedule=schedule,
+                actions=list(actions),
+                execution_location="device",
+                version=new_version,
+            )
+            try:
+                spec_json = SmsRuleCodec.encode(new_spec)
+            except SmsSpecError as exc:
+                raise ValidationAppError(str(exc)) from exc
+
+            updated = await SmsRuleRepository.upsert(session, owner, {
+                "rule_id": str(row.id),
+                "name": new_spec.name,
+                "status": new_status,
+                "spec_json": spec_json,
+                "version": new_version,
+            })
+            await self._append_rule_change(session, owner, updated, new_spec, "upsert")
             await session.commit()
-            return rule
 
-    async def get_history(self, user_id: uuid.UUID, rule_id: str | None = None, limit: int = 50) -> List[Any]:
+        return {
+            "rule_id": str(updated.id),
+            "name": updated.name,
+            "status": new_status.value,
+            "version": new_version,
+            "rule_spec": spec_json,
+            "updated_at_epoch_ms": int(updated.updated_at.timestamp() * 1000),
+        }
+
+    async def update_rule_status(
+        self, user_id: uuid.UUID, rule_id: str, new_status: SmsRuleStatus
+    ) -> dict:
+        owner = _uid(user_id)
+        if not isinstance(new_status, SmsRuleStatus):
+            try:
+                new_status = SmsRuleStatus(new_status)
+            except ValueError:
+                raise ValidationAppError(f"Unsupported SMS rule status: {new_status!r}")
         async with self._factory() as session:
-            return await SmsHistoryRepository.list(session, user_id, rule_id, limit)
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
+                raise NotFoundAppError("SMS rule not found")
+            current = row.status if isinstance(row.status, SmsRuleStatus) else SmsRuleStatus(row.status)
+            if current == new_status:
+                return await SmsRuleRepository.get_by_id(session, owner, rule_id)
+            if not can_transition_rule_status(current, new_status):
+                raise ConflictAppError(
+                    f"Cannot transition SMS rule from '{current.value}' to '{new_status.value}'.",
+                    code="INVALID_STATE_TRANSITION",
+                )
+            if new_status == SmsRuleStatus.active:
+                # Only device acknowledgement may activate a rule; direct tool
+                # calls must go through acknowledge_rule_installation.
+                raise ConflictAppError(
+                    "A rule becomes active only after the device acknowledges installation.",
+                    code="DEVICE_ACK_REQUIRED",
+                )
+            return await self._apply_status(session, owner, row, new_status)
+
+    async def _apply_status(self, session, owner, row, new_status: SmsRuleStatus) -> dict:
+        spec = SmsRuleCodec.decode_or_none(row.spec_json)
+        if spec is not None:
+            spec.status = new_status
+        updated = await SmsRuleRepository.upsert(session, owner, {
+            "rule_id": str(row.id),
+            "status": new_status,
+        })
+        if spec is not None:
+            try:
+                updated.spec_json = SmsRuleCodec.encode(spec)
+                await session.flush()
+            except SmsSpecError:
+                pass
+        operation = "delete" if new_status == SmsRuleStatus.deleted else "upsert"
+        await self._append_rule_change(session, owner, updated, spec, operation)
+        await session.commit()
+        result = await SmsRuleRepository.get_by_id(session, owner, str(updated.id))
+        return result or {}
+
+    async def approve_monitoring_rule(self, user_id: uuid.UUID, rule_id: str) -> dict:
+        return await self.update_rule_status(user_id, rule_id, SmsRuleStatus.approved)
+
+    async def pause_rule(self, user_id: uuid.UUID, rule_id: str) -> dict:
+        owner = _uid(user_id)
+        async with self._factory() as session:
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
+                raise NotFoundAppError("SMS rule not found")
+            current = row.status if isinstance(row.status, SmsRuleStatus) else SmsRuleStatus(row.status)
+            if current == SmsRuleStatus.paused:
+                return await SmsRuleRepository.get_by_id(session, owner, rule_id) or {}
+            if current != SmsRuleStatus.active:
+                raise ConflictAppError(
+                    f"Only an active rule can be paused (current status: '{current.value}').",
+                    code="INVALID_STATE_TRANSITION",
+                )
+        return await self.update_rule_status(user_id, rule_id, SmsRuleStatus.paused)
+
+    async def resume_rule(self, user_id: uuid.UUID, rule_id: str) -> dict:
+        """Resuming a paused rule re-requests installation (approved state)."""
+        owner = _uid(user_id)
+        async with self._factory() as session:
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
+                raise NotFoundAppError("SMS rule not found")
+            current = row.status if isinstance(row.status, SmsRuleStatus) else SmsRuleStatus(row.status)
+            if current != SmsRuleStatus.paused:
+                raise ConflictAppError(
+                    f"Only a paused rule can be resumed (current status: '{current.value}').",
+                    code="INVALID_STATE_TRANSITION",
+                )
+        return await self.update_rule_status(user_id, rule_id, SmsRuleStatus.approved)
+
+    async def delete_rule(self, user_id: uuid.UUID, rule_id: str) -> dict:
+        owner = _uid(user_id)
+        async with self._factory() as session:
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
+                raise NotFoundAppError("SMS rule not found")
+            if row.status == SmsRuleStatus.deleted:
+                return await SmsRuleRepository.get_by_id(session, owner, rule_id)
+        return await self.update_rule_status(user_id, rule_id, SmsRuleStatus.deleted)
+
+    async def acknowledge_rule_installation(
+        self, user_id: uuid.UUID, rule_id: str, *, success: bool, device_id=None
+    ) -> dict:
+        """Device acknowledgement for an ``approved`` installation/update.
+
+        Idempotent: a repeated acknowledgement returns the recorded state.
+        A failed installation moves the rule to ``failed``.
+        """
+        owner = _uid(user_id)
+        async with self._factory() as session:
+            if device_id is not None:
+                device_uuid = _uid(device_id, "device_id")
+                device = (await session.execute(select(Device).where(
+                    Device.id == device_uuid, Device.user_id == owner
+                ))).scalar_one_or_none()
+                if device is None:
+                    raise ForbiddenError("Device does not belong to the authenticated user.")
+            row = await SmsRuleRepository.get_row(session, owner, rule_id)
+            if row is None:
+                raise NotFoundAppError("SMS rule not found")
+            current = row.status if isinstance(row.status, SmsRuleStatus) else SmsRuleStatus(row.status)
+            target = SmsRuleStatus.active if success else SmsRuleStatus.failed
+            if current == target:
+                return await SmsRuleRepository.get_by_id(session, owner, rule_id) or {}
+            if current != SmsRuleStatus.approved:
+                raise ConflictAppError(
+                    f"Cannot acknowledge installation from status '{current.value}'.",
+                    code="INVALID_STATE_TRANSITION",
+                )
+            return await self._apply_status(session, owner, row, target)
+
+    # -- read-only views -----------------------------------------------------
+
+    async def get_history(
+        self, user_id: uuid.UUID, rule_id: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        async with self._factory() as session:
+            return await SmsHistoryRepository.list(session, _uid(user_id), rule_id, limit)
 
     async def get_statistics(self, user_id: uuid.UUID) -> dict:
         async with self._factory() as session:
-            return await SmsStatisticsRepository.get(session, user_id)
+            return await SmsStatisticsRepository.get(session, _uid(user_id))
 
-    async def submit_feedback(self, user_id: uuid.UUID, match_id: str, feedback_type: str, note: str | None = None, memory_service=None) -> dict:
+    # -- feedback + memory ---------------------------------------------------
+
+    async def submit_feedback(
+        self, user_id: uuid.UUID, match_id: str, feedback_type: str,
+        note: str | None = None, memory_service=None,
+    ) -> dict:
+        owner = _uid(user_id)
+        match_uuid = _uid(match_id, "match_id")
+        if feedback_type not in _FEEDBACK_TYPES:
+            raise ValidationAppError(
+                f"Unsupported feedback_type: {feedback_type!r}",
+                details=[{"field": "feedback_type", "type": "invalid"}],
+            )
+        if note is not None:
+            if not isinstance(note, str):
+                raise ValidationAppError("feedback_note must be a string.")
+            note = note.strip()
+            if len(note) > 500:
+                raise ValidationAppError("feedback_note exceeds 500 characters.")
+            if not note:
+                note = None
+
+        feedback_id = str(uuid.uuid4())
         async with self._factory() as session:
-            feedback_id = str(uuid.uuid4())
-            await SmsFeedbackRepository.insert(session, user_id, {
+            match = await SmsMatchRepository.get_row(session, owner, match_uuid)
+            if match is None:
+                raise NotFoundAppError("SMS match not found")
+            await SmsFeedbackRepository.insert(session, owner, {
                 "id": feedback_id,
-                "match_id": match_id,
+                "match_id": str(match_uuid),
                 "feedback_type": feedback_type,
                 "feedback_note": note,
-                "created_at_epoch_ms": int(time.time() * 1000)
+                "created_at_epoch_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
             })
-            
-            if memory_service and feedback_type in ["wrong_sender", "wrong_classification", "useful"]:
-                content = f"SMS Intelligence Feedback: match {match_id} was {feedback_type}."
-                if note:
-                    content += f" Note: {note}"
-                
-                await memory_service.create_item(
+            await session.commit()
+
+        memory_item_id = None
+        if memory_service is not None:
+            memory_item_id = await self._record_feedback_memory(
+                memory_service, owner, str(match_uuid), feedback_type, note
+            )
+        return {
+            "match_id": str(match_uuid),
+            "feedback_id": feedback_id,
+            "feedback_type": feedback_type,
+            "memory_item_id": memory_item_id,
+            "updated_at_epoch_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+        }
+
+    @staticmethod
+    async def _record_feedback_memory(
+        memory_service, user_id: uuid.UUID, match_id: str, feedback_type: str,
+        note: str | None,
+    ) -> str | None:
+        """Record only meaningful learning signals; never raw SMS or 1.0 confidence.
+
+        - Explicit user corrections become active, corrected preference items
+          with high (but not 1.0) confidence.
+        - ``not_relevant`` is not persisted to Memory (weak/noisy signal).
+        - ``useful`` becomes a candidate, inferred, low-confidence signal that
+          still requires confirmation.
+        """
+        if feedback_type == "not_relevant":
+            return None
+        safe_note = note or ""
+        # Never persist something that looks like an OTP/code in memory text.
+        if any(ch.isdigit() for ch in safe_note):
+            import re
+            if re.search(r"\d{4,8}", safe_note):
+                safe_note = re.sub(r"\d{4,8}", "[redacted]", safe_note)
+        content = f"SMS extraction feedback ({feedback_type}) for match {match_id}."
+        if safe_note:
+            content += f" {safe_note}"
+        content = content[:500]
+        structured = {
+            "feature": "sms_intelligence",
+            "match_id": match_id,
+            "feedback_type": feedback_type,
+            "note": safe_note[:200],
+        }
+        try:
+            if feedback_type in _CORRECTION_FEEDBACK_TYPES:
+                item = await memory_service.create_item(
+                    user_id=user_id,
+                    memory_type="learning",
+                    content=content,
+                    source_type="user_correction",
+                    activation_mode="explicit",
+                    confirmation_status="corrected",
+                    sensitivity_level="normal",
+                    status="active",
+                    confidence=0.9,
+                    structured_value=structured,
+                )
+            else:  # useful
+                item = await memory_service.create_item(
                     user_id=user_id,
                     memory_type="learning",
                     content=content,
                     source_type="tool_result",
-                    activation_mode="explicit",
-                    confirmation_status="confirmed",
+                    activation_mode="inferred_low_risk",
+                    confirmation_status="inferred",
                     sensitivity_level="normal",
-                    confidence=1.0,
-                    structured_value={
-                        "match_id": match_id,
-                        "feedback_type": feedback_type,
-                        "feature": "sms_intelligence"
-                    }
+                    status="candidate",
+                    confidence=0.5,
+                    structured_value=structured,
                 )
+        except Exception:
+            # Memory failures must not fail feedback persistence.
+            return None
+        return str(item.get("id")) if isinstance(item, dict) else None
 
-            await session.commit()
-            return {"match_id": match_id, "updated_at_epoch_ms": int(time.time() * 1000)}
+    # -- planner proposals ---------------------------------------------------
 
     async def create_planner_proposal(
-        self, user_id: uuid.UUID, match_id: str, summary: str, items: List[dict], planner_service
+        self, user_id: uuid.UUID, match_id: str, summary: str, items: list[dict],
+        planner_service,
     ) -> dict:
+        owner = _uid(user_id)
+        match_uuid = _uid(match_id, "match_id")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValidationAppError("proposal_summary must be a non-empty string.")
+        if len(summary) > 500:
+            raise ValidationAppError("proposal_summary exceeds 500 characters.")
+        if not isinstance(items, list) or not items:
+            raise ValidationAppError("proposal_items must be a non-empty array.")
+        try:
+            SmsRuleCodec._assert_no_body_keys(items)
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+        normalized_items: list[dict] = []
+        for idx, raw in enumerate(items):
+            if not isinstance(raw, dict):
+                raise ValidationAppError(
+                    "Each proposal item must be an object.",
+                    details=[{"field": f"proposal_items[{idx}]", "type": "invalid"}],
+                )
+            if "item_type" in raw:
+                normalized_items.append({
+                    k: v for k, v in raw.items()
+                    if k in {"item_type", "payload", "schema_version", "position"}
+                })
+                continue
+            # Accept legacy SMS tool item shape {label, value, metadata} by
+            # mapping it to a Planner task item (still requires user approval).
+            if "label" in raw:
+                label = raw.get("label")
+                if not isinstance(label, str) or not label.strip():
+                    raise ValidationAppError("proposal item label must be non-empty.")
+                description_parts = [
+                    str(part).strip()
+                    for part in (raw.get("value"), raw.get("metadata"))
+                    if part is not None and str(part).strip()
+                ]
+                payload: dict[str, Any] = {
+                    "title": label.strip()[:240],
+                    "priority": 3,
+                    "timezone": "UTC",
+                    "all_day": False,
+                }
+                if description_parts:
+                    payload["description"] = " ".join(description_parts)[:2000]
+                normalized_items.append({
+                    "item_type": "task",
+                    "payload": payload,
+                    "position": idx,
+                })
+                continue
+            normalized_items.append(raw)
+
+        # Validate match and existing proposal state first, then release the
+        # session before invoking PlannerService (separate transaction).
         async with self._factory() as session:
-            match_entity = await SmsMatchRepository.get_by_id(session, user_id, match_id)
-            if not match_entity:
+            match = await SmsMatchRepository.get_row(session, owner, match_uuid)
+            if match is None:
                 raise NotFoundAppError("SMS match not found")
-            
-            if match_entity["proposal_status"] != "pending":
-                raise ValidationAppError(f"Match already has a proposal in state: {match_entity['proposal_status']}")
-            
-            # Create the actual planner proposal
+            if match.proposal_created and match.proposal_id:
+                existing_id = str(match.proposal_id)
+                get_existing = getattr(planner_service, "get_proposal", None)
+                if callable(get_existing):
+                    existing = await get_existing(owner, existing_id)
+                    return {
+                        "proposal_id": existing_id,
+                        "status": existing.get("status", "pending_approval"),
+                        "created_at_epoch_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+                        "idempotent_replay": True,
+                    }
+                return {
+                    "proposal_id": existing_id,
+                    "status": "pending_approval",
+                    "created_at_epoch_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+                    "idempotent_replay": True,
+                }
+
+        try:
             planner_result = await planner_service.create_proposal(
-                user_id=user_id,
-                summary=summary,
-                items=items,
-                status="pending_approval"
+                user_id=owner,
+                summary=summary.strip(),
+                items=normalized_items,
             )
-            
-            match_entity["proposal_status"] = "created"
-            await SmsMatchRepository.upsert(session, user_id, match_entity)
+        except ValidationAppError:
+            raise
+        except SmsSpecError as exc:
+            raise ValidationAppError(str(exc)) from exc
+
+        proposal_id = planner_result.get("id")
+        if not proposal_id:
+            raise ValidationAppError("Planner did not return a proposal id.")
+
+        async with self._factory() as session:
+            await SmsMatchRepository.mark_proposal_created(session, owner, match_uuid, proposal_id)
             await session.commit()
-            
-            return {
-                "proposal_id": planner_result["id"],
-                "status": planner_result["status"],
-                "created_at_epoch_ms": int(time.time() * 1000)
-            }
+
+        return {
+            "proposal_id": str(proposal_id),
+            "status": planner_result.get("status", "pending_approval"),
+            "created_at_epoch_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+            "idempotent_replay": False,
+        }
