@@ -32,6 +32,7 @@ class CreateSmsMonitoringRuleRequest:
     instruction: str
     suggested_name: str | None = None
     constraints: dict[str, Any] | None = None
+    proposal: dict[str, Any] | None = None
 
 
 @dataclass
@@ -281,15 +282,28 @@ def create_sms_monitoring_rule(request: CreateSmsMonitoringRuleRequest) -> Creat
     id) and derives a concrete sender + at least one content condition from
     the instruction. Ambiguous instructions raise ``ValidationAppError``.
     """
-    from app.feature.sms.sms_instruction import parse_rule_instruction
+    from app.feature.sms.sms_instruction import (
+        parse_rule_instruction,
+        parse_structured_rule_proposal,
+    )
     from app.feature.sms.sms_rule_codec import SmsRuleCodec
 
+    if not isinstance(request.instruction, str) or not request.instruction.strip():
+        raise ValidationAppError("instruction is required.")
+    if len(request.instruction) > 2000:
+        raise ValidationAppError("instruction is too long (max 2000 characters).")
     rule_id = str(uuid.uuid4())
-    parsed = parse_rule_instruction(
-        request.instruction,
-        rule_id=rule_id,
-        suggested_name=request.suggested_name,
-        constraints=request.constraints,
+    parsed = (
+        parse_structured_rule_proposal(
+            request.proposal, rule_id=rule_id, suggested_name=request.suggested_name,
+        )
+        if request.proposal is not None
+        else parse_rule_instruction(
+            request.instruction,
+            rule_id=rule_id,
+            suggested_name=request.suggested_name,
+            constraints=request.constraints,
+        )
     )
     try:
         spec_json = SmsRuleCodec.encode(parsed.spec)
@@ -326,7 +340,16 @@ def register_sms_tools(registry):
             "required": ["instruction"],
             "properties": {
                 "instruction": {"type": "string"},
-                "suggested_name": {"type": "string"}
+                "suggested_name": {"type": "string"},
+                "proposal": {
+                    "type": "object",
+                    "description": (
+                        "Structured rule proposal interpreted by the Central Agent "
+                        "provider. Deterministically validated; must contain "
+                        "senderCondition, contentConditions and optional actions/"
+                        "schedule; never raw SMS content."
+                    ),
+                },
             }
         },
         output_schema={
@@ -493,8 +516,12 @@ def make_sms_executors(sms_service, planner_service, memory_service):
         constraints = arguments.get("constraints")
         if constraints is not None and not isinstance(constraints, dict):
             raise ValidationAppError("constraints must be an object.")
+        proposal = arguments.get("proposal")
+        if proposal is not None and not isinstance(proposal, dict):
+            raise ValidationAppError("proposal must be an object.")
         result = await sms_service.create_monitoring_rule(
             user_id, instruction, suggested_name, constraints=constraints,
+            proposal=proposal,
         )
         return {
             "rule_id": result["rule_id"],

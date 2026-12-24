@@ -43,10 +43,14 @@ class SmsProcessingWorker(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "SMS processing failed (record=$recordId, attempt=${runAttemptCount + 1})", e)
-            if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else {
-                runCatching { store.markSkipped(recordId, "processing_error") }
-                Result.failure()
+            runCatching {
+                if (runAttemptCount + 1 < MAX_ATTEMPTS) {
+                    store.markRetryPending(recordId, "processing_error")
+                } else {
+                    store.markFailed(recordId, "processing_error")
+                }
             }
+            if (runAttemptCount + 1 < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
     }
 
@@ -54,12 +58,9 @@ class SmsProcessingWorker(
         val startedAt = dependencies.clockMs()
         val record = store.recordById(recordId) ?: return
 
-        if (record.processingStatus == SmsRoomStore.STATUS_PROCESSED ||
-            record.processingStatus == SmsRoomStore.STATUS_SKIPPED
-        ) {
-            return // already handled
-        }
-        store.markProcessing(recordId)
+        // Atomic CAS claim: only one worker may transition a pending record to
+        // PROCESSING; duplicate WorkManager runs exit without side effects.
+        if (!store.claimProcessing(recordId, MAX_ATTEMPTS)) return
 
         // 1. Sensitive pre-filter — before any extraction or derived storage.
         if (SmsSensitiveFilter.isSensitiveAuto(record.body)) {
@@ -112,29 +113,88 @@ class SmsProcessingWorker(
             store.insertMatch(match)
 
             val spec = SmsRuleCodec.decodeOrNull(store.ruleById(match.ruleId)?.specJson)
-            val quiet = engine.isWithinQuietHours(spec?.schedule, now)
-
-            if (!store.notificationDelivered(match.matchId)) {
+            val existingDelivery = store.notificationByMatchId(match.matchId)
+            if (existingDelivery?.status != SmsRoomStore.NOTIFY_DELIVERED &&
+                existingDelivery?.status != SmsRoomStore.NOTIFY_CANCELLED
+            ) {
                 val notifyAction = spec?.actions?.filterIsInstance<SmsAction.NotifyUser>()?.firstOrNull()
                 val channelId = notifyAction?.channelId?.takeIf { it.isNotBlank() }
                     ?: if (notifyAction?.importance == "high") SmsNotifier.CHANNEL_IMPORTANT
                     else SmsNotifier.CHANNEL_DEFAULT
-                val notificationId = notifier.notifyMatch(match, channelId, suppress = quiet)
-                store.insertNotificationDelivery(
-                    SmsNotificationDeliveryRecord(
-                        id = UUID.randomUUID().toString(),
-                        matchId = match.matchId,
-                        notificationId = notificationId ?: 0,
-                        channelId = channelId,
-                        status = when {
-                            quiet -> SmsRoomStore.NOTIFY_SUPPRESSED
-                            notificationId != null -> SmsRoomStore.NOTIFY_DELIVERED
-                            else -> SmsRoomStore.NOTIFY_FAILED
-                        },
-                        postedAtEpochMs = now,
-                        updatedAtEpochMs = now,
-                    ),
-                )
+                val deliveryId = existingDelivery?.id ?: UUID.randomUUID().toString()
+
+                if (engine.isWithinQuietHours(spec?.schedule, now)) {
+                    if (existingDelivery == null) {
+                        store.insertNotificationDelivery(
+                            SmsNotificationDeliveryRecord(
+                                id = deliveryId,
+                                matchId = match.matchId,
+                                notificationId = 0,
+                                channelId = channelId,
+                                status = SmsRoomStore.NOTIFY_SUPPRESSED,
+                                postedAtEpochMs = now,
+                                updatedAtEpochMs = now,
+                            ),
+                        )
+                    } else {
+                        store.updateNotificationDelivery(
+                            deliveryId,
+                            SmsRoomStore.NOTIFY_SUPPRESSED,
+                            existingDelivery.notificationId,
+                            now,
+                        )
+                    }
+                    // Durable deferred delivery at the end of quiet hours.
+                    SmsScheduler.enqueueNotificationDelivery(
+                        applicationContext,
+                        match.matchId,
+                        engine.quietHoursRemainingMs(spec?.schedule, now),
+                    )
+                } else {
+                    if (existingDelivery == null) {
+                        store.insertNotificationDelivery(
+                            SmsNotificationDeliveryRecord(
+                                id = deliveryId,
+                                matchId = match.matchId,
+                                notificationId = 0,
+                                channelId = channelId,
+                                status = SmsRoomStore.NOTIFY_CLAIMED,
+                                postedAtEpochMs = now,
+                                updatedAtEpochMs = now,
+                            ),
+                        )
+                    } else {
+                        store.updateNotificationDelivery(
+                            deliveryId,
+                            SmsRoomStore.NOTIFY_CLAIMED,
+                            existingDelivery.notificationId,
+                            now,
+                        )
+                    }
+                    val notificationId = notifier.notifyMatch(match, channelId)
+                    if (notificationId != null) {
+                        store.updateNotificationDelivery(
+                            deliveryId,
+                            SmsRoomStore.NOTIFY_DELIVERED,
+                            notificationId,
+                            dependencies.clockMs(),
+                        )
+                    } else {
+                        // Notification permission/channel may be temporarily
+                        // unavailable; keep a durable retry instead of losing it.
+                        store.updateNotificationDelivery(
+                            deliveryId,
+                            SmsRoomStore.NOTIFY_RETRY_PENDING,
+                            0,
+                            dependencies.clockMs(),
+                        )
+                        SmsScheduler.enqueueNotificationDelivery(
+                            applicationContext,
+                            match.matchId,
+                            15_000L,
+                        )
+                    }
+                }
             }
 
             val proposalAction = spec?.actions?.filterIsInstance<SmsAction.CreatePlannerProposal>()?.firstOrNull()

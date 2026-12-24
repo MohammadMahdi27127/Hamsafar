@@ -283,6 +283,204 @@ def _build_actions(intents: list[str], sender_display: str, norm: str) -> list[S
     return actions
 
 
+def _validate_structured_schedule(raw: object) -> dict | None:
+    """Validate the rule schedule produced by Central Agent reasoning.
+
+    The schema mirrors ``SmsSchedule``/Android camelCase wire fields. Unknown
+    keys and raw-body fields are rejected rather than silently forwarded.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationAppError("schedule must be an object or null.")
+    unknown = set(raw) - {"activeWindows", "quietHours"}
+    if unknown:
+        raise ValidationAppError(f"Unknown schedule fields: {sorted(unknown)}")
+    windows = raw.get("activeWindows", [])
+    if not isinstance(windows, list):
+        raise ValidationAppError("activeWindows must be an array.")
+    normalized_windows: list[dict] = []
+    for window in windows:
+        if not isinstance(window, dict):
+            raise ValidationAppError("activeWindows entries must be objects.")
+        extra = set(window) - {"dayOfWeek", "startMinutesOfDay", "endMinutesOfDay"}
+        if extra:
+            raise ValidationAppError("Unknown activeWindow fields.")
+        day = window.get("dayOfWeek")
+        if day is not None and (
+            isinstance(day, bool) or not isinstance(day, int) or not (0 <= day <= 6)
+        ):
+            raise ValidationAppError("dayOfWeek must be an integer in [0, 6].")
+        start = window.get("startMinutesOfDay", 0)
+        end = window.get("endMinutesOfDay", 1439)
+        for field_name, value in (("startMinutesOfDay", start), ("endMinutesOfDay", end)):
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 1439):
+                raise ValidationAppError(f"{field_name} must be an integer in [0, 1439].")
+        normalized_windows.append({
+            "dayOfWeek": day,
+            "startMinutesOfDay": start,
+            "endMinutesOfDay": end,
+        })
+    quiet = raw.get("quietHours")
+    if quiet is not None:
+        if not isinstance(quiet, dict) or set(quiet) - {"startMinutesOfDay", "endMinutesOfDay"}:
+            raise ValidationAppError("quietHours must be an object with start/end minutes.")
+        for field_name in ("startMinutesOfDay", "endMinutesOfDay"):
+            value = quiet.get(field_name, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 1439):
+                raise ValidationAppError(f"quietHours.{field_name} must be an integer in [0, 1439].")
+        quiet = {
+            "startMinutesOfDay": quiet.get("startMinutesOfDay", 0),
+            "endMinutesOfDay": quiet.get("endMinutesOfDay", 0),
+        }
+    return {"activeWindows": normalized_windows, "quietHours": quiet}
+
+
+def parse_structured_rule_proposal(
+    proposal: object,
+    *,
+    rule_id: str,
+    suggested_name: str | None = None,
+) -> ParsedRuleInstruction:
+    """Deterministically validate a Central Agent structured rule proposal.
+
+    Central Agent provider-neutral reasoning interprets the Persian/English
+    request and emits typed fields; this function is the security boundary
+    that validates every field, rejects raw SMS/body-like values, never
+    grants approval/activation, and requires explicit sender and conditions.
+    """
+    if not isinstance(proposal, dict):
+        raise ValidationAppError(
+            "proposal must be a structured object.",
+            details=[{"field": "proposal", "type": "invalid"}],
+        )
+    from app.feature.sms.sms_rule_codec import SmsRuleCodec
+
+    aliases = {
+        "name": "name",
+        "senderCondition": "senderCondition",
+        "sender_condition": "senderCondition",
+        "contentConditions": "contentConditions",
+        "content_conditions": "contentConditions",
+        "actions": "actions",
+        "schedule": "schedule",
+        "executionLocation": "executionLocation",
+        "execution_location": "executionLocation",
+        "status": "status",
+        "version": "version",
+    }
+    unknown = set(proposal) - set(aliases)
+    if unknown:
+        raise ValidationAppError(
+            f"Unsupported structured proposal fields: {sorted(unknown)}",
+            details=[{"field": "proposal", "type": "unknown_fields"}],
+        )
+    normalized: dict = {}
+    for key, value in proposal.items():
+        canonical = aliases[key]
+        if canonical in normalized:
+            raise ValidationAppError(f"Duplicate structured proposal field: {canonical}")
+        normalized[canonical] = value
+    try:
+        SmsRuleCodec._assert_no_body_keys(proposal)
+    except SmsSpecError as exc:
+        raise ValidationAppError(str(exc)) from exc
+
+    if "status" in normalized:
+        try:
+            status = SmsRuleStatus(normalized["status"])
+        except (TypeError, ValueError):
+            raise ValidationAppError("proposal.status must be a valid rule status.")
+        if status != SmsRuleStatus.proposed:
+            raise ValidationAppError(
+                "A new SMS rule proposal must have status 'proposed'; "
+                "approval and activation are never AI-controlled.",
+                details=[{"field": "proposal.status", "type": "not_proposed"}],
+            )
+    version = normalized.get("version", 1)
+    if version != 1:
+        raise ValidationAppError("A new SMS rule proposal must use version 1.")
+    location = normalized.get("executionLocation", "device")
+    if location != "device":
+        raise ValidationAppError("SMS rules execute on the device only.")
+
+    display_name = suggested_name if suggested_name is not None else normalized.get("name")
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ValidationAppError(
+            "A rule name is required.",
+            details=[{"field": "proposal.name", "type": "required"}],
+        )
+    if len(display_name.strip()) > 255:
+        raise ValidationAppError("proposal.name exceeds 255 characters.")
+
+    raw_conditions = normalized.get("contentConditions")
+    if not isinstance(raw_conditions, list) or not raw_conditions:
+        raise ValidationAppError(
+            "At least one concrete content condition is required; "
+            "unrestricted match-all rules are rejected.",
+            details=[{"field": "proposal.contentConditions", "type": "missing_conditions"}],
+        )
+    try:
+        sender = SmsSenderCondition.from_wire(normalized.get("senderCondition"))
+        conditions = [SmsContentCondition.from_wire(item) for item in raw_conditions]
+    except SmsSpecError as exc:
+        raise ValidationAppError(str(exc)) from exc
+    if any(
+        condition.type == "semantic_intent" and condition.intent_type == "otp"
+        for condition in conditions
+    ):
+        raise ValidationAppError(
+            "OTP and verification-code messages cannot be monitored or extracted.",
+            details=[{"field": "proposal.contentConditions", "type": "sensitive_content"}],
+        )
+
+    raw_actions = normalized.get("actions")
+    if raw_actions is None:
+        raw_actions = [{"type": "notify_user"}]
+    if not isinstance(raw_actions, list) or not raw_actions:
+        raise ValidationAppError("proposal.actions must be a non-empty array.")
+    try:
+        SmsRuleCodec._assert_no_body_keys(raw_actions)
+        actions = [SmsAction.from_wire(item) for item in raw_actions]
+    except SmsSpecError as exc:
+        raise ValidationAppError(str(exc)) from exc
+    if not any(action.type == "notify_user" for action in actions):
+        raise ValidationAppError("SMS rule actions must include notify_user.")
+
+    schedule = _validate_structured_schedule(normalized.get("schedule"))
+    spec = SmsRuleSpec(
+        rule_id=rule_id,
+        name=display_name.strip(),
+        status=SmsRuleStatus.proposed,
+        sender_condition=SmsSenderCondition(value=sender.value, alias=sender.alias),
+        content_conditions=conditions,
+        schedule=schedule,
+        actions=actions,
+        execution_location="device",
+        version=1,
+    )
+    try:
+        SmsRuleCodec.validate(spec)
+    except SmsSpecError as exc:
+        raise ValidationAppError(str(exc)) from exc
+
+    condition_text = _describe_conditions(conditions)
+    summary = (
+        f"Monitor SMS from {sender.value} when it {condition_text}; "
+        "notify you and never store the raw message on the server."
+    )
+    confirmation = (
+        f"Should I create this monitoring rule for SMS from {sender.value} "
+        f"({condition_text})? It will stay inactive until you approve it and "
+        "your device confirms installation."
+    )
+    return ParsedRuleInstruction(
+        spec=spec,
+        summary=summary,
+        confirmation_question=confirmation,
+    )
+
+
 def parse_rule_instruction(
     instruction: str,
     *,

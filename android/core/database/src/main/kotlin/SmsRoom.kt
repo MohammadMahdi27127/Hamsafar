@@ -187,7 +187,8 @@ interface SmsDao {
 
     @Query(
         "SELECT * FROM sms_messages WHERE userId = :userId " +
-            "AND processingStatus IN ('received', 'processing') ORDER BY receivedAtEpochMs ASC LIMIT :limit"
+            "AND processingStatus IN ('received', 'queued', 'processing', 'retry_pending') " +
+            "ORDER BY receivedAtEpochMs ASC LIMIT :limit"
     )
     fun pendingMessages(userId: String, limit: Int): List<SmsMessageEntity>
 
@@ -196,9 +197,31 @@ interface SmsDao {
 
     @Query(
         "UPDATE sms_messages SET processingStatus = :status, skipReason = :skipReason, " +
-            "attemptCount = attemptCount + 1, updatedAtEpochMs = :now WHERE userId = :userId AND id = :id"
+            "updatedAtEpochMs = :now WHERE userId = :userId AND id = :id"
     )
     fun updateMessageStatus(userId: String, id: String, status: String, skipReason: String?, now: Long)
+
+    @Query(
+        "UPDATE sms_messages SET processingStatus = 'processing', skipReason = NULL, " +
+            "attemptCount = attemptCount + 1, updatedAtEpochMs = :now " +
+            "WHERE userId = :userId AND id = :id " +
+            "AND processingStatus IN ('received', 'queued', 'retry_pending') " +
+            "AND attemptCount < :maxAttempts"
+    )
+    fun claimMessageProcessing(userId: String, id: String, now: Long, maxAttempts: Int): Int
+
+    @Query(
+        "UPDATE sms_messages SET body = '', sender = '', fingerprint = :replacementFingerprint, " +
+            "processingStatus = 'skipped_sensitive', skipReason = :reason, " +
+            "updatedAtEpochMs = :now WHERE userId = :userId AND id = :id"
+    )
+    fun clearSensitiveRawAndMarkSkipped(
+        userId: String,
+        id: String,
+        replacementFingerprint: String,
+        reason: String,
+        now: Long,
+    ): Int
 
     @Query(
         "UPDATE sms_messages SET body = :body, partsReceived = :partsReceived, updatedAtEpochMs = :now " +
@@ -282,6 +305,18 @@ interface SmsDao {
 
     @Query("UPDATE sms_notification_deliveries SET status = :status, updatedAtEpochMs = :now WHERE userId = :userId AND id = :deliveryId")
     fun updateNotificationStatus(userId: String, deliveryId: String, status: String, now: Long)
+
+    @Query(
+        "UPDATE sms_notification_deliveries SET status = :status, notificationId = :notificationId, " +
+            "updatedAtEpochMs = :now WHERE userId = :userId AND id = :deliveryId"
+    )
+    fun updateNotificationDelivery(
+        userId: String,
+        deliveryId: String,
+        status: String,
+        notificationId: Int,
+        now: Long,
+    )
 
     @Query("SELECT COUNT(*) FROM sms_notification_deliveries WHERE userId = :userId")
     fun countNotifications(userId: String): Int

@@ -34,13 +34,15 @@ class SmsRoomStore(
     // -- ingest records ---------------------------------------------------------
 
     override suspend fun insertIngestRecord(record: SmsIngestRecord): Boolean = io {
+        val sensitiveSkip = record.processingStatus == STATUS_SKIPPED &&
+            record.skipReason.orEmpty().contains("sensitive", ignoreCase = true)
         val rowId = dao.insertMessage(
             SmsMessageEntity(
                 id = record.id,
                 userId = userId,
-                fingerprint = record.fingerprint,
-                sender = record.senderAddress,
-                body = record.body,
+                fingerprint = if (sensitiveSkip) record.id else record.fingerprint,
+                sender = if (sensitiveSkip) "" else record.senderAddress,
+                body = if (sensitiveSkip) "" else record.body,
                 receivedAtEpochMs = record.receivedAtEpochMs,
                 retentionExpiryEpochMs = record.receivedAtEpochMs + DEFAULT_RETENTION_MS,
                 partsTotal = record.partsTotal,
@@ -58,12 +60,40 @@ class SmsRoomStore(
         dao.updateMessageStatus(userId, recordId, STATUS_PROCESSED, null, processedAtEpochMs)
     }
 
-    override suspend fun markProcessing(recordId: String) = io {
-        dao.updateMessageStatus(userId, recordId, STATUS_PROCESSING, null, System.currentTimeMillis())
+    override suspend fun claimProcessing(recordId: String, maxAttempts: Int): Boolean = io {
+        dao.claimMessageProcessing(
+            userId,
+            recordId,
+            System.currentTimeMillis(),
+            maxAttempts.coerceAtLeast(1),
+        ) == 1
     }
 
-    override suspend fun markSkipped(recordId: String, reason: String) = io {
-        dao.updateMessageStatus(userId, recordId, STATUS_SKIPPED, reason, System.currentTimeMillis())
+    override suspend fun markSkipped(recordId: String, reason: String): Unit = io {
+        val now = System.currentTimeMillis()
+        if (reason.contains("sensitive", ignoreCase = true)) {
+            // Defense in depth: wipe any previously persisted raw body/sender
+            // and replace the row id's body-derived fingerprint with a fresh
+            // opaque marker before marking it skipped.
+            dao.clearSensitiveRawAndMarkSkipped(
+                userId,
+                recordId,
+                java.util.UUID.randomUUID().toString(),
+                reason,
+                now,
+            )
+        } else {
+            dao.updateMessageStatus(userId, recordId, STATUS_SKIPPED, reason, now)
+        }
+        Unit
+    }
+
+    override suspend fun markRetryPending(recordId: String, reason: String) = io {
+        dao.updateMessageStatus(userId, recordId, STATUS_RETRY_PENDING, reason, System.currentTimeMillis())
+    }
+
+    override suspend fun markFailed(recordId: String, reason: String) = io {
+        dao.updateMessageStatus(userId, recordId, STATUS_FAILED, reason, System.currentTimeMillis())
     }
 
     override suspend fun pendingRecords(limit: Int): List<SmsIngestRecord> = io {
@@ -219,11 +249,21 @@ class SmsRoomStore(
     }
 
     override suspend fun notificationDelivered(matchId: String): Boolean = io {
-        dao.notificationByMatchId(userId, matchId) != null
+        val delivery = dao.notificationByMatchId(userId, matchId)
+        delivery?.status == NOTIFY_DELIVERED || delivery?.status == NOTIFY_CLAIMED
     }
 
     override suspend fun updateNotificationStatus(deliveryId: String, status: String, atEpochMs: Long) = io {
         dao.updateNotificationStatus(userId, deliveryId, status, atEpochMs)
+    }
+
+    override suspend fun updateNotificationDelivery(
+        deliveryId: String,
+        status: String,
+        notificationId: Int,
+        atEpochMs: Long,
+    ) = io {
+        dao.updateNotificationDelivery(userId, deliveryId, status, notificationId, atEpochMs)
     }
 
     // -- pending proposals ------------------------------------------------------
@@ -382,10 +422,14 @@ class SmsRoomStore(
         const val DEFAULT_RETENTION_MS: Long = 30L * 24 * 60 * 60 * 1000
 
         const val STATUS_RECEIVED = "received"
+        const val STATUS_QUEUED = "queued"
         const val STATUS_PROCESSING = "processing"
         const val STATUS_PROCESSED = "processed"
+        const val STATUS_RETRY_PENDING = "retry_pending"
         const val STATUS_SKIPPED = "skipped"
+        const val STATUS_SKIPPED_SENSITIVE = "skipped_sensitive"
         const val STATUS_FAILED = "failed"
+        const val STATUS_WAITING_FOR_PERMISSION = "waiting_for_permission"
 
         // Notification statuses
         const val NOTIFY_PENDING = "pending"

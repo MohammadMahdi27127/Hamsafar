@@ -26,8 +26,13 @@ from app.core.errors import (
     ValidationAppError,
 )
 from app.db.models.agent import Device
+from app.db.models.planner import SyncChange
+from app.db.models.sms import SmsMonitoringHistory
 from app.domains.planner import repository as planner_repo
-from app.feature.sms.sms_instruction import parse_rule_instruction
+from app.feature.sms.sms_instruction import (
+    parse_rule_instruction,
+    parse_structured_rule_proposal,
+)
 from app.feature.sms.sms_models import (
     SmsAction,
     SmsContentCondition,
@@ -84,9 +89,19 @@ class SmsService:
         operation: str,
     ) -> None:
         now = datetime.now(timezone.utc)
+        device_ids = sorted(
+            str(device_id)
+            for device_id in (await session.execute(
+                select(Device.id).where(Device.user_id == user_id)
+            )).scalars()
+        )
+        command_id = str(uuid.uuid4())
         payload = {
             "command": {
-                "command_id": str(uuid.uuid4()),
+                "schema_version": 1,
+                "command_id": command_id,
+                "user_id": str(user_id),
+                "device_scope": {"all_user_devices": True, "device_ids": device_ids},
                 "rule_id": spec.rule_id if spec else str(rule.id),
                 "rule_version": spec.version if spec else int(rule.version),
                 "operation": operation,
@@ -211,13 +226,26 @@ class SmsService:
 
     async def create_monitoring_rule(
         self, user_id: uuid.UUID, instruction: str, suggested_name: str | None = None,
-        *, constraints: dict | None = None,
+        *, constraints: dict | None = None, proposal: dict | None = None,
     ) -> dict:
         owner = _uid(user_id)
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValidationAppError(
+                "instruction must be a non-empty string.",
+                details=[{"field": "instruction", "type": "invalid"}],
+            )
+        if len(instruction) > 2000:
+            raise ValidationAppError("instruction is too long (max 2000 characters).")
         rule_id = str(uuid.uuid4())
-        parsed = parse_rule_instruction(
-            instruction, rule_id=rule_id, suggested_name=suggested_name,
-            constraints=constraints,
+        parsed = (
+            parse_structured_rule_proposal(
+                proposal, rule_id=rule_id, suggested_name=suggested_name,
+            )
+            if proposal is not None
+            else parse_rule_instruction(
+                instruction, rule_id=rule_id, suggested_name=suggested_name,
+                constraints=constraints,
+            )
         )
         spec = parsed.spec
         try:
@@ -440,29 +468,119 @@ class SmsService:
         return await self.update_rule_status(user_id, rule_id, SmsRuleStatus.deleted)
 
     async def acknowledge_rule_installation(
-        self, user_id: uuid.UUID, rule_id: str, *, success: bool, device_id=None
+        self,
+        user_id: uuid.UUID,
+        rule_id: str,
+        *,
+        device_id,
+        command_id: str,
+        rule_version: int,
+        success: bool,
     ) -> dict:
-        """Device acknowledgement for an ``approved`` installation/update.
+        """Authenticated, version- and command-bound installation acknowledgement.
 
-        Idempotent: a repeated acknowledgement returns the recorded state.
-        A failed installation moves the rule to ``failed``.
+        The caller's authenticated transport must derive ``device_id`` from the
+        device credential; client-supplied ownership is never trusted. The
+        command must be the latest device-scoped command for the rule, match
+        its rule id/version, and be unexpired. Repeated identical successful
+        acknowledgements are idempotent; stale, foreign, revoked or expired
+        commands cannot activate a rule.
         """
         owner = _uid(user_id)
+        device_uuid = _uid(device_id, "device_id")
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ValidationAppError("command_id is required.")
+        if (
+            isinstance(rule_version, bool)
+            or not isinstance(rule_version, int)
+            or rule_version < 1
+        ):
+            raise ValidationAppError("rule_version must be a positive integer.")
         async with self._factory() as session:
-            if device_id is not None:
-                device_uuid = _uid(device_id, "device_id")
-                device = (await session.execute(select(Device).where(
-                    Device.id == device_uuid, Device.user_id == owner
-                ))).scalar_one_or_none()
-                if device is None:
-                    raise ForbiddenError("Device does not belong to the authenticated user.")
+            device = (await session.execute(select(Device).where(
+                Device.id == device_uuid, Device.user_id == owner
+            ))).scalar_one_or_none()
+            if device is None:
+                raise ForbiddenError("Device does not belong to the authenticated user.")
+            if str(getattr(device, "status", "active")).lower() in {"revoked", "disabled"}:
+                raise ForbiddenError("Device credential has been revoked.")
             row = await SmsRuleRepository.get_row(session, owner, rule_id)
             if row is None:
                 raise NotFoundAppError("SMS rule not found")
             current = row.status if isinstance(row.status, SmsRuleStatus) else SmsRuleStatus(row.status)
+            if current == SmsRuleStatus.deleted:
+                raise ConflictAppError(
+                    "A deleted SMS rule cannot be acknowledged or reactivated.",
+                    code="INVALID_STATE_TRANSITION",
+                )
+            if int(row.version) != rule_version:
+                raise ConflictAppError(
+                    "Acknowledgement rule version does not match the stored version.",
+                    code="STALE_RULE_VERSION",
+                )
+            latest = (await session.execute(
+                select(SyncChange)
+                .where(
+                    SyncChange.user_id == owner,
+                    SyncChange.entity_type == "sms_rule",
+                    SyncChange.entity_id == row.id,
+                )
+                .order_by(SyncChange.change_seq.desc())
+                .limit(1)
+            )).scalar_one_or_none()
+            if latest is None:
+                raise ConflictAppError(
+                    "No device command exists for this SMS rule.",
+                    code="COMMAND_NOT_FOUND",
+                )
+            command = (latest.payload or {}).get("command") if isinstance(latest.payload, dict) else None
+            if not isinstance(command, dict):
+                raise ConflictAppError("Stored SMS command payload is invalid.", code="COMMAND_INVALID")
+            if command.get("command_id") != command_id.strip():
+                raise ConflictAppError(
+                    "Acknowledgement command id does not match the latest command.",
+                    code="STALE_COMMAND",
+                )
+            if str(command.get("rule_id")) != str(row.id):
+                raise ConflictAppError("Command rule id mismatch.", code="COMMAND_RULE_MISMATCH")
+            if command.get("rule_version") != rule_version or int(latest.entity_version) != rule_version:
+                raise ConflictAppError(
+                    "Acknowledgement does not match the command rule version.",
+                    code="STALE_RULE_VERSION",
+                )
+            scope = command.get("device_scope")
+            if isinstance(scope, dict) and scope.get("all_user_devices") is not True:
+                allowed_devices = scope.get("device_ids")
+                if isinstance(allowed_devices, list) and str(device_uuid) not in {
+                    str(value) for value in allowed_devices
+                }:
+                    raise ForbiddenError("Command is not scoped to this device.")
+            operation = command.get("operation")
+            if success and operation not in {"upsert", "update"}:
+                raise ConflictAppError(
+                    f"Command operation '{operation}' cannot activate a rule.",
+                    code="INVALID_COMMAND_OPERATION",
+                )
             target = SmsRuleStatus.active if success else SmsRuleStatus.failed
             if current == target:
                 return await SmsRuleRepository.get_by_id(session, owner, rule_id) or {}
+            try:
+                expires_at = command.get("expires_at")
+                if not isinstance(expires_at, str):
+                    raise ValueError("missing expiry")
+                expiry = datetime.fromisoformat(expires_at)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                raise ConflictAppError(
+                    "Stored SMS command has an invalid expiry.",
+                    code="COMMAND_INVALID",
+                )
+            if datetime.now(timezone.utc) > expiry:
+                raise ConflictAppError(
+                    "SMS installation command has expired.",
+                    code="COMMAND_EXPIRED",
+                )
             if current != SmsRuleStatus.approved:
                 raise ConflictAppError(
                     f"Cannot acknowledge installation from status '{current.value}'.",
@@ -652,10 +770,20 @@ class SmsService:
                 continue
             normalized_items.append(raw)
 
-        # Validate match and existing proposal state first, then release the
-        # session before invoking PlannerService (separate transaction).
+        # Serialize proposal creation per SMS match. Holding a row lock while
+        # the Planner transaction runs means concurrent workers cannot both
+        # pass the preliminary check; the waiter sees the committed
+        # proposal_created/proposal_id and returns the existing proposal.
+        # No external network call is made inside this lock.
         async with self._factory() as session:
-            match = await SmsMatchRepository.get_row(session, owner, match_uuid)
+            match = (await session.execute(
+                select(SmsMonitoringHistory)
+                .where(
+                    SmsMonitoringHistory.user_id == owner,
+                    SmsMonitoringHistory.id == match_uuid,
+                )
+                .with_for_update()
+            )).scalar_one_or_none()
             if match is None:
                 raise NotFoundAppError("SMS match not found")
             if match.proposal_created and match.proposal_id:
@@ -676,23 +804,29 @@ class SmsService:
                     "idempotent_replay": True,
                 }
 
-        try:
-            planner_result = await planner_service.create_proposal(
-                user_id=owner,
-                summary=summary.strip(),
-                items=normalized_items,
-            )
-        except ValidationAppError:
-            raise
-        except SmsSpecError as exc:
-            raise ValidationAppError(str(exc)) from exc
+            try:
+                planner_result = await planner_service.create_proposal(
+                    user_id=owner,
+                    summary=summary.strip(),
+                    items=normalized_items,
+                )
+            except ValidationAppError:
+                await session.rollback()
+                raise
+            except SmsSpecError as exc:
+                await session.rollback()
+                raise ValidationAppError(str(exc)) from exc
+            except Exception:
+                await session.rollback()
+                raise
 
-        proposal_id = planner_result.get("id")
-        if not proposal_id:
-            raise ValidationAppError("Planner did not return a proposal id.")
+            proposal_id = planner_result.get("id")
+            if not proposal_id:
+                await session.rollback()
+                raise ValidationAppError("Planner did not return a proposal id.")
 
-        async with self._factory() as session:
-            await SmsMatchRepository.mark_proposal_created(session, owner, match_uuid, proposal_id)
+            match.proposal_created = True
+            match.proposal_id = _uid(proposal_id, "proposal_id")
             await session.commit()
 
         return {

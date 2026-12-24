@@ -207,7 +207,9 @@ class SmsIntelligenceTest {
         assertTrue(otherSender.matches.isEmpty())
 
         assertTrue(engine.isWithinQuietHours(schedule, noon))
+        assertEquals(3_601_000L, engine.quietHoursRemainingMs(schedule, noon))
         assertFalse(engine.isWithinQuietHours(schedule, noon + 2 * 60 * 60 * 1000))
+        assertEquals(0L, engine.quietHoursRemainingMs(schedule, noon + 2 * 60 * 60 * 1000))
     }
 
     @Test

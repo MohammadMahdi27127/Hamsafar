@@ -20,11 +20,17 @@ interface SmsLocalStore {
     /** Mark an ingested message as processed (rule engine completed). */
     suspend fun markProcessed(recordId: String, processedAtEpochMs: Long)
 
-    /** Mark an ingested message as currently processing (in-flight gate). */
-    suspend fun markProcessing(recordId: String)
+    /** Atomically claim a pending record for processing (CAS); false if already claimed/finished. */
+    suspend fun claimProcessing(recordId: String, maxAttempts: Int): Boolean
 
     /** Mark an ingested message as skipped (sensitive / filtered / permission revoked). */
     suspend fun markSkipped(recordId: String, reason: String)
+
+    /** Mark for bounded retry after a transient worker failure. */
+    suspend fun markRetryPending(recordId: String, reason: String)
+
+    /** Mark processing permanently failed after bounded retries. */
+    suspend fun markFailed(recordId: String, reason: String)
 
     /** Load records still pending processing (for process-death recovery). */
     suspend fun pendingRecords(limit: Int): List<SmsIngestRecord>
@@ -92,6 +98,13 @@ interface SmsLocalStore {
     suspend fun notificationDelivered(matchId: String): Boolean
 
     suspend fun updateNotificationStatus(deliveryId: String, status: String, atEpochMs: Long)
+
+    suspend fun updateNotificationDelivery(
+        deliveryId: String,
+        status: String,
+        notificationId: Int,
+        atEpochMs: Long,
+    )
 
     // -- pending proposals -----------------------------------------------------
 

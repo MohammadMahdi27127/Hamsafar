@@ -111,6 +111,23 @@ class SmsRuleEngine(
         return minutesInWindow(minutes, quiet.startMinutesOfDay, quiet.endMinutesOfDay)
     }
 
+    /**
+     * Milliseconds until the current quiet-hours window ends (0 when not in
+     * quiet hours). Used to schedule deferred notification delivery rather
+     * than discarding suppressed notifications.
+     */
+    fun quietHoursRemainingMs(schedule: SmsSchedule?, nowEpochMs: Long): Long {
+        val quiet = schedule?.quietHours ?: return 0L
+        if (!isWithinQuietHours(schedule, nowEpochMs)) return 0L
+        val local = java.time.Instant.ofEpochMilli(nowEpochMs)
+            .atZone(java.time.ZoneId.systemDefault())
+        val currentSecond = (local.hour * 3600 + local.minute * 60 + local.second).toLong()
+        val endSecond = quiet.endMinutesOfDay * 60L
+        var remainingSeconds = endSecond - currentSecond
+        if (remainingSeconds <= 0L) remainingSeconds += 24L * 3600L
+        return remainingSeconds * 1000L + 1000L
+    }
+
     private fun isWithinActiveWindows(schedule: SmsSchedule?, nowEpochMs: Long): Boolean {
         val windows = schedule?.activeWindows ?: return true
         if (windows.isEmpty()) return true

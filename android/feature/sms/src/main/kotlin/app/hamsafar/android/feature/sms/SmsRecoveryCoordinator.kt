@@ -24,16 +24,26 @@ class SmsRecoveryCoordinator(
         
         for (record in pending) {
             val isStale = when (record.processingStatus) {
-                SmsRoomStore.STATUS_RECEIVED -> true
+                SmsRoomStore.STATUS_RECEIVED,
+                SmsRoomStore.STATUS_QUEUED,
+                SmsRoomStore.STATUS_RETRY_PENDING -> true
                 SmsRoomStore.STATUS_PROCESSING -> {
                     // Consider it stale if it's been in 'processing' for more than 10 minutes
                     (now - record.updatedAtEpochMs) > STALE_THRESHOLD_MS
                 }
                 else -> false
             }
-            
+
             if (isStale) {
-                Log.i("SmsRecovery", "Recovering stale SMS record: ${record.id} (status=${record.processingStatus})")
+                if (record.processingStatus == SmsRoomStore.STATUS_PROCESSING) {
+                    // Reset the stale claim so the atomic CAS can acquire it
+                    // again; bounded attempts stop infinite recovery loops.
+                    if (record.attemptCount >= MAX_ATTEMPTS) {
+                        store.markFailed(record.id, "processing_timeout")
+                        continue
+                    }
+                    store.markRetryPending(record.id, "processing_timeout")
+                }
                 SmsScheduler.enqueueProcessing(context, record.id)
             }
         }
@@ -42,5 +52,6 @@ class SmsRecoveryCoordinator(
 
     companion object {
         private const val STALE_THRESHOLD_MS = 10 * 60 * 1000L // 10 minutes
+        private const val MAX_ATTEMPTS = 3
     }
 }

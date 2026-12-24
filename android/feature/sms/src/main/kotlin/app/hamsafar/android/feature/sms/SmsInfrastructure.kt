@@ -55,6 +55,8 @@ class SmsWorkerFactory(
             SmsProcessingWorker(appContext, workerParameters, dependencies)
         SmsRecoveryWorker::class.java.name ->
             SmsRecoveryWorker(appContext, workerParameters, dependencies)
+        SmsNotificationDeliveryWorker::class.java.name ->
+            SmsNotificationDeliveryWorker(appContext, workerParameters, dependencies)
         else -> null
     }
 }
@@ -62,6 +64,7 @@ class SmsWorkerFactory(
 /** Enqueues the durable, process-death-safe SMS processing job. */
 object SmsScheduler {
     const val KEY_RECORD_ID = "smsRecordId"
+    const val KEY_MATCH_ID = "smsMatchId"
 
     fun enqueueProcessing(context: Context, recordId: String) {
         val input = Data.Builder().putString(KEY_RECORD_ID, recordId).build()
@@ -72,6 +75,32 @@ object SmsScheduler {
             .build()
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork("sms-processing-$recordId", ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Schedules deferred/retried notification delivery for one match. Unique
+     * work prevents duplicate notifications across retries and process death.
+     */
+    fun enqueueNotificationDelivery(
+        context: Context,
+        matchId: String,
+        initialDelayMs: Long = 0L,
+        replaceExisting: Boolean = true,
+    ) {
+        val input = Data.Builder().putString(KEY_MATCH_ID, matchId).build()
+        val request = OneTimeWorkRequestBuilder<SmsNotificationDeliveryWorker>()
+            .setInputData(input)
+            .setInitialDelay(initialDelayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .addTag("sms-notifications")
+            .build()
+        val policy = if (replaceExisting) {
+            ExistingWorkPolicy.REPLACE
+        } else {
+            ExistingWorkPolicy.APPEND_OR_REPLACE
+        }
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork("sms-notification-$matchId", policy, request)
     }
 
     /**

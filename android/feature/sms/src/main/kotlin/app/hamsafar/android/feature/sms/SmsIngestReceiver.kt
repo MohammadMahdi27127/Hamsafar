@@ -44,26 +44,52 @@ class SmsIngestReceiver : BroadcastReceiver() {
                 val sender = messages.firstOrNull()?.originatingAddress ?: "unknown"
                 val body = messages.joinToString("") { it.messageBody ?: "" }
                 val receivedAt = messages.firstOrNull()?.timestampMillis ?: System.currentTimeMillis()
-                val fingerprint = computeFingerprint(sender, receivedAt, body)
                 val sensitive = SmsSensitiveFilter.isSensitiveAuto(body)
 
+                if (sensitive) {
+                    // Sensitive/OTP messages never enter raw-body storage. Keep
+                    // only opaque skip metadata (no sender, body or body-derived
+                    // fingerprint) so the skip reason remains explainable.
+                    val skipId = UUID.randomUUID().toString()
+                    dependencies.store().insertIngestRecord(
+                        SmsIngestRecord(
+                            id = skipId,
+                            fingerprint = skipId,
+                            senderAddress = "",
+                            body = "",
+                            receivedAtEpochMs = receivedAt,
+                            partsTotal = messages.size,
+                            partsReceived = messages.size,
+                            processingStatus = SmsRoomStore.STATUS_SKIPPED,
+                            skipReason = "sensitive_otp",
+                            attemptCount = 0,
+                            updatedAtEpochMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    return@launch
+                }
+
+                val fingerprint = computeFingerprint(sender, receivedAt, body)
                 val record = SmsIngestRecord(
-                    id = fingerprint, // Use stable fingerprint as ID for idempotency
+                    // Opaque row id: the body-derived fingerprint is only a
+                    // dedup key and can be replaced if delayed filtering finds
+                    // the message sensitive.
+                    id = UUID.randomUUID().toString(),
                     fingerprint = fingerprint,
                     senderAddress = sender,
-                    body = if (sensitive) "[SENSITIVE_REDACTED]" else body, // Do not persist raw sensitive body
+                    body = body,
                     receivedAtEpochMs = receivedAt,
                     partsTotal = messages.size,
                     partsReceived = messages.size,
-                    processingStatus = if (sensitive) SmsRoomStore.STATUS_SKIPPED else SmsRoomStore.STATUS_RECEIVED,
-                    skipReason = if (sensitive) "sensitive_otp" else null,
+                    processingStatus = SmsRoomStore.STATUS_RECEIVED,
+                    skipReason = null,
                     attemptCount = 0,
                     updatedAtEpochMs = System.currentTimeMillis(),
                 )
 
-                // Persist durably (fingerprint-deduped) for process-death recovery.
+                // Persist durable work only for eligible messages (fingerprint-deduped).
                 val inserted = dependencies.store().insertIngestRecord(record)
-                if (inserted && !sensitive) {
+                if (inserted) {
                     SmsScheduler.enqueueProcessing(appContext, record.id)
                 }
             } finally {

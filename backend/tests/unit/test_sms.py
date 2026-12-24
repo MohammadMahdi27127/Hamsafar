@@ -183,6 +183,58 @@ def test_instruction_parser_rejects_ambiguous_and_otp():
         parse_rule_instruction("notify Snap messages", rule_id=str(uuid.uuid4()))
 
 
+def test_structured_central_agent_proposal_is_validated():
+    from app.feature.sms.sms_instruction import parse_structured_rule_proposal
+
+    rid = str(uuid.uuid4())
+    parsed = parse_structured_rule_proposal({
+        "name": "هشدار تخفیف اسنپ",
+        "senderCondition": {"value": "snap", "alias": "اسنپ"},
+        "contentConditions": [
+            {"type": "keyword", "value": "تخفیف"},
+            {"type": "minimum_discount", "percent": 20},
+            {"type": "expiration_window", "days": 3},
+        ],
+        "actions": [
+            {"type": "notify_user", "importance": "high"},
+            {"type": "create_planner_proposal", "proposalSummary": "بررسی کد تخفیف"},
+        ],
+        "schedule": {
+            "activeWindows": [{"dayOfWeek": 6, "startMinutesOfDay": 480, "endMinutesOfDay": 1320}],
+            "quietHours": {"startMinutesOfDay": 1380, "endMinutesOfDay": 420},
+        },
+    }, rule_id=rid)
+    assert parsed.spec.rule_id == rid
+    assert parsed.spec.status == SmsRuleStatus.proposed
+    assert parsed.spec.version == 1
+    assert parsed.spec.sender_condition.value == "snap"
+    assert [c.type for c in parsed.spec.content_conditions] == [
+        "keyword", "minimum_discount", "expiration_window",
+    ]
+    assert parsed.spec.schedule["quietHours"]["endMinutesOfDay"] == 420
+    assert parsed.spec.actions[0].importance == "high"
+    SmsRuleCodec.decode(SmsRuleCodec.encode(parsed.spec))
+
+    invalid_proposals = [
+        {"status": "active", "senderCondition": {"value": "snap"},
+         "contentConditions": [{"type": "keyword", "value": "x"}]},
+        {"senderCondition": {"value": "snap"}, "contentConditions": []},
+        {"senderCondition": {"value": "snap"},
+         "contentConditions": [{"type": "keyword", "value": "x", "body": "raw sms"}]},
+        {"senderCondition": {"value": "snap"},
+         "contentConditions": [{"type": "keyword", "value": "x"}],
+         "actions": [{"type": "create_planner_proposal", "proposalSummary": "x"}]},
+        {"senderCondition": {"value": "snap"},
+         "contentConditions": [{"type": "semantic_intent", "intentType": "otp"}]},
+        {"senderCondition": {"value": "snap"},
+         "contentConditions": [{"type": "keyword", "value": "x"}],
+         "schedule": {"quietHours": {"startMinutesOfDay": 2000, "endMinutesOfDay": 0}}},
+    ]
+    for proposal in invalid_proposals:
+        with pytest.raises(ValidationAppError):
+            parse_structured_rule_proposal(proposal, rule_id=str(uuid.uuid4()))
+
+
 # ---------------------------------------------------------------------------
 # Persistence + lifecycle + sync command stream
 # ---------------------------------------------------------------------------
@@ -208,6 +260,25 @@ async def _setup(tmp_path):
                            platform="android", status="active"))
         await session.commit()
     return engine, factory
+
+
+async def _ack(service, factory, user, rule_id, *, device_id, success):
+    async with factory() as session:
+        change = (await session.execute(
+            select(SyncChange)
+            .where(SyncChange.entity_type == "sms_rule",
+                   SyncChange.entity_id == uuid.UUID(rule_id))
+            .order_by(SyncChange.change_seq.desc())
+            .limit(1)
+        )).scalar_one()
+    command = change.payload["command"]
+    return await service.acknowledge_rule_installation(
+        user, rule_id,
+        device_id=str(device_id),
+        command_id=command["command_id"],
+        rule_version=command["rule_version"],
+        success=success,
+    )
 
 
 def _run(coro_fn, tmp_path):
@@ -294,14 +365,10 @@ def test_rule_update_bumps_version_and_requires_reack(tmp_path):
         assert exc.value.code == "DEVICE_ACK_REQUIRED"
 
         # Updating an active rule requires re-acknowledgement.
-        active = await service.acknowledge_rule_installation(
-            USER, rid, success=True, device_id=str(DEVICE),
-        )
+        active = await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
         assert active["status"] == "active"
         # Idempotent replay of the ack.
-        active_again = await service.acknowledge_rule_installation(
-            USER, rid, success=True, device_id=str(DEVICE),
-        )
+        active_again = await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
         assert active_again["status"] == "active"
 
         updated_active = await service.update_rule(USER, rid, new_name="Snap deals v3")
@@ -337,10 +404,8 @@ def test_rule_lifecycle_pause_resume_delete_and_device_ownership(tmp_path):
         # A foreign device cannot acknowledge the installation.
         from app.core.errors import ForbiddenError
         with pytest.raises(ForbiddenError):
-            await service.acknowledge_rule_installation(
-                USER, rid, success=True, device_id=str(OTHER_DEVICE),
-            )
-        await service.acknowledge_rule_installation(USER, rid, success=True)
+            await _ack(service, factory, USER, rid, device_id=OTHER_DEVICE, success=True)
+        await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
         paused = await service.pause_rule(USER, rid)
         assert paused["status"] == "paused"
         # Pause is idempotent.
@@ -352,7 +417,7 @@ def test_rule_lifecycle_pause_resume_delete_and_device_ownership(tmp_path):
             await service.update_rule_status(USER, rid, SmsRuleStatus.active)
 
         # Failed installation moves approved -> failed; delete works from failed.
-        failed = await service.acknowledge_rule_installation(USER, rid, success=False)
+        failed = await _ack(service, factory, USER, rid, device_id=DEVICE, success=False)
         assert failed["status"] == "failed"
         deleted = await service.delete_rule(USER, rid)
         assert deleted["status"] == "deleted"
@@ -495,6 +560,102 @@ def test_planner_proposal_flow_idempotent_and_validated(tmp_path):
         with pytest.raises(NotFoundAppError):
             await service.create_planner_proposal(
                 OTHER, str(match_id), "x", items, planner,
+            )
+    _run(scenario, tmp_path)
+
+
+def test_device_ack_command_binding_expiry_and_replay_rejection(tmp_path):
+    async def scenario(factory):
+        from datetime import datetime, timedelta, timezone
+        from app.core.errors import ForbiddenError, NotFoundAppError
+
+        service = SmsService(factory)
+        created = await service.create_monitoring_rule(USER, "Snap discount alerts")
+        rid = created["rule_id"]
+        await service.approve_monitoring_rule(USER, rid)
+        async with factory() as session:
+            change = (await session.execute(
+                select(SyncChange).where(SyncChange.entity_id == uuid.UUID(rid))
+                .order_by(SyncChange.change_seq.desc()).limit(1)
+            )).scalar_one()
+            command = change.payload["command"]
+            assert command["schema_version"] == 1
+            assert command["device_scope"]["all_user_devices"] is True
+            assert str(DEVICE) in command["device_scope"]["device_ids"]
+
+        # Foreign/unknown device cannot acknowledge another user's command.
+        with pytest.raises(ForbiddenError):
+            await _ack(service, factory, USER, rid, device_id=OTHER_DEVICE, success=True)
+        with pytest.raises(NotFoundAppError):
+            await _ack(service, factory, OTHER, rid, device_id=OTHER_DEVICE, success=True)
+        # Wrong command id, wrong version and missing device are rejected.
+        with pytest.raises(ValidationAppError):
+            await service.acknowledge_rule_installation(
+                USER, rid, device_id=None, command_id=command["command_id"],
+                rule_version=1, success=True,
+            )
+        with pytest.raises(ConflictAppError) as exc:
+            await service.acknowledge_rule_installation(
+                USER, rid, device_id=str(DEVICE), command_id="wrong",
+                rule_version=1, success=True,
+            )
+        assert exc.value.code == "STALE_COMMAND"
+        with pytest.raises(ConflictAppError) as exc:
+            await service.acknowledge_rule_installation(
+                USER, rid, device_id=str(DEVICE), command_id=command["command_id"],
+                rule_version=99, success=True,
+            )
+        assert exc.value.code == "STALE_RULE_VERSION"
+
+        # Expired command cannot activate.
+        async with factory() as session:
+            row = (await session.execute(
+                select(SyncChange).where(SyncChange.id == change.id)
+            )).scalar_one()
+            payload = dict(row.payload)
+            expired_command = dict(payload["command"])
+            expired_command["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=1)
+            ).isoformat()
+            payload["command"] = expired_command
+            row.payload = payload
+            await session.commit()
+        with pytest.raises(ConflictAppError) as exc:
+            await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
+        assert exc.value.code == "COMMAND_EXPIRED"
+
+        # Restore a valid future expiry then activate once; replay is idempotent.
+        async with factory() as session:
+            row = (await session.execute(
+                select(SyncChange).where(SyncChange.id == change.id)
+            )).scalar_one()
+            payload = dict(row.payload)
+            valid_command = dict(payload["command"])
+            valid_command["expires_at"] = (
+                datetime.now(timezone.utc) + timedelta(hours=1)
+            ).isoformat()
+            payload["command"] = valid_command
+            row.payload = payload
+            await session.commit()
+        active = await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
+        assert active["status"] == "active"
+        replay = await _ack(service, factory, USER, rid, device_id=DEVICE, success=True)
+        assert replay["status"] == "active"
+
+        # A deleted rule can never be reactivated by an old command.
+        created2 = await service.create_monitoring_rule(USER, "Digikala discount alerts")
+        rid2 = created2["rule_id"]
+        await service.approve_monitoring_rule(USER, rid2)
+        async with factory() as session:
+            old_command = (await session.execute(
+                select(SyncChange).where(SyncChange.entity_id == uuid.UUID(rid2))
+                .order_by(SyncChange.change_seq.desc()).limit(1)
+            )).scalar_one().payload["command"]
+        await service.delete_rule(USER, rid2)
+        with pytest.raises(ConflictAppError):
+            await service.acknowledge_rule_installation(
+                USER, rid2, device_id=str(DEVICE),
+                command_id=old_command["command_id"], rule_version=1, success=True,
             )
     _run(scenario, tmp_path)
 
