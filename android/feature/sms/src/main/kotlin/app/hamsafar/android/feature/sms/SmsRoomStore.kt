@@ -78,7 +78,7 @@ class SmsRoomStore(
             dao.clearSensitiveRawAndMarkSkipped(
                 userId,
                 recordId,
-                java.util.UUID.randomUUID().toString(),
+                SmsIdentity.sensitiveFingerprint(userId, recordId),
                 reason,
                 now,
             )
@@ -102,6 +102,37 @@ class SmsRoomStore(
 
     override suspend fun recordById(id: String): SmsIngestRecord? = io {
         dao.messageById(userId, id)?.toDomain()
+    }
+
+    override suspend fun currentGeneration(): Long = io {
+        dao.currentGeneration(userId)
+    }
+
+    override suspend fun reconcilePreAuthData(fromOwnerKey: String): Int {
+        if (fromOwnerKey == userId) return 0
+        return database.withTransaction {
+            // Invalidate in-flight pre-auth workers before moving data so they
+            // cannot recreate rows after this reconciliation commits.
+            dao.bumpPurgeGeneration(fromOwnerKey, System.currentTimeMillis())
+            var moved = 0
+            moved += dao.reassignMessages(fromOwnerKey, userId)
+            moved += dao.reassignRules(fromOwnerKey, userId)
+            moved += dao.reassignExecutions(fromOwnerKey, userId)
+            moved += dao.reassignMatches(fromOwnerKey, userId)
+            moved += dao.reassignNotifications(fromOwnerKey, userId)
+            moved += dao.reassignProposals(fromOwnerKey, userId)
+            moved += dao.reassignFeedback(fromOwnerKey, userId)
+            // Conflicting duplicates that could not be reassigned stay out of
+            // the authenticated account and are removed from the pre-auth scope.
+            dao.deleteAllMessages(fromOwnerKey)
+            dao.deleteAllRules(fromOwnerKey)
+            dao.deleteAllExecutions(fromOwnerKey)
+            dao.deleteAllMatches(fromOwnerKey)
+            dao.deleteAllNotifications(fromOwnerKey)
+            dao.deleteAllProposals(fromOwnerKey)
+            dao.deleteAllFeedback(fromOwnerKey)
+            moved
+        }
     }
 
     // -- raw message retention --------------------------------------------------
@@ -166,22 +197,26 @@ class SmsRoomStore(
 
     // -- executions ------------------------------------------------------------
 
-    override suspend fun insertExecution(execution: SmsRuleExecutionRecord) = io {
-        dao.insertExecution(
-            SmsRuleExecutionEntity(
-                id = execution.id,
-                userId = userId,
-                ruleId = execution.ruleId,
-                recordId = execution.recordId,
-                startedAtEpochMs = execution.startedAtEpochMs,
-                completedAtEpochMs = execution.completedAtEpochMs,
-                outcome = execution.outcome,
-                confidenceScore = execution.confidenceScore,
-                errorCode = execution.errorCode,
-                detailJson = execution.detailJson,
-            ),
-        )
+    override suspend fun insertExecution(execution: SmsRuleExecutionRecord) {
+        io { dao.insertExecution(execution.toEntity()) }
     }
+
+    override suspend fun insertExecutionFenced(execution: SmsRuleExecutionRecord, generation: Long): Boolean = io {
+        dao.insertExecutionFenced(execution.toEntity(), generation)
+    }
+
+    private fun SmsRuleExecutionRecord.toEntity() = SmsRuleExecutionEntity(
+        id = id,
+        userId = this@SmsRoomStore.userId,
+        ruleId = ruleId,
+        recordId = recordId,
+        startedAtEpochMs = startedAtEpochMs,
+        completedAtEpochMs = completedAtEpochMs,
+        outcome = outcome,
+        confidenceScore = confidenceScore,
+        errorCode = errorCode,
+        detailJson = detailJson,
+    )
 
     override suspend fun executionsForRule(ruleId: String, limit: Int): List<SmsRuleExecutionRecord> = io {
         dao.executionsForRule(userId, ruleId, limit).map { it.toDomain() }
@@ -193,23 +228,27 @@ class SmsRoomStore(
 
     // -- matches ---------------------------------------------------------------
 
-    override suspend fun insertMatch(match: SmsMatchRecord) = io {
-        dao.insertMatch(
-            SmsMatchEntity(
-                matchId = match.matchId,
-                userId = userId,
-                ruleId = match.ruleId,
-                recordId = match.recordId,
-                senderLabel = match.senderLabel,
-                matchedAtEpochMs = match.matchedAtEpochMs,
-                extractionJson = match.extractionJson,
-                confidenceScore = match.confidenceScore,
-                confidenceBucket = match.confidenceBucket,
-                feedbackUseful = match.feedbackUseful,
-                feedbackNote = match.feedbackNote,
-            ),
-        )
+    override suspend fun insertMatch(match: SmsMatchRecord) {
+        io { dao.insertMatch(match.toEntity()) }
     }
+
+    override suspend fun insertMatchFenced(match: SmsMatchRecord, generation: Long): Boolean = io {
+        dao.insertMatchFenced(match.toEntity(), generation)
+    }
+
+    private fun SmsMatchRecord.toEntity() = SmsMatchEntity(
+        matchId = matchId,
+        userId = this@SmsRoomStore.userId,
+        ruleId = ruleId,
+        recordId = recordId,
+        senderLabel = senderLabel,
+        matchedAtEpochMs = matchedAtEpochMs,
+        extractionJson = extractionJson,
+        confidenceScore = confidenceScore,
+        confidenceBucket = confidenceBucket,
+        feedbackUseful = feedbackUseful,
+        feedbackNote = feedbackNote,
+    )
 
     override suspend fun matchById(matchId: String): SmsMatchRecord? = io {
         dao.matchById(userId, matchId)?.toDomain()
@@ -229,19 +268,76 @@ class SmsRoomStore(
 
     // -- notifications ----------------------------------------------------------
 
-    override suspend fun insertNotificationDelivery(delivery: SmsNotificationDeliveryRecord) = io {
-        dao.insertNotificationDelivery(
-            SmsNotificationDeliveryEntity(
-                id = delivery.id,
-                userId = userId,
-                matchId = delivery.matchId,
-                notificationChannel = delivery.channelId,
-                notificationId = delivery.notificationId,
-                status = delivery.status,
-                postedAtEpochMs = delivery.postedAtEpochMs,
-                updatedAtEpochMs = delivery.updatedAtEpochMs,
-            ),
-        )
+    override suspend fun insertNotificationDelivery(delivery: SmsNotificationDeliveryRecord) {
+        io { dao.insertNotificationDelivery(delivery.toEntity()) }
+    }
+
+    override suspend fun insertNotificationDeliveryFenced(
+        delivery: SmsNotificationDeliveryRecord,
+        generation: Long,
+    ): Boolean = io {
+        dao.insertNotificationDeliveryFenced(delivery.toEntity(), generation)
+    }
+
+    private fun SmsNotificationDeliveryRecord.toEntity() = SmsNotificationDeliveryEntity(
+        id = id,
+        userId = this@SmsRoomStore.userId,
+        matchId = matchId,
+        notificationChannel = channelId,
+        notificationId = notificationId,
+        status = status,
+        postedAtEpochMs = postedAtEpochMs,
+        updatedAtEpochMs = updatedAtEpochMs,
+    )
+
+    override suspend fun claimNotificationDelivery(
+        deliveryId: String,
+        generation: Long,
+        staleBeforeEpochMs: Long,
+        nowEpochMs: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            if (dao.currentGeneration(userId) != generation) {
+                false
+            } else {
+                dao.claimNotificationDelivery(
+                    userId = userId,
+                    deliveryId = deliveryId,
+                    claimedStatus = NOTIFY_CLAIMED,
+                    now = nowEpochMs,
+                    staleBefore = staleBeforeEpochMs,
+                ) == 1
+            }
+        }
+    }
+
+    override suspend fun transitionNotificationDelivery(
+        deliveryId: String,
+        expectedStatuses: Set<String>,
+        status: String,
+        notificationId: Int?,
+        generation: Long,
+        atEpochMs: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (expectedStatuses.isEmpty()) return@withContext false
+        database.withTransaction {
+            if (dao.currentGeneration(userId) != generation) {
+                false
+            } else {
+                dao.transitionNotificationDelivery(
+                    userId = userId,
+                    deliveryId = deliveryId,
+                    expectedStatuses = expectedStatuses.toList(),
+                    status = status,
+                    notificationId = notificationId,
+                    now = atEpochMs,
+                ) == 1
+            }
+        }
+    }
+
+    override suspend fun recoverableNotifications(limit: Int): List<SmsNotificationDeliveryRecord> = io {
+        dao.recoverableNotifications(userId, limit).map { it.toDomain() }
     }
 
     override suspend fun notificationByMatchId(matchId: String): SmsNotificationDeliveryRecord? = io {
@@ -268,21 +364,28 @@ class SmsRoomStore(
 
     // -- pending proposals ------------------------------------------------------
 
-    override suspend fun insertPendingProposal(proposal: SmsPendingProposalRecord) = io {
-        dao.insertPendingProposal(
-            SmsPendingProposalEntity(
-                proposalId = proposal.proposalId,
-                userId = userId,
-                matchId = proposal.matchId,
-                ruleId = proposal.ruleId,
-                summary = proposal.summary,
-                itemsJson = proposal.itemsJson,
-                status = proposal.status,
-                createdAtEpochMs = proposal.createdAtEpochMs,
-                resolvedAtEpochMs = proposal.resolvedAtEpochMs,
-            ),
-        )
+    override suspend fun insertPendingProposal(proposal: SmsPendingProposalRecord) {
+        io { dao.insertPendingProposal(proposal.toEntity()) }
     }
+
+    override suspend fun insertPendingProposalFenced(
+        proposal: SmsPendingProposalRecord,
+        generation: Long,
+    ): Boolean = io {
+        dao.insertPendingProposalFenced(proposal.toEntity(), generation)
+    }
+
+    private fun SmsPendingProposalRecord.toEntity() = SmsPendingProposalEntity(
+        proposalId = proposalId,
+        userId = this@SmsRoomStore.userId,
+        matchId = matchId,
+        ruleId = ruleId,
+        summary = summary,
+        itemsJson = itemsJson,
+        status = status,
+        createdAtEpochMs = createdAtEpochMs,
+        resolvedAtEpochMs = resolvedAtEpochMs,
+    )
 
     override suspend fun pendingProposalById(proposalId: String): SmsPendingProposalRecord? = io {
         dao.proposalById(userId, proposalId)?.toDomain()
@@ -323,8 +426,13 @@ class SmsRoomStore(
     // -- purge ------------------------------------------------------------------
 
     override suspend fun purgeAllSmsData(): Int = database.withTransaction {
+        val now = System.currentTimeMillis()
+        // Fence queued/in-flight workers before deleting rows so they cannot
+        // recreate records after the purge.
+        dao.bumpPurgeGeneration(userId, now)
         var count = 0
         count += dao.deleteAllMessages(userId)
+        count += dao.deleteAllRules(userId)
         count += dao.deleteAllMatches(userId)
         count += dao.deleteAllProposals(userId)
         count += dao.deleteAllNotifications(userId)
@@ -418,8 +526,11 @@ class SmsRoomStore(
     )
 
     companion object {
-        /** Default raw-body retention (30 days) when no explicit policy is set. */
-        const val DEFAULT_RETENTION_MS: Long = 30L * 24 * 60 * 60 * 1000
+        /** Explicit raw-body retention: 7 days. Raw bodies are needed only for
+         * short-lived local processing/retry; sanitized matches and feedback
+         * have their own lifecycle and are NOT deleted by raw expiry. */
+        const val RAW_RETENTION_DAYS = 7
+        const val DEFAULT_RETENTION_MS: Long = RAW_RETENTION_DAYS * 24L * 60 * 60 * 1000
 
         const val STATUS_RECEIVED = "received"
         const val STATUS_QUEUED = "queued"

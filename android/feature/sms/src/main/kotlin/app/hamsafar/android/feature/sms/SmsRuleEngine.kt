@@ -1,7 +1,5 @@
 package app.hamsafar.android.feature.sms
 
-import java.util.UUID
-
 /**
  * On-device evaluation pipeline: one [SmsIngestRecord] against the active rule
  * set. All work happens locally; the raw body is used only for matching and is
@@ -29,6 +27,7 @@ class SmsRuleEngine(
         record: SmsIngestRecord,
         rules: List<SmsRuleRecord>,
         extraction: SmsExtraction,
+        ownerKey: String = "",
     ): Outcome {
         val now = clockMs()
         val evaluations = mutableListOf<SmsRuleEvaluation>()
@@ -88,7 +87,7 @@ class SmsRuleEngine(
 
             if (matched) {
                 matches += SmsMatchRecord(
-                    matchId = UUID.randomUUID().toString(),
+                    matchId = SmsIdentity.matchId(ownerKey, record.id, rule.ruleId),
                     ruleId = rule.ruleId,
                     recordId = record.id,
                     senderLabel = SmsSenderResolver.masked(record.senderAddress),

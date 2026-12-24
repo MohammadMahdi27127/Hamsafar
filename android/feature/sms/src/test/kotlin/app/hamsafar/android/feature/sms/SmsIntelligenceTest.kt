@@ -3,6 +3,7 @@ package app.hamsafar.android.feature.sms
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -210,6 +211,66 @@ class SmsIntelligenceTest {
         assertEquals(3_601_000L, engine.quietHoursRemainingMs(schedule, noon))
         assertFalse(engine.isWithinQuietHours(schedule, noon + 2 * 60 * 60 * 1000))
         assertEquals(0L, engine.quietHoursRemainingMs(schedule, noon + 2 * 60 * 60 * 1000))
+    }
+
+    @Test
+    fun deterministicIdentitySeparatesOwnersRecordsAndRules() {
+        val matchA = SmsIdentity.matchId("account:a", "rec-1", "rule-1")
+        assertEquals(matchA, SmsIdentity.matchId("account:a", "rec-1", "rule-1"))
+        assertNotEquals(matchA, SmsIdentity.matchId("account:b", "rec-1", "rule-1"))
+        assertNotEquals(matchA, SmsIdentity.matchId("account:a", "rec-2", "rule-1"))
+        assertNotEquals(matchA, SmsIdentity.matchId("account:a", "rec-1", "rule-2"))
+        assertEquals(64, matchA.length)
+
+        val deliveryA = SmsIdentity.notificationDeliveryId("account:a", matchA)
+        assertEquals(deliveryA, SmsIdentity.notificationDeliveryId("account:a", matchA))
+        assertNotEquals(deliveryA, SmsIdentity.notificationDeliveryId("account:b", matchA))
+
+        val notificationId = SmsIdentity.notificationId(matchA)
+        assertTrue(notificationId > 0)
+        assertEquals(notificationId, SmsIdentity.notificationId(matchA))
+        assertNotEquals(
+            SmsIdentity.notificationId("0".repeat(64)),
+            SmsIdentity.notificationId("1".repeat(64)),
+        )
+        assertTrue(SmsIdentity.ownerTag("account:a").startsWith("sms-owner-"))
+        assertFalse(SmsIdentity.ownerTag("account:a").contains("account"))
+    }
+
+    @Test
+    fun engineProducesReplayStableMatchIdsPerOwner() {
+        val body = "Snap discount 20% off code SAVE20"
+        val rule = SmsRuleRecord(
+            ruleId = "rule-1",
+            name = "Snap deals",
+            status = SmsRuleStatus.active.name,
+            specJson = SmsRuleCodec.encode(spec()),
+            version = 1,
+            createdInstruction = null,
+            approvedAtEpochMs = null,
+            createdAtEpochMs = 0L,
+            updatedAtEpochMs = 0L,
+        )
+        val engine = SmsRuleEngine(clockMs = { 1_700_000_000_000L })
+        val extraction = SmsExtractor.extract(body)
+
+        val first = engine.evaluateAll(record(body), listOf(rule), extraction, "account:a")
+        val replay = engine.evaluateAll(record(body), listOf(rule), extraction, "account:a")
+        val otherOwner = engine.evaluateAll(record(body), listOf(rule), extraction, "account:b")
+        val otherMessage = engine.evaluateAll(
+            record(body).copy(id = "rec-2", fingerprint = "fp-2"),
+            listOf(rule),
+            extraction,
+            "account:a",
+        )
+
+        assertEquals(first.matches.single().matchId, replay.matches.single().matchId)
+        assertEquals(
+            first.matches.single().matchId,
+            SmsIdentity.matchId("account:a", "rec-1", "rule-1"),
+        )
+        assertNotEquals(first.matches.single().matchId, otherOwner.matches.single().matchId)
+        assertNotEquals(first.matches.single().matchId, otherMessage.matches.single().matchId)
     }
 
     @Test

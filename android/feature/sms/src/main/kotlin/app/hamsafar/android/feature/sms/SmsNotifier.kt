@@ -33,6 +33,9 @@ class SmsNotifier(private val context: Context) {
         const val CHANNEL_PROPOSAL_APPROVAL = "proposal_approval"
     }
 
+    /** True only when the OS currently permits this app to post notifications. */
+    fun areNotificationsEnabled(): Boolean = notificationManager?.areNotificationsEnabled() == true
+
     /** Create all notification channels (idempotent). */
     fun ensureChannels() {
         val nm = notificationManager ?: return
@@ -60,7 +63,7 @@ class SmsNotifier(private val context: Context) {
         val nm = notificationManager ?: return null
         if (!nm.areNotificationsEnabled()) return null
 
-        val notificationId = stableNotificationId(match.matchId)
+        val notificationId = SmsIdentity.notificationId(match.matchId)
         
         // Main tap intent - open Dashboard
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
@@ -113,6 +116,17 @@ class SmsNotifier(private val context: Context) {
         notificationManager?.cancel(notificationId)
     }
 
-    private fun stableNotificationId(matchId: String): Int =
-        (matchId.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
+    /** Remove only SMS-monitoring notifications (e.g. on account switch/logout/purge). */
+    fun dismissAllSmsNotifications() {
+        val nm = notificationManager ?: return
+        val channels = setOf(
+            CHANNEL_DEFAULT,
+            CHANNEL_IMPORTANT,
+            CHANNEL_PLANNER_REMINDERS,
+            CHANNEL_PROPOSAL_APPROVAL,
+        )
+        nm.activeNotifications.orEmpty()
+            .filter { it.notification.channelId in channels }
+            .forEach { nm.cancel(it.id) }
+    }
 }

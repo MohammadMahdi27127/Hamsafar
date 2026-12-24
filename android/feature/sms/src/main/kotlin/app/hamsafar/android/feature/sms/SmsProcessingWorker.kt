@@ -4,27 +4,18 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
 /**
  * Durable, process-death-safe processing of one SMS ingestion record against the
  * active rule set. Runs entirely on-device.
  *
- * Lifecycle:
- *  1. Load the ingest record; no-op if already processed/skipped (idempotent).
- *  2. Sensitive filter (OTP / auth) runs BEFORE extraction — such messages are
- *     marked skipped and never evaluated, extracted, or notified.
- *  3. Load active rules; if none, mark processed.
- *  4. Deterministic local extraction ([SmsExtractor]).
- *  5. Rule evaluation ([SmsRuleEngine]) → executions + sanitized matches.
- *  6. Post-processing: persist matches, post deduped privacy-aware notifications
- *     (respecting quiet hours) and create pending Planner proposals. Raw bodies
- *     are never copied into any of these records.
- *  7. Mark processed and purge expired raw bodies per retention policy.
+ * Identity is deterministic: execution, match, notification-delivery and
+ * pending-proposal ids are derived from the opaque ingest record id + rule id
+ * (namespaced by owner), so retries/process death cannot create duplicate
+ * logical records. All writes are fenced by the account purge generation.
  *
- * Security invariants: no raw SMS body leaves this worker; no network call is
- * made here; notification dedup is enforced by the persistent store.
+ * The raw body never leaves this worker; no network call is made here.
  */
 class SmsProcessingWorker(
     appContext: Context,
@@ -34,33 +25,42 @@ class SmsProcessingWorker(
 
     override suspend fun doWork(): Result {
         val recordId = inputData.getString(SmsScheduler.KEY_RECORD_ID) ?: return Result.failure()
-        val store = dependencies.store()
+        val inputOwner = inputData.getString(SmsScheduler.KEY_OWNER_KEY)
+        val currentOwner = dependencies.currentOwnerKey()
+        if (inputOwner != null && inputOwner != currentOwner) return Result.success()
+        val ownerKey = inputOwner ?: currentOwner
+        val store = dependencies.storeFor(ownerKey)
 
         return try {
-            process(recordId, store)
+            process(recordId, store, ownerKey)
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "SMS processing failed (record=$recordId, attempt=${runAttemptCount + 1})", e)
-            runCatching {
-                if (runAttemptCount + 1 < MAX_ATTEMPTS) {
-                    store.markRetryPending(recordId, "processing_error")
-                } else {
-                    store.markFailed(recordId, "processing_error")
+            if (isOwnerActive(ownerKey)) {
+                runCatching {
+                    if (runAttemptCount + 1 < MAX_ATTEMPTS) {
+                        store.markRetryPending(recordId, "processing_error")
+                    } else {
+                        store.markFailed(recordId, "processing_error")
+                    }
                 }
             }
             if (runAttemptCount + 1 < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
     }
 
-    private suspend fun process(recordId: String, store: SmsLocalStore) {
+    private suspend fun process(recordId: String, store: SmsLocalStore, ownerKey: String) {
+        if (!isOwnerActive(ownerKey)) return
+        val generation = store.currentGeneration()
         val startedAt = dependencies.clockMs()
         val record = store.recordById(recordId) ?: return
 
         // Atomic CAS claim: only one worker may transition a pending record to
         // PROCESSING; duplicate WorkManager runs exit without side effects.
         if (!store.claimProcessing(recordId, MAX_ATTEMPTS)) return
+        if (!isStillCurrent(store, generation, ownerKey)) return
 
         // 1. Sensitive pre-filter — before any extraction or derived storage.
         if (SmsSensitiveFilter.isSensitiveAuto(record.body)) {
@@ -75,19 +75,18 @@ class SmsProcessingWorker(
             return
         }
 
-        // 3. Deterministic local extraction.
+        // 3. Deterministic local extraction + evaluation.
         val extraction = SmsExtractor.extract(record.body)
-
-        // 4. Evaluate every rule.
         val engine = SmsRuleEngine(dependencies.clockMs)
-        val outcome = engine.evaluateAll(record, rules, extraction)
+        val outcome = engine.evaluateAll(record, rules, extraction, ownerKey)
         val now = dependencies.clockMs()
 
-        // 5. Persist sanitized executions.
+        // 4. Persist sanitized executions with deterministic ids.
         for (evaluation in outcome.evaluations) {
-            store.insertExecution(
+            if (!isStillCurrent(store, generation, ownerKey)) return
+            store.insertExecutionFenced(
                 SmsRuleExecutionRecord(
-                    id = UUID.randomUUID().toString(),
+                    id = SmsIdentity.executionId(ownerKey, record.id, evaluation.ruleId),
                     ruleId = evaluation.ruleId,
                     recordId = record.id,
                     startedAtEpochMs = startedAt,
@@ -102,106 +101,66 @@ class SmsProcessingWorker(
                     errorCode = evaluation.skipReason,
                     detailJson = "{\"matchedConditions\":${evaluation.matchedConditions.size}}",
                 ),
+                generation,
             )
         }
 
-        // 6. Persist matches + notifications + proposals.
-        val notifier = dependencies.notifier(applicationContext)
-        notifier.ensureChannels()
-
+        // 5. Persist deterministic matches, durable notification records and
+        //    pending proposals. Actual notification posting is performed only
+        //    by SmsNotificationDeliveryWorker via an atomic claim.
         for (match in outcome.matches) {
-            store.insertMatch(match)
+            if (!isStillCurrent(store, generation, ownerKey)) return
+            store.insertMatchFenced(match, generation)
 
             val spec = SmsRuleCodec.decodeOrNull(store.ruleById(match.ruleId)?.specJson)
-            val existingDelivery = store.notificationByMatchId(match.matchId)
-            if (existingDelivery?.status != SmsRoomStore.NOTIFY_DELIVERED &&
-                existingDelivery?.status != SmsRoomStore.NOTIFY_CANCELLED
-            ) {
-                val notifyAction = spec?.actions?.filterIsInstance<SmsAction.NotifyUser>()?.firstOrNull()
-                val channelId = notifyAction?.channelId?.takeIf { it.isNotBlank() }
-                    ?: if (notifyAction?.importance == "high") SmsNotifier.CHANNEL_IMPORTANT
-                    else SmsNotifier.CHANNEL_DEFAULT
-                val deliveryId = existingDelivery?.id ?: UUID.randomUUID().toString()
-
-                if (engine.isWithinQuietHours(spec?.schedule, now)) {
-                    if (existingDelivery == null) {
-                        store.insertNotificationDelivery(
-                            SmsNotificationDeliveryRecord(
-                                id = deliveryId,
-                                matchId = match.matchId,
-                                notificationId = 0,
-                                channelId = channelId,
-                                status = SmsRoomStore.NOTIFY_SUPPRESSED,
-                                postedAtEpochMs = now,
-                                updatedAtEpochMs = now,
-                            ),
-                        )
-                    } else {
-                        store.updateNotificationDelivery(
-                            deliveryId,
-                            SmsRoomStore.NOTIFY_SUPPRESSED,
-                            existingDelivery.notificationId,
-                            now,
-                        )
-                    }
-                    // Durable deferred delivery at the end of quiet hours.
-                    SmsScheduler.enqueueNotificationDelivery(
-                        applicationContext,
-                        match.matchId,
-                        engine.quietHoursRemainingMs(spec?.schedule, now),
+            val notifyAction = spec?.actions?.filterIsInstance<SmsAction.NotifyUser>()?.firstOrNull()
+            if (spec != null && notifyAction != null) {
+                var delivery = store.notificationByMatchId(match.matchId)
+                if (delivery == null) {
+                    val channelId = notifyAction.channelId.takeIf { it.isNotBlank() }
+                        ?: SmsNotifier.CHANNEL_DEFAULT
+                    val inQuietHours = engine.isWithinQuietHours(spec.schedule, now)
+                    store.insertNotificationDeliveryFenced(
+                        SmsNotificationDeliveryRecord(
+                            id = SmsIdentity.notificationDeliveryId(ownerKey, match.matchId),
+                            matchId = match.matchId,
+                            notificationId = 0,
+                            channelId = channelId,
+                            status = if (inQuietHours) SmsRoomStore.NOTIFY_SUPPRESSED
+                            else SmsRoomStore.NOTIFY_PENDING,
+                            postedAtEpochMs = now,
+                            updatedAtEpochMs = now,
+                        ),
+                        generation,
                     )
-                } else {
-                    if (existingDelivery == null) {
-                        store.insertNotificationDelivery(
-                            SmsNotificationDeliveryRecord(
-                                id = deliveryId,
-                                matchId = match.matchId,
-                                notificationId = 0,
-                                channelId = channelId,
-                                status = SmsRoomStore.NOTIFY_CLAIMED,
-                                postedAtEpochMs = now,
-                                updatedAtEpochMs = now,
-                            ),
-                        )
-                    } else {
-                        store.updateNotificationDelivery(
-                            deliveryId,
-                            SmsRoomStore.NOTIFY_CLAIMED,
-                            existingDelivery.notificationId,
-                            now,
-                        )
-                    }
-                    val notificationId = notifier.notifyMatch(match, channelId)
-                    if (notificationId != null) {
-                        store.updateNotificationDelivery(
-                            deliveryId,
-                            SmsRoomStore.NOTIFY_DELIVERED,
-                            notificationId,
-                            dependencies.clockMs(),
-                        )
-                    } else {
-                        // Notification permission/channel may be temporarily
-                        // unavailable; keep a durable retry instead of losing it.
-                        store.updateNotificationDelivery(
-                            deliveryId,
-                            SmsRoomStore.NOTIFY_RETRY_PENDING,
-                            0,
-                            dependencies.clockMs(),
-                        )
+                    delivery = store.notificationByMatchId(match.matchId)
+                }
+
+                if (delivery != null && isStillCurrent(store, generation, ownerKey)) {
+                    if (delivery.status == SmsRoomStore.NOTIFY_PENDING ||
+                        delivery.status == SmsRoomStore.NOTIFY_RETRY_PENDING ||
+                        delivery.status == SmsRoomStore.NOTIFY_SUPPRESSED
+                    ) {
+                        val delay = if (delivery.status == SmsRoomStore.NOTIFY_SUPPRESSED) {
+                            engine.quietHoursRemainingMs(spec.schedule, now)
+                        } else {
+                            0L
+                        }
                         SmsScheduler.enqueueNotificationDelivery(
                             applicationContext,
                             match.matchId,
-                            15_000L,
+                            ownerKey,
+                            delay,
                         )
                     }
                 }
             }
 
             val proposalAction = spec?.actions?.filterIsInstance<SmsAction.CreatePlannerProposal>()?.firstOrNull()
-            if (proposalAction != null) {
-                store.insertPendingProposal(
+            if (proposalAction != null && isStillCurrent(store, generation, ownerKey)) {
+                store.insertPendingProposalFenced(
                     SmsPendingProposalRecord(
-                        proposalId = UUID.randomUUID().toString(),
+                        proposalId = SmsIdentity.proposalId(ownerKey, match.matchId, match.ruleId),
                         matchId = match.matchId,
                         ruleId = match.ruleId,
                         summary = proposalAction.proposalSummary,
@@ -210,14 +169,28 @@ class SmsProcessingWorker(
                         createdAtEpochMs = now,
                         resolvedAtEpochMs = null,
                     ),
+                    generation,
                 )
             }
         }
 
-        // 7. Finish + retention.
-        store.markProcessed(recordId, dependencies.clockMs())
-        runCatching { store.purgeExpiredRaw(SmsRoomStore.DEFAULT_RETENTION_MS, dependencies.clockMs()) }
+        // 6. Finish + raw retention (sanitized history is never purged here).
+        if (isStillCurrent(store, generation, ownerKey)) {
+            store.markProcessed(recordId, dependencies.clockMs())
+            runCatching {
+                store.purgeExpiredRaw(SmsRoomStore.DEFAULT_RETENTION_MS, dependencies.clockMs())
+            }
+        }
     }
+
+    private fun isOwnerActive(ownerKey: String): Boolean =
+        dependencies.currentOwnerKey() == ownerKey
+
+    private suspend fun isStillCurrent(
+        store: SmsLocalStore,
+        generation: Long,
+        ownerKey: String,
+    ): Boolean = isOwnerActive(ownerKey) && store.currentGeneration() == generation
 
     private companion object {
         const val TAG = "SmsProcessingWorker"

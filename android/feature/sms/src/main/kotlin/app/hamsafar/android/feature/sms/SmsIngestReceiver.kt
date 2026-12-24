@@ -36,11 +36,14 @@ class SmsIngestReceiver : BroadcastReceiver() {
         val messages = extractMessages(intent)
         if (messages.isEmpty()) return
         val dependencies = SmsRuntime.dependencies ?: return
+        val ownerKey = dependencies.currentOwnerKey()
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
+                if (dependencies.currentOwnerKey() != ownerKey) return@launch
+                val store = dependencies.storeFor(ownerKey)
                 val sender = messages.firstOrNull()?.originatingAddress ?: "unknown"
                 val body = messages.joinToString("") { it.messageBody ?: "" }
                 val receivedAt = messages.firstOrNull()?.timestampMillis ?: System.currentTimeMillis()
@@ -51,7 +54,8 @@ class SmsIngestReceiver : BroadcastReceiver() {
                     // only opaque skip metadata (no sender, body or body-derived
                     // fingerprint) so the skip reason remains explainable.
                     val skipId = UUID.randomUUID().toString()
-                    dependencies.store().insertIngestRecord(
+                    if (dependencies.currentOwnerKey() != ownerKey) return@launch
+                    store.insertIngestRecord(
                         SmsIngestRecord(
                             id = skipId,
                             fingerprint = skipId,
@@ -88,9 +92,10 @@ class SmsIngestReceiver : BroadcastReceiver() {
                 )
 
                 // Persist durable work only for eligible messages (fingerprint-deduped).
-                val inserted = dependencies.store().insertIngestRecord(record)
+                if (dependencies.currentOwnerKey() != ownerKey) return@launch
+                val inserted = store.insertIngestRecord(record)
                 if (inserted) {
-                    SmsScheduler.enqueueProcessing(appContext, record.id)
+                    SmsScheduler.enqueueProcessing(appContext, record.id, ownerKey)
                 }
             } finally {
                 pendingResult.finish()

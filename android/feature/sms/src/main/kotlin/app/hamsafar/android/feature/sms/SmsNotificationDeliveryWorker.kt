@@ -8,10 +8,12 @@ import kotlinx.coroutines.CancellationException
 /**
  * Durable notification delivery worker.
  *
- * Driven by persistent match/delivery/rule records, so process death or
- * retries cannot lose a notification or create a duplicate after delivery.
- * Quiet-hours matches remain SUPPRESSED and are rescheduled for the end of
- * the window instead of being discarded. No raw SMS body is ever posted.
+ * Claims are atomic compare-and-set transitions in Room; a second worker for
+ * the same delivery exits without side effects. Terminal states
+ * (DELIVERED/CANCELLED/FAILED) are never reposted. Permission denial preserves
+ * the delivery as RETRY_PENDING for recovery after the user grants permission.
+ * Android delivery is at-least-once with a stable notification id, never
+ * presented as exactly-once OS delivery.
  */
 class SmsNotificationDeliveryWorker(
     appContext: Context,
@@ -21,101 +23,203 @@ class SmsNotificationDeliveryWorker(
 
     override suspend fun doWork(): Result {
         val matchId = inputData.getString(SmsScheduler.KEY_MATCH_ID) ?: return Result.failure()
-        val store = dependencies.store()
+        val inputOwner = inputData.getString(SmsScheduler.KEY_OWNER_KEY)
+        val currentOwner = dependencies.currentOwnerKey()
+        if (inputOwner != null && inputOwner != currentOwner) return Result.success()
+        val ownerKey = inputOwner ?: currentOwner
+        val store = dependencies.storeFor(ownerKey)
+
         return try {
-            deliver(matchId, store)
+            deliver(matchId, store, ownerKey)
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            if (!isOwnerActive(ownerKey)) return Result.success()
             val delivery = runCatching { store.notificationByMatchId(matchId) }.getOrNull()
-            if (runAttemptCount + 1 < MAX_ATTEMPTS && delivery != null) {
+                ?: return Result.success()
+            val generation = runCatching { store.currentGeneration() }.getOrNull() ?: return Result.success()
+            val now = dependencies.clockMs()
+            val retryAllowed = runAttemptCount + 1 < MAX_ATTEMPTS
+            if (isPermissionBlocked()) {
                 runCatching {
-                    store.updateNotificationDelivery(
+                    store.transitionNotificationDelivery(
                         delivery.id,
+                        setOf(
+                            SmsRoomStore.NOTIFY_CLAIMED,
+                            SmsRoomStore.NOTIFY_RETRY_PENDING,
+                            SmsRoomStore.NOTIFY_PENDING,
+                            SmsRoomStore.NOTIFY_SUPPRESSED,
+                        ),
                         SmsRoomStore.NOTIFY_RETRY_PENDING,
-                        delivery.notificationId,
-                        dependencies.clockMs(),
+                        null,
+                        generation,
+                        now,
                     )
                 }
-                Result.retry()
-            } else {
-                if (delivery != null) {
-                    runCatching {
-                        store.updateNotificationDelivery(
-                            delivery.id,
-                            SmsRoomStore.NOTIFY_FAILED,
-                            delivery.notificationId,
-                            dependencies.clockMs(),
-                        )
-                    }
-                }
-                Result.failure()
+                return Result.success()
             }
+            val updated = runCatching {
+                store.transitionNotificationDelivery(
+                    delivery.id,
+                    setOf(
+                        SmsRoomStore.NOTIFY_CLAIMED,
+                        SmsRoomStore.NOTIFY_RETRY_PENDING,
+                        SmsRoomStore.NOTIFY_PENDING,
+                        SmsRoomStore.NOTIFY_SUPPRESSED,
+                    ),
+                    if (retryAllowed) SmsRoomStore.NOTIFY_RETRY_PENDING else SmsRoomStore.NOTIFY_FAILED,
+                    null,
+                    generation,
+                    now,
+                )
+            }.getOrDefault(false)
+            if (retryAllowed && updated) Result.retry() else Result.failure()
         }
     }
 
-    private suspend fun deliver(matchId: String, store: SmsLocalStore) {
+    private suspend fun deliver(matchId: String, store: SmsLocalStore, ownerKey: String) {
+        if (!isOwnerActive(ownerKey)) return
+        val generation = store.currentGeneration()
         val match = store.matchById(matchId) ?: return
-        val delivery = store.notificationByMatchId(matchId) ?: return
-        if (delivery.status == SmsRoomStore.NOTIFY_DELIVERED ||
-            delivery.status == SmsRoomStore.NOTIFY_CANCELLED
+        val initial = store.notificationByMatchId(matchId) ?: return
+        if (initial.status == SmsRoomStore.NOTIFY_DELIVERED ||
+            initial.status == SmsRoomStore.NOTIFY_CANCELLED ||
+            initial.status == SmsRoomStore.NOTIFY_FAILED
         ) {
             return
         }
-        val spec = SmsRuleCodec.decodeOrNull(store.ruleById(match.ruleId)?.specJson)
+
         val now = dependencies.clockMs()
+        val claimed = store.claimNotificationDelivery(
+            deliveryId = initial.id,
+            generation = generation,
+            staleBeforeEpochMs = now - STALE_CLAIM_MS,
+            nowEpochMs = now,
+        )
+        if (!claimed) return // another worker owns it or it became terminal
+
+        val delivery = store.notificationByMatchId(matchId) ?: return
+        if (!isOwnerActive(ownerKey) || store.currentGeneration() != generation) {
+            runCatching {
+                store.transitionNotificationDelivery(
+                    delivery.id,
+                    setOf(SmsRoomStore.NOTIFY_CLAIMED),
+                    SmsRoomStore.NOTIFY_RETRY_PENDING,
+                    null,
+                    generation,
+                    dependencies.clockMs(),
+                )
+            }
+            return
+        }
+
+        val spec = SmsRuleCodec.decodeOrNull(store.ruleById(match.ruleId)?.specJson)
         val engine = SmsRuleEngine(dependencies.clockMs)
         if (engine.isWithinQuietHours(spec?.schedule, now)) {
-            store.updateNotificationDelivery(
+            store.transitionNotificationDelivery(
                 delivery.id,
+                setOf(SmsRoomStore.NOTIFY_CLAIMED),
                 SmsRoomStore.NOTIFY_SUPPRESSED,
-                delivery.notificationId,
+                null,
+                generation,
                 now,
             )
-            SmsScheduler.enqueueNotificationDelivery(
-                applicationContext,
-                matchId,
-                engine.quietHoursRemainingMs(spec?.schedule, now),
-                replaceExisting = false,
+            if (isOwnerActive(ownerKey) && store.currentGeneration() == generation) {
+                SmsScheduler.enqueueNotificationDelivery(
+                    applicationContext,
+                    matchId,
+                    ownerKey,
+                    engine.quietHoursRemainingMs(spec?.schedule, now),
+                )
+            }
+            return
+        }
+
+        val notifier = dependencies.notifier(applicationContext)
+        if (isPermissionBlocked(notifier)) {
+            // Preserve the match/delivery for recovery when permission is
+            // granted later; do not exhaust retries into FAILED.
+            store.transitionNotificationDelivery(
+                delivery.id,
+                setOf(SmsRoomStore.NOTIFY_CLAIMED),
+                SmsDeliveryPolicy.statusWhenPermissionBlocked(),
+                null,
+                generation,
+                now,
             )
             return
         }
 
-        store.updateNotificationDelivery(
-            delivery.id,
-            SmsRoomStore.NOTIFY_CLAIMED,
-            delivery.notificationId,
-            now,
-        )
-        val notifier = dependencies.notifier(applicationContext)
         notifier.ensureChannels()
         val notificationId = notifier.notifyMatch(match, delivery.channelId)
         if (notificationId != null) {
-            store.updateNotificationDelivery(
+            if (!isOwnerActive(ownerKey) || store.currentGeneration() != generation) {
+                // The account switched or data was purged while posting.
+                notifier.dismiss(notificationId)
+                runCatching {
+                    store.transitionNotificationDelivery(
+                        delivery.id,
+                        setOf(SmsRoomStore.NOTIFY_CLAIMED),
+                        SmsRoomStore.NOTIFY_RETRY_PENDING,
+                        null,
+                        generation,
+                        dependencies.clockMs(),
+                    )
+                }
+                return
+            }
+            val completed = store.transitionNotificationDelivery(
                 delivery.id,
+                setOf(SmsRoomStore.NOTIFY_CLAIMED),
                 SmsRoomStore.NOTIFY_DELIVERED,
                 notificationId,
+                generation,
                 dependencies.clockMs(),
             )
+            if (!completed) {
+                val latest = store.notificationByMatchId(matchId)
+                if (latest?.status == SmsRoomStore.NOTIFY_CANCELLED) {
+                    notifier.dismiss(SmsIdentity.notificationId(matchId))
+                }
+            }
             return
         }
-        store.updateNotificationDelivery(
+
+        val nextStatus = SmsDeliveryPolicy.statusAfterTransientFailure(
+            attemptCount = runAttemptCount,
+            maxAttempts = MAX_ATTEMPTS,
+        )
+        val retryAllowed = nextStatus != SmsRoomStore.NOTIFY_FAILED
+        store.transitionNotificationDelivery(
             delivery.id,
-            if (runAttemptCount + 1 < MAX_ATTEMPTS) {
-                SmsRoomStore.NOTIFY_RETRY_PENDING
-            } else {
-                SmsRoomStore.NOTIFY_FAILED
-            },
-            delivery.notificationId,
+            setOf(SmsRoomStore.NOTIFY_CLAIMED),
+            nextStatus,
+            null,
+            generation,
             dependencies.clockMs(),
         )
-        if (runAttemptCount + 1 < MAX_ATTEMPTS) {
+        if (retryAllowed) {
             throw IllegalStateException("notification delivery unavailable; retry scheduled")
         }
     }
 
-    private companion object {
-        const val MAX_ATTEMPTS = 3
+    private fun isOwnerActive(ownerKey: String): Boolean =
+        dependencies.currentOwnerKey() == ownerKey
+
+    private fun isPermissionBlocked(): Boolean {
+        if (!SmsPermissions.hasNotificationsPermission(applicationContext)) return true
+        return !dependencies.notifier(applicationContext).areNotificationsEnabled()
+    }
+
+    private fun isPermissionBlocked(notifier: SmsNotifier): Boolean =
+        SmsDeliveryPolicy.isPermissionBlocked(
+            hasNotificationPermission = SmsPermissions.hasNotificationsPermission(applicationContext),
+            notificationsEnabled = notifier.areNotificationsEnabled(),
+        )
+
+    companion object {
+        const val STALE_CLAIM_MS = 10 * 60 * 1000L
+        private const val MAX_ATTEMPTS = SmsDeliveryPolicy.DEFAULT_MAX_ATTEMPTS
     }
 }

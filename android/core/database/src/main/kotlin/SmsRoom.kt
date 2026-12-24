@@ -7,6 +7,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -43,7 +44,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     tableName = "sms_messages",
     indices = [
         Index(value = ["userId", "receivedAtEpochMs"]),
-        Index(value = ["fingerprint"], unique = true),
+        Index(value = ["userId", "fingerprint"], unique = true),
     ]
 )
 data class SmsMessageEntity(
@@ -83,7 +84,10 @@ data class SmsRuleEntity(
 /** One rule-against-message evaluation execution (sanitized). */
 @Entity(
     tableName = "sms_rule_executions",
-    indices = [Index(value = ["userId", "startedAtEpochMs"])]
+    indices = [
+        Index(value = ["userId", "startedAtEpochMs"]),
+        Index(value = ["userId", "ruleId", "recordId"], unique = true),
+    ]
 )
 data class SmsRuleExecutionEntity(
     @PrimaryKey val id: String,
@@ -101,7 +105,10 @@ data class SmsRuleExecutionEntity(
 /** Message that matched an active rule (sanitized extraction, no raw body). */
 @Entity(
     tableName = "sms_matches",
-    indices = [Index(value = ["userId", "matchedAtEpochMs"])]
+    indices = [
+        Index(value = ["userId", "matchedAtEpochMs"]),
+        Index(value = ["userId", "ruleId", "recordId"], unique = true),
+    ]
 )
 data class SmsMatchEntity(
     @PrimaryKey val matchId: String,
@@ -120,7 +127,7 @@ data class SmsMatchEntity(
 /** Persistent notification-delivery dedup tracking. */
 @Entity(
     tableName = "sms_notification_deliveries",
-    indices = [Index(value = ["userId", "matchId"])]
+    indices = [Index(value = ["userId", "matchId"], unique = true)]
 )
 data class SmsNotificationDeliveryEntity(
     @PrimaryKey val id: String,
@@ -163,6 +170,19 @@ data class SmsFeedbackEntity(
     val feedbackType: String, // useful | not_relevant | wrong_sender | wrong_classification | threshold_correction
     val feedbackNote: String?,
     val createdAtEpochMs: Long
+)
+
+/**
+ * Per-account SMS purge generation. Incremented transactionally when an
+ * account's SMS data is purged; workers capture the generation at start and
+ * fenced writes are ignored once it changes, so stale queued work cannot
+ * recreate deleted records.
+ */
+@Entity(tableName = "sms_account_state")
+data class SmsAccountStateEntity(
+    @PrimaryKey val userId: String,
+    val purgeGeneration: Long,
+    val updatedAtEpochMs: Long,
 )
 
 /**
@@ -229,7 +249,10 @@ interface SmsDao {
     )
     fun updateMessageBody(userId: String, id: String, body: String, partsReceived: Int, now: Long)
 
-    @Query("DELETE FROM sms_messages WHERE userId = :userId AND receivedAtEpochMs < :cutoffEpochMs")
+    @Query(
+        "DELETE FROM sms_messages WHERE userId = :userId AND receivedAtEpochMs < :cutoffEpochMs " +
+            "AND processingStatus IN ('processed', 'skipped', 'skipped_sensitive', 'failed')",
+    )
     fun deleteMessagesOlderThan(userId: String, cutoffEpochMs: Long): Int
 
     @Query("DELETE FROM sms_messages WHERE userId = :userId")
@@ -263,8 +286,14 @@ interface SmsDao {
 
     // -- executions ---------------------------------------------------------
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    fun insertExecution(exec: SmsRuleExecutionEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertExecution(exec: SmsRuleExecutionEntity): Long
+
+    @Transaction
+    fun insertExecutionFenced(exec: SmsRuleExecutionEntity, generation: Long): Boolean {
+        if (currentGeneration(exec.userId) != generation) return false
+        return insertExecution(exec) != -1L
+    }
 
     @Query("SELECT * FROM sms_rule_executions WHERE userId = :userId AND ruleId = :ruleId ORDER BY startedAtEpochMs DESC LIMIT :limit")
     fun executionsForRule(userId: String, ruleId: String, limit: Int): List<SmsRuleExecutionEntity>
@@ -274,8 +303,14 @@ interface SmsDao {
 
     // -- matches ------------------------------------------------------------
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    fun insertMatch(match: SmsMatchEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertMatch(match: SmsMatchEntity): Long
+
+    @Transaction
+    fun insertMatchFenced(match: SmsMatchEntity, generation: Long): Boolean {
+        if (currentGeneration(match.userId) != generation) return false
+        return insertMatch(match) != -1L
+    }
 
     @Query("SELECT * FROM sms_matches WHERE userId = :userId AND matchId = :matchId LIMIT 1")
     fun matchById(userId: String, matchId: String): SmsMatchEntity?
@@ -294,8 +329,14 @@ interface SmsDao {
 
     // -- notification deliveries --------------------------------------------
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    fun insertNotificationDelivery(delivery: SmsNotificationDeliveryEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertNotificationDelivery(delivery: SmsNotificationDeliveryEntity): Long
+
+    @Transaction
+    fun insertNotificationDeliveryFenced(delivery: SmsNotificationDeliveryEntity, generation: Long): Boolean {
+        if (currentGeneration(delivery.userId) != generation) return false
+        return insertNotificationDelivery(delivery) != -1L
+    }
 
     @Query("SELECT * FROM sms_notification_deliveries WHERE userId = :userId AND matchId = :matchId LIMIT 1")
     fun notificationByMatchId(userId: String, matchId: String): SmsNotificationDeliveryEntity?
@@ -318,13 +359,45 @@ interface SmsDao {
         now: Long,
     )
 
+    @Query(SMS_CLAIM_NOTIFICATION_DELIVERY_SQL)
+    fun claimNotificationDelivery(
+        userId: String,
+        deliveryId: String,
+        claimedStatus: String,
+        now: Long,
+        staleBefore: Long,
+    ): Int
+
+    @Query(SMS_TRANSITION_NOTIFICATION_DELIVERY_SQL)
+    fun transitionNotificationDelivery(
+        userId: String,
+        deliveryId: String,
+        expectedStatuses: List<String>,
+        status: String,
+        notificationId: Int?,
+        now: Long,
+    ): Int
+
+    @Query(
+        "SELECT * FROM sms_notification_deliveries WHERE userId = :userId " +
+            "AND status IN ('pending', 'retry_pending', 'suppressed', 'claimed') " +
+            "ORDER BY postedAtEpochMs ASC LIMIT :limit"
+    )
+    fun recoverableNotifications(userId: String, limit: Int): List<SmsNotificationDeliveryEntity>
+
     @Query("SELECT COUNT(*) FROM sms_notification_deliveries WHERE userId = :userId")
     fun countNotifications(userId: String): Int
 
     // -- pending proposals --------------------------------------------------
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    fun insertPendingProposal(proposal: SmsPendingProposalEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertPendingProposal(proposal: SmsPendingProposalEntity): Long
+
+    @Transaction
+    fun insertPendingProposalFenced(proposal: SmsPendingProposalEntity, generation: Long): Boolean {
+        if (currentGeneration(proposal.userId) != generation) return false
+        return insertPendingProposal(proposal) != -1L
+    }
 
     @Query("SELECT * FROM sms_pending_proposals WHERE userId = :userId AND proposalId = :proposalId LIMIT 1")
     fun proposalById(userId: String, proposalId: String): SmsPendingProposalEntity?
@@ -363,7 +436,73 @@ interface SmsDao {
 
     @Query("DELETE FROM sms_rule_executions WHERE userId = :userId")
     fun deleteAllExecutions(userId: String): Int
+
+    @Query("DELETE FROM sms_rules WHERE userId = :userId")
+    fun deleteAllRules(userId: String): Int
+
+    // -- per-account purge generation + pre-auth reconciliation -------------
+
+    @Query("SELECT purgeGeneration FROM sms_account_state WHERE userId = :userId LIMIT 1")
+    fun purgeGeneration(userId: String): Long?
+
+    fun currentGeneration(userId: String): Long = purgeGeneration(userId) ?: 0L
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertAccountState(state: SmsAccountStateEntity): Long
+
+    @Query(
+        "UPDATE sms_account_state SET purgeGeneration = purgeGeneration + 1, " +
+            "updatedAtEpochMs = :now WHERE userId = :userId"
+    )
+    fun bumpAccountState(userId: String, now: Long): Int
+
+    @Transaction
+    fun bumpPurgeGeneration(userId: String, now: Long): Long {
+        insertAccountState(SmsAccountStateEntity(userId = userId, purgeGeneration = 0L, updatedAtEpochMs = now))
+        bumpAccountState(userId, now)
+        return currentGeneration(userId)
+    }
+
+    @Query("UPDATE OR IGNORE sms_messages SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignMessages(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_rules SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignRules(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_rule_executions SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignExecutions(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_matches SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignMatches(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_notification_deliveries SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignNotifications(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_pending_proposals SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignProposals(fromUserId: String, toUserId: String): Int
+
+    @Query("UPDATE OR IGNORE sms_feedback SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignFeedback(fromUserId: String, toUserId: String): Int
 }
+
+/**
+ * Atomic CAS claim for notification delivery. A claim succeeds only from a
+ * retryable state or from a `claimed` row older than the stale threshold.
+ */
+internal const val SMS_CLAIM_NOTIFICATION_DELIVERY_SQL =
+    "UPDATE sms_notification_deliveries SET status = :claimedStatus, updatedAtEpochMs = :now " +
+        "WHERE userId = :userId AND id = :deliveryId AND (" +
+        "status IN ('pending', 'retry_pending', 'suppressed') OR " +
+        "(status = 'claimed' AND updatedAtEpochMs <= :staleBefore))"
+
+/**
+ * CAS transition gated by an explicit set of expected statuses, so concurrent
+ * workers cannot overwrite terminal or freshly-claimed states.
+ */
+internal const val SMS_TRANSITION_NOTIFICATION_DELIVERY_SQL =
+    "UPDATE sms_notification_deliveries SET status = :status, " +
+        "notificationId = COALESCE(:notificationId, notificationId), updatedAtEpochMs = :now " +
+        "WHERE userId = :userId AND id = :deliveryId AND status IN (:expectedStatuses)"
 
 /**
  * v7 -> v8: adds the SMS intelligence schema. Existing Planner,
@@ -457,5 +596,40 @@ val MIGRATION_7_8_SMS: Migration = object : Migration(7, 8) {
             "CREATE INDEX IF NOT EXISTS `index_sms_feedback_userId_createdAtEpochMs` " +
                 "ON `sms_feedback` (`userId`, `createdAtEpochMs`)"
         )
+    }
+}
+
+/**
+ * v8 -> v9: scope SMS uniqueness to the authenticated owner, make match and
+ * execution identity unique per (owner, rule, ingest record), and add the
+ * per-account purge generation table. Existing data is preserved; duplicate
+ * legacy rows are deduplicated before unique indexes are created. Historical
+ * [MIGRATION_7_8_SMS] is intentionally untouched.
+ */
+internal val SMS_MIGRATION_8_9_SQL: List<String> = listOf(
+    "DELETE FROM sms_rule_executions WHERE rowid NOT IN (" +
+        "SELECT MIN(rowid) FROM sms_rule_executions GROUP BY userId, ruleId, recordId)",
+    "DELETE FROM sms_matches WHERE rowid NOT IN (" +
+        "SELECT MIN(rowid) FROM sms_matches GROUP BY userId, ruleId, recordId)",
+    "DELETE FROM sms_notification_deliveries WHERE rowid NOT IN (" +
+        "SELECT MIN(rowid) FROM sms_notification_deliveries GROUP BY userId, matchId)",
+    "DROP INDEX IF EXISTS `index_sms_messages_fingerprint`",
+    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_messages_userId_fingerprint` " +
+        "ON `sms_messages` (`userId`, `fingerprint`)",
+    "DROP INDEX IF EXISTS `index_sms_notification_deliveries_userId_matchId`",
+    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_notification_deliveries_userId_matchId` " +
+        "ON `sms_notification_deliveries` (`userId`, `matchId`)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_rule_executions_userId_ruleId_recordId` " +
+        "ON `sms_rule_executions` (`userId`, `ruleId`, `recordId`)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_matches_userId_ruleId_recordId` " +
+        "ON `sms_matches` (`userId`, `ruleId`, `recordId`)",
+    "CREATE TABLE IF NOT EXISTS `sms_account_state` (" +
+        "`userId` TEXT NOT NULL, `purgeGeneration` INTEGER NOT NULL, " +
+        "`updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`userId`))",
+)
+
+val MIGRATION_8_9_SMS: Migration = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        SMS_MIGRATION_8_9_SQL.forEach(db::execSQL)
     }
 }

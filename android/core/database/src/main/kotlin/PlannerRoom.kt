@@ -226,8 +226,7 @@ interface SyncOutboxDao {
  * App Room database. Only the Planner schema exists so far (other
  * features add their entities with the next schema version + a
  * Migration — never destructive fallback in production).
- * `exportSchema = false` until the architect enables schema export
- * (room.schemaLocation) in the Version Catalog (B-08).
+ * Versioned Room schemas are exported under `schemas/` for parity tests.
  */
     @Database(
         entities = [
@@ -257,9 +256,10 @@ interface SyncOutboxDao {
             SmsNotificationDeliveryEntity::class,
             SmsPendingProposalEntity::class,
             SmsFeedbackEntity::class,
+            SmsAccountStateEntity::class,
         ],
-        version = 8,
-        exportSchema = false,
+        version = 9,
+        exportSchema = true,
     )
 abstract class HamsafarDatabase : RoomDatabase() {
     abstract fun plannerTasks(): PlannerTaskDao

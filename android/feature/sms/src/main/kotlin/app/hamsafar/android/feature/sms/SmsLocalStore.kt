@@ -38,6 +38,12 @@ interface SmsLocalStore {
     /** Get a single record by id. */
     suspend fun recordById(id: String): SmsIngestRecord?
 
+    /** Per-account purge generation captured by workers before writing. */
+    suspend fun currentGeneration(): Long
+
+    /** Move pre-auth local-only rows into this authenticated account once. */
+    suspend fun reconcilePreAuthData(fromOwnerKey: String): Int
+
     // -- raw message retention ----------------------------------------------
 
     /** Update the raw body of a record (used for multipart reassembly). */
@@ -71,6 +77,9 @@ interface SmsLocalStore {
 
     suspend fun insertExecution(execution: SmsRuleExecutionRecord)
 
+    /** Insert only if the account was not purged since [generation] was read. */
+    suspend fun insertExecutionFenced(execution: SmsRuleExecutionRecord, generation: Long): Boolean
+
     suspend fun executionsForRule(ruleId: String, limit: Int): List<SmsRuleExecutionRecord>
 
     suspend fun recentExecutions(limit: Int): List<SmsRuleExecutionRecord>
@@ -78,6 +87,9 @@ interface SmsLocalStore {
     // -- matches ---------------------------------------------------------------
 
     suspend fun insertMatch(match: SmsMatchRecord)
+
+    /** Insert only if the account was not purged since [generation] was read. */
+    suspend fun insertMatchFenced(match: SmsMatchRecord, generation: Long): Boolean
 
     suspend fun matchById(matchId: String): SmsMatchRecord?
 
@@ -91,6 +103,30 @@ interface SmsLocalStore {
     // -- notifications ---------------------------------------------------------
 
     suspend fun insertNotificationDelivery(delivery: SmsNotificationDeliveryRecord)
+
+    /** Insert only if the account was not purged since [generation] was read. */
+    suspend fun insertNotificationDeliveryFenced(delivery: SmsNotificationDeliveryRecord, generation: Long): Boolean
+
+    /** Atomic CAS into CLAIMED; stale CLAIMED rows may be reclaimed after [staleBeforeEpochMs]. */
+    suspend fun claimNotificationDelivery(
+        deliveryId: String,
+        generation: Long,
+        staleBeforeEpochMs: Long,
+        nowEpochMs: Long,
+    ): Boolean
+
+    /** Atomic CAS transition from one of [expectedStatuses] to [status]. */
+    suspend fun transitionNotificationDelivery(
+        deliveryId: String,
+        expectedStatuses: Set<String>,
+        status: String,
+        notificationId: Int?,
+        generation: Long,
+        atEpochMs: Long,
+    ): Boolean
+
+    /** Non-terminal deliveries needing scheduling/reconciliation for this account. */
+    suspend fun recoverableNotifications(limit: Int): List<SmsNotificationDeliveryRecord>
 
     suspend fun notificationByMatchId(matchId: String): SmsNotificationDeliveryRecord?
 
@@ -110,6 +146,9 @@ interface SmsLocalStore {
 
     suspend fun insertPendingProposal(proposal: SmsPendingProposalRecord)
 
+    /** Insert only if the account was not purged since [generation] was read. */
+    suspend fun insertPendingProposalFenced(proposal: SmsPendingProposalRecord, generation: Long): Boolean
+
     suspend fun pendingProposalById(proposalId: String): SmsPendingProposalRecord?
 
     suspend fun pendingProposals(): List<SmsPendingProposalRecord>
@@ -126,7 +165,8 @@ interface SmsLocalStore {
 
     // -- purge ----------------------------------------------------------------------
 
-    /** Delete all SMS-derived data (raw, matches, proposals, feedback, notifications). */
+    /** Delete all SMS-derived data for this account (rules, raw, matches,
+     * proposals, feedback, notifications, executions) transactionally. */
     suspend fun purgeAllSmsData(): Int
 }
 

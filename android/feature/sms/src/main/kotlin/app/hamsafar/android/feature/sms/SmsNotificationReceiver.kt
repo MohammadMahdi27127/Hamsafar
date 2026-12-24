@@ -29,23 +29,33 @@ class SmsNotificationReceiver : BroadcastReceiver() {
         val deps = SmsRuntime.dependencies ?: return
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
         val matchId = intent.getStringExtra(EXTRA_MATCH_ID) ?: return
+        val ownerKey = deps.currentOwnerKey()
 
         SmsNotifier(context.applicationContext).dismiss(notificationId)
 
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val store = deps.store()
-                val delivery = store.notificationByMatchId(matchId)
-                if (delivery != null &&
-                    delivery.status != SmsRoomStore.NOTIFY_CANCELLED
-                ) {
-                    store.updateNotificationStatus(
-                        delivery.id,
-                        SmsRoomStore.NOTIFY_CANCELLED,
-                        deps.clockMs(),
-                    )
-                }
+                if (deps.currentOwnerKey() != ownerKey) return@launch
+                val store = deps.storeFor(ownerKey)
+                val generation = store.currentGeneration()
+                val delivery = store.notificationByMatchId(matchId) ?: return@launch
+                // CAS prevents an old dismiss intent from overwriting a terminal
+                // state or racing the delivery worker.
+                store.transitionNotificationDelivery(
+                    deliveryId = delivery.id,
+                    expectedStatuses = setOf(
+                        SmsRoomStore.NOTIFY_PENDING,
+                        SmsRoomStore.NOTIFY_RETRY_PENDING,
+                        SmsRoomStore.NOTIFY_SUPPRESSED,
+                        SmsRoomStore.NOTIFY_CLAIMED,
+                        SmsRoomStore.NOTIFY_DELIVERED,
+                    ),
+                    status = SmsRoomStore.NOTIFY_CANCELLED,
+                    notificationId = null,
+                    generation = generation,
+                    atEpochMs = deps.clockMs(),
+                )
             } finally {
                 pendingResult.finish()
             }

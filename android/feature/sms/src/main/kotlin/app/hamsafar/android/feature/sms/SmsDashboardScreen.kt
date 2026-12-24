@@ -21,12 +21,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -70,9 +74,34 @@ fun SmsDashboardScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
+        val hadSms = smsGranted
+        val hadNotifications = notificationsGranted
         smsGranted = SmsPermissions.hasMonitoringPermission(context)
         notificationsGranted = Build.VERSION.SDK_INT < 33 || SmsPermissions.hasNotificationsPermission(context)
-        refreshKey++
+        if (!hadNotifications && notificationsGranted) controller.scheduleRecovery()
+        if (smsGranted != hadSms) refreshKey++
+    }
+
+    // If the user grants notification permission from system settings, resume
+    // should recover RETRY_PENDING/SUPPRESSED deliveries immediately.
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, controller) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowSms = SmsPermissions.hasMonitoringPermission(context)
+                val nowNotifications = Build.VERSION.SDK_INT < 33 ||
+                    SmsPermissions.hasNotificationsPermission(context)
+                val smsChanged = nowSms != smsGranted
+                val notificationBecameGranted = !notificationsGranted && nowNotifications
+                smsGranted = nowSms
+                notificationsGranted = nowNotifications
+                if (notificationBecameGranted) controller.scheduleRecovery()
+                if (smsChanged) refreshKey++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val state by produceState<SmsDashboardState>(SmsDashboardState.Loading, refreshKey, smsGranted) {

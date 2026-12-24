@@ -7,9 +7,10 @@ import android.content.pm.PackageManager
 /**
  * Permission integration for SMS monitoring.
  *
- * Monitoring needs [Manifest.permission.RECEIVE_SMS] to observe incoming
- * messages. Historical import additionally needs [Manifest.permission.READ_SMS]
- * and is opt-in. Permission *requests* are always UI-driven
+ * Monitoring needs only [Manifest.permission.RECEIVE_SMS] to observe incoming
+ * messages. Historical inbox reading is not implemented, so READ_SMS is not
+ * declared or requested, and the app never requests the default SMS role.
+ * Permission *requests* are always UI-driven
  * (ActivityResultContracts.RequestPermission), never from a background worker or
  * a tool executor — this object only *reports* state.
  *
@@ -21,15 +22,10 @@ object SmsPermissions {
     /** Permission required to observe incoming SMS messages. */
     const val RECEIVE_SMS: String = Manifest.permission.RECEIVE_SMS
 
-    /** Optional permission for importing historical messages. */
-    const val READ_SMS: String = Manifest.permission.READ_SMS
-
     /** Permissions the UI should request for the monitoring feature. */
     fun requiredPermissions(): Array<String> = arrayOf(RECEIVE_SMS)
 
     fun hasReceiveSms(context: Context): Boolean = hasPermission(context, RECEIVE_SMS)
-
-    fun hasReadSms(context: Context): Boolean = hasPermission(context, READ_SMS)
 
     /** True when SMS monitoring can run (RECEIVE_SMS granted). */
     fun hasMonitoringPermission(context: Context): Boolean = hasReceiveSms(context)

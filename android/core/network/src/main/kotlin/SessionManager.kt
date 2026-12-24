@@ -6,6 +6,17 @@ import app.hamsafar.android.core.security.SecureTokenStore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Observer for the authenticated local account scope. [currentOwnerKey] is an
+ * opaque local isolation key (never sent to the backend); null means no
+ * authenticated account is loaded.
+ */
+fun interface AccountScopeListener {
+    fun onAccountScopeChanged(previousOwnerKey: String?, currentOwnerKey: String?)
+}
 
 /**
  * Backend session lifecycle over the relative API transport:
@@ -27,10 +38,27 @@ class SessionManager(
 ) : SessionTokenProvider {
 
     private val refreshMutex = Mutex()
+    private val accountScopeListeners = CopyOnWriteArrayList<AccountScopeListener>()
+
+    @Volatile
+    private var accountOwnerKey: String? = null
+
+    /** Local owner key for the authenticated account, or null when signed out. */
+    val currentAccountOwnerKey: String? get() = accountOwnerKey
+
+    fun addAccountScopeListener(listener: AccountScopeListener) {
+        accountScopeListeners.addIfAbsent(listener)
+    }
+
+    fun removeAccountScopeListener(listener: AccountScopeListener) {
+        accountScopeListeners.remove(listener)
+    }
 
     /** Establish a usable session at app start when possible. */
     suspend fun ensureSession(): Boolean {
-        if (tokenStore.loadAccessToken() != null && tokenStore.loadRefreshToken() != null) {
+        val access = tokenStore.loadAccessToken()
+        if (access != null && tokenStore.loadRefreshToken() != null) {
+            bindScopeFromAccessToken(access)
             return true
         }
         if (tokenStore.loadRefreshToken() != null) {
@@ -88,6 +116,7 @@ class SessionManager(
                     } else {
                         if (response.statusCode == 400 || response.statusCode == 401) {
                             tokenStore.clearAll()
+                            updateAccountScope(null)
                         }
                         false
                     }
@@ -154,6 +183,7 @@ class SessionManager(
             false
         }
         tokenStore.clearAll()
+        updateAccountScope(null)
         return succeeded
     }
 
@@ -170,9 +200,44 @@ class SessionManager(
             if (deviceId.isNotBlank() && deviceId != "null") {
                 deviceIdentityStore.storeServerDeviceId(deviceId)
             }
+            val userId = validUserId(json.optString("user_id")) ?: userIdFromAccessToken(accessToken)
+            if (userId != null) {
+                // Scope is derived locally from the verified session response or
+                // the signed backend token payload. The backend still validates
+                // every request independently; this is isolation, not auth.
+                updateAccountScope(ownerKeyForUser(userId))
+            }
             true
         } catch (error: Exception) {
             false
+        }
+    }
+
+    private fun bindScopeFromAccessToken(accessToken: String) {
+        val userId = userIdFromAccessToken(accessToken) ?: return
+        updateAccountScope(ownerKeyForUser(userId))
+    }
+
+    private fun userIdFromAccessToken(token: String): String? {
+        return runCatching {
+            val parts = token.split('.')
+            if (parts.size != 3 || parts[0] != "hsa1") return@runCatching null
+            val payload = String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+            validUserId(JSONObject(payload).optString("uid"))
+        }.getOrNull()
+    }
+
+    private fun validUserId(raw: String?): String? =
+        raw?.trim()?.takeIf { it.isNotEmpty() && it != "null" && it.length <= 200 }
+
+    private fun ownerKeyForUser(userId: String): String = "account:$userId"
+
+    private fun updateAccountScope(newOwnerKey: String?) {
+        val previous = accountOwnerKey
+        if (previous == newOwnerKey) return
+        accountOwnerKey = newOwnerKey
+        for (listener in accountScopeListeners) {
+            runCatching { listener.onAccountScopeChanged(previous, newOwnerKey) }
         }
     }
 

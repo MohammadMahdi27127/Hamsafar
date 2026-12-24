@@ -35,12 +35,24 @@ class HamsafarApplication : Application(), Configuration.Provider {
         // instantiates itself (SmsIngestReceiver) before any broadcast arrives.
         SmsRuntime.dependencies = container.smsDependencies
 
-        // Trigger SMS recovery on startup to catch any work stalled during downtime.
-        app.hamsafar.android.feature.sms.SmsScheduler.enqueueRecovery(this)
+        // Trigger SMS recovery for the currently isolated owner profile.
+        app.hamsafar.android.feature.sms.SmsScheduler.enqueueRecovery(
+            this,
+            container.smsDependencies.currentOwnerKey(),
+        )
 
-        val sessionManager = container.sessionManager ?: return
-        applicationScope.launch {
-            runCatching { sessionManager.ensureSession() }
+        val sessionManager = container.sessionManager
+        if (sessionManager != null) {
+            sessionManager.addAccountScopeListener { previousOwnerKey, currentOwnerKey ->
+                applicationScope.launch {
+                    runCatching {
+                        container.onSmsAccountScopeChanged(previousOwnerKey, currentOwnerKey)
+                    }
+                }
+            }
+            applicationScope.launch {
+                runCatching { sessionManager.ensureSession() }
+            }
         }
     }
 

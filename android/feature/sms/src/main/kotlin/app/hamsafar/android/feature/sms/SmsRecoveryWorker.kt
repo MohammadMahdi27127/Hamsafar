@@ -16,13 +16,18 @@ class SmsRecoveryWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val inputOwner = inputData.getString(SmsScheduler.KEY_OWNER_KEY)
+        val currentOwner = dependencies.currentOwnerKey()
+        if (inputOwner != null && inputOwner != currentOwner) return Result.success()
+        val ownerKey = inputOwner ?: currentOwner
         return try {
-            val coordinator = SmsRecoveryCoordinator(dependencies, applicationContext)
+            if (dependencies.currentOwnerKey() != ownerKey) return Result.success()
+            val coordinator = SmsRecoveryCoordinator(dependencies, applicationContext, ownerKey)
             coordinator.recover()
             Result.success()
         } catch (e: Exception) {
             Log.e("SmsRecoveryWorker", "SMS recovery failed", e)
-            Result.retry()
+            if (dependencies.currentOwnerKey() == ownerKey) Result.retry() else Result.success()
         }
     }
 }

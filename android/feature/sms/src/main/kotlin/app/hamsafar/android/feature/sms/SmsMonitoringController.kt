@@ -1,5 +1,6 @@
 package app.hamsafar.android.feature.sms
 
+import android.content.Context
 import java.util.UUID
 
 /**
@@ -11,9 +12,11 @@ import java.util.UUID
  * accepts or exposes a raw SMS body.
  */
 class SmsMonitoringController(
-    private val store: SmsLocalStore,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val dependencies: SmsDependencies,
+    private val context: Context? = null,
+    private val clockMs: () -> Long = dependencies.clockMs,
 ) {
+    private val store: SmsLocalStore get() = dependencies.store()
 
     /** Rules for the management screen (newest first), optionally filtered. */
     suspend fun rules(status: SmsRuleStatus? = null): List<SmsRuleRecord> =
@@ -97,8 +100,19 @@ class SmsMonitoringController(
     /** Delete every stored raw body (user-triggered privacy action). */
     suspend fun purgeRawBodies(): Int = store.purgeAllRaw()
 
-    /** Delete all SMS-derived data (raw + matches + proposals + feedback + notifications). */
-    suspend fun purgeAll(): Int = store.purgeAllSmsData()
+    /** Schedule recovery for deferred/retryable deliveries (e.g. after permission grant). */
+    fun scheduleRecovery() {
+        context?.let { SmsScheduler.enqueueRecovery(it, dependencies.currentOwnerKey()) }
+    }
+
+    /** Delete all SMS-derived data (raw + rules + matches + proposals + feedback + notifications). */
+    suspend fun purgeAll(): Int {
+        val ownerKey = dependencies.currentOwnerKey()
+        context?.let { SmsScheduler.cancelOwnerWork(it, ownerKey) }
+        val count = store.purgeAllSmsData()
+        context?.let { dependencies.notifier(it).dismissAllSmsNotifications() }
+        return count
+    }
 
     // ---- internals -------------------------------------------------------------
 

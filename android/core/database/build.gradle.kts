@@ -24,6 +24,11 @@ android {
 dependencies {
     api(libs.androidx.room.runtime)
     ksp(libs.androidx.room.compiler)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
+    // Host-side SQLite executes the exact exported schema DDL and migration SQL.
+    testImplementation(libs.sqlite.jdbc)
 }
 
 // Approved: Room schema export to versioned output; migrations are explicit

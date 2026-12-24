@@ -4,6 +4,7 @@ import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.security.DeviceIdentityStore
 import app.hamsafar.android.core.security.SecureTokenStore
 import kotlinx.coroutines.runBlocking
+import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -117,6 +118,73 @@ class SessionManagerTest {
         assertEquals(401, (result as AppResult.Success).value.statusCode)
         assertNull(tokenStore.access)
         assertNull(tokenStore.refresh)
+    }
+
+    @Test
+    fun accountScopeTracksBootstrapRefreshSwitchAndLogout() = runBlocking {
+        val server = ScriptedArvanServer()
+        server.enqueueJson(
+            200,
+            """{"access_token":"access-1","refresh_token":"refresh-1","user_id":"u1"}""",
+        )
+        server.enqueueJson(
+            200,
+            """{"access_token":"access-2","refresh_token":"refresh-2","user_id":"u2"}""",
+        )
+        server.enqueueJson(200, """{"ok":true}""")
+
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            FakeTokenStore(),
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = true,
+        )
+        val events = mutableListOf<Pair<String?, String?>>()
+        session.addAccountScopeListener { previous, current -> events += previous to current }
+
+        assertNull(session.currentAccountOwnerKey)
+        assertTrue(session.ensureSession())
+        assertEquals("account:u1", session.currentAccountOwnerKey)
+
+        assertTrue(session.refreshAccessToken())
+        assertEquals("account:u2", session.currentAccountOwnerKey)
+
+        assertTrue(session.logout())
+        assertNull(session.currentAccountOwnerKey)
+        val expected: List<Pair<String?, String?>> = listOf(
+            null to "account:u1",
+            "account:u1" to "account:u2",
+            "account:u2" to null,
+        )
+        assertEquals(expected, events)
+        assertTrue(server.requests[1].body.contains("refresh-1"))
+        assertEquals("Bearer access-2", server.requests[2].header("Authorization"))
+    }
+
+    @Test
+    fun accountScopeFallsBackToTokenUidAndClearsOnRefreshRevocation() = runBlocking {
+        val payload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"v":1,"uid":"token-user"}""".toByteArray())
+        val server = ScriptedArvanServer()
+        server.enqueueJson(
+            200,
+            """{"access_token":"hsa1.$payload.sig","refresh_token":"refresh-1"}""",
+        )
+        server.enqueueJson(401, """{"error":{"code":"UNAUTHENTICATED"}}""")
+        val tokens = FakeTokenStore()
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokens,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = true,
+        )
+
+        assertTrue(session.ensureSession())
+        assertEquals("account:token-user", session.currentAccountOwnerKey)
+        assertFalse(session.refreshAccessToken())
+        assertNull(tokens.access)
+        assertNull(tokens.refresh)
+        assertNull(session.currentAccountOwnerKey)
     }
 
     @Test
