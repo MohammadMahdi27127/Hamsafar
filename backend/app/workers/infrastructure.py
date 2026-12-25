@@ -54,6 +54,19 @@ def _make_gmail_sync_handler(session_factory: async_sessionmaker[AsyncSession]):
     return _handle
 
 
+def _make_research_handler(session_factory: async_sessionmaker[AsyncSession]):
+    async def _handle(context: JobContext) -> dict:
+        from app.core.config import Settings
+        from app.feature.research.research_service import ResearchService, make_research_job_handler
+
+        settings = Settings()
+        return await make_research_job_handler(
+            ResearchService(session_factory, settings)
+        )(context)
+
+    return _handle
+
+
 def build_default_registry(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> JobRegistry:
@@ -65,6 +78,10 @@ def build_default_registry(
     registry.register(
         "gmail.sync",
         _make_gmail_sync_handler(session_factory),
+    )
+    registry.register(
+        "research.execute",
+        _make_research_handler(session_factory),
     )
     return registry
 

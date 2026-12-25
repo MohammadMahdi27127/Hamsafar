@@ -119,6 +119,9 @@ import app.hamsafar.android.feature.scanner.ScannerScreen
 import app.hamsafar.android.feature.scanner.ScannerSectionState
 import app.hamsafar.android.feature.scanner.StorageUi
 import app.hamsafar.android.feature.settings.SettingsScreen
+import app.hamsafar.android.feature.search.SearchController
+import app.hamsafar.android.feature.search.SearchRepository
+import app.hamsafar.android.feature.search.SearchScreen
 import app.hamsafar.android.feature.sms.SmsDashboardScreen
 import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
 import java.time.Instant
@@ -487,11 +490,33 @@ private fun HamsafarAppHost(
                         onOpenChat = { navigator.navigateTo(AppRoutes.CHAT) },
                         onBack     = { navigator.goHome() },
                     )
+                    AppRoutes.SEARCH   -> SearchRouteHost(container, navigator)
                     else               -> WorkspaceRouteHost(container, navigator)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SearchRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator,
+) {
+    val controller = remember {
+        SearchController(
+            repository = SearchRepository(
+                transport = container.apiTransport,
+                deepEnabled = BuildConfig.BACKEND_RESEARCH_DEEP_ENABLED,
+            ),
+            deepEnabled = BuildConfig.BACKEND_RESEARCH_DEEP_ENABLED,
+        )
+    }
+    SearchScreen(
+        controller = controller,
+        deepEnabled = BuildConfig.BACKEND_RESEARCH_DEEP_ENABLED,
+        onBack = { navigator.goHome() },
+    )
 }
 
 // ─── SMS monitoring route (dashboard ⇄ rule details) ─────────────────────────
@@ -618,6 +643,7 @@ private fun WorkspaceRouteHost(
             onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
             onOpenTasks          = { navigator.navigateTo(AppRoutes.TASKS) },
             onOpenImportantMessages = { navigator.navigateTo(AppRoutes.MESSAGES) },
+            onOpenSearch         = { navigator.navigateTo(AppRoutes.SEARCH) },
             workspaceMode        = mode,
             onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
             // پایپ‌لاین استخراج پیام‌های مهم هنوز ساخته نشده است؛ مقدار واقعی فعلی صفر است.

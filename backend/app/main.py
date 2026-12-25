@@ -64,9 +64,19 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
                 logger.warning("ai_not_configured agent_endpoints_will_report_503")
         app.state.identity_service = identity_service
         app.state.agent_components = active_agent_components
+        research_service = getattr(active_agent_components, "get", lambda _k: None)("research_service")
+        if research_service is None and runtime is not None and settings.research_enabled:
+            from app.feature.research.research_service import ResearchService
+
+            research_service = ResearchService(
+                runtime.session_factory, settings,
+                llm_gateway=(active_agent_components or {}).get("gateway"),
+            )
+        app.state.research_service = research_service
         try:
             yield
         finally:
+            app.state.research_service = None
             app.state.agent_components = agent_components
             app.state.identity_service = None
             if runtime is not None and db_runtime is None:

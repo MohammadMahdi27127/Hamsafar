@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Star
@@ -157,6 +158,7 @@ fun HamsafarDrawerSheet(
             DrawerItem(1, "tasks",    Icons.Default.CheckCircle, "کارهای من",     GradTasksStart,  GradTasksEnd,  currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(2, "messages", Icons.Default.Message,     "پیام‌های مهم",  GradMsgStart,    GradMsgEnd,    currentRoute, onNavigate, waveTick, isOpen, starBadge = true)
             DrawerItem(3, "sms",      Icons.Default.Sms,         "رصد پیامک",     GradSmsStart,    GradSmsEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(4, "search",   Icons.Default.Search,      "جستجو و تحقیق", GradSmsStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
 
             HorizontalDivider(

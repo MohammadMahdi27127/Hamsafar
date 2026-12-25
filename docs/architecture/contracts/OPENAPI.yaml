@@ -36,6 +36,7 @@ tags:
   - { name: Scanner }
   - { name: Storage }
   - { name: Memory }
+  - { name: Research }
 paths:
   /auth/token/refresh:
     post:
@@ -758,6 +759,56 @@ paths:
       responses:
         '200': { description: Page of learning records, content: { application/json: { schema: { $ref: '#/components/schemas/LearningRecordPage' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
+  /research/jobs:
+    post:
+      tags: [Research]
+      x-idempotency: required (Idempotency-Key header, scoped to authenticated principal)
+      summary: Create a durable read-only Search/Research request
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateResearchRequest' }
+      responses:
+        '202': { description: Research request accepted, content: { application/json: { schema: { $ref: '#/components/schemas/ResearchJobAccepted' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+  /research/jobs/{job_id}:
+    get:
+      tags: [Research]
+      summary: Retrieve Research job status (owner only)
+      parameters:
+        - { $ref: '#/components/parameters/ResearchJobId' }
+      responses:
+        '200': { description: Research status, content: { application/json: { schema: { type: object } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /research/jobs/{job_id}/result:
+    get:
+      tags: [Research]
+      summary: Retrieve verified answer, sources, evidence and citations (owner only)
+      parameters:
+        - { $ref: '#/components/parameters/ResearchJobId' }
+      responses:
+        '200': { description: Research result, content: { application/json: { schema: { type: object } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /research/jobs/{job_id}/cancel:
+    post:
+      tags: [Research]
+      x-idempotency: required (Idempotency-Key header)
+      summary: Cancel a Research job (owner only)
+      parameters:
+        - { $ref: '#/components/parameters/ResearchJobId' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200': { description: Cancellation status, content: { application/json: { schema: { type: object } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
 components:
   securitySchemes:
     bearerAuth:
@@ -783,6 +834,8 @@ components:
     UserId: { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
     ItemId: { name: item_id, in: path, required: true, schema: { type: string, format: uuid } }
     StorageId: { name: object_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ResearchJobId: { name: job_id, in: path, required: true, schema: { type: string, format: uuid } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 160 } }
   responses:
     NoContent: { description: No content }
     UniformOk: { description: Uniform success (anti-enumeration), content: { application/json: { schema: { type: object, properties: { status: { type: string, example: accepted } } } } } }
@@ -798,6 +851,44 @@ components:
     CursorExpired: { description: CURSOR_EXPIRED - re-bootstrap per SYNC_CONTRACT, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
     DependencyUnavailable: { description: DEPENDENCY_UNAVAILABLE (provider/KMS unconfigured or provider failure; retryable), content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
   schemas:
+    CreateResearchRequest:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1, maxLength: 1000 }
+        mode: { type: string, enum: [search, targeted_search, deep_research], default: search }
+        locale: { type: string, maxLength: 32 }
+        constraints:
+          type: object
+          properties:
+            allowed_domains: { type: array, items: { type: string } }
+            allowed_urls: { type: array, items: { type: string } }
+            exact_match: { type: boolean }
+            read_only: { type: boolean, const: true }
+            locale: { type: string }
+        limits:
+          type: object
+          properties:
+            max_steps: { type: integer, minimum: 1 }
+            max_subqueries: { type: integer, minimum: 1 }
+            max_sources: { type: integer, minimum: 1 }
+            max_fetches: { type: integer, minimum: 1 }
+            max_redirects: { type: integer, minimum: 0 }
+            max_response_bytes: { type: integer, minimum: 1024 }
+            max_total_bytes: { type: integer, minimum: 1024 }
+            max_duration_seconds: { type: number, minimum: 1 }
+            max_provider_calls: { type: integer, minimum: 1 }
+    ResearchJobAccepted:
+      type: object
+      required: [job_id, status]
+      properties:
+        job_id: { type: string, format: uuid }
+        research_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        status: { type: string }
+        created: { type: boolean }
+        events_url: { type: string }
     ErrorEnvelope:
       type: object
       required: [error]

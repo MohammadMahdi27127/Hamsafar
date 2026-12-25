@@ -22,6 +22,7 @@ object AppRoutes {
     const val PLUGINS   = "plugins"
     const val HISTORY   = "history"
     const val SMS       = "sms"
+    const val SEARCH    = "search"
 }
 
 interface TopLevelNavigator {
@@ -135,7 +136,6 @@ class StatefulTopLevelNavigator : TopLevelNavigator {
     }
 
     override fun switchWorkspaceMode(mode: ChatWorkspaceMode) {
-        if (mode == ChatWorkspaceMode.SEARCH) return
         workspaceMode = mode
         if (currentRoute != AppRoutes.CHAT) navigateTo(AppRoutes.CHAT)
     }

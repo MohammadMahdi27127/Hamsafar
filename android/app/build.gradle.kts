@@ -31,6 +31,8 @@ fun quotedBuildConfigString(value: String): String =
 val backendBaseUrl: String = localProp("hamsafarBackendBaseUrl")
 val backendDevAuthEnabledProp: Boolean =
     localProp("hamsafarDevAuthEnabled").toBooleanStrictOrNull() ?: false
+val backendResearchDeepEnabledProp: Boolean =
+    localProp("hamsafarResearchDeepEnabled").toBooleanStrictOrNull() ?: false
 
 android {
     namespace = "app.hamsafar.android"
@@ -45,6 +47,7 @@ android {
         // Safe defaults; debug overrides below only when configured.
         buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(""))
         buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
+        buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
     }
 
     buildTypes {
@@ -55,10 +58,16 @@ android {
                 "BACKEND_DEV_AUTH_ENABLED",
                 backendDevAuthEnabledProp.toString(),
             )
+            buildConfigField(
+                "boolean",
+                "BACKEND_RESEARCH_DEEP_ENABLED",
+                backendResearchDeepEnabledProp.toString(),
+            )
         }
         release {
             buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
             buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
+            buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
         }
     }
 
@@ -90,6 +99,7 @@ dependencies {
     implementation(project(":feature:mytasks"))
     implementation(project(":feature:calendar"))
     implementation(project(":feature:sms"))
+    implementation(project(":feature:search"))
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.work.runtime.ktx)

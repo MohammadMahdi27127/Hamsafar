@@ -281,7 +281,7 @@ def test_migration_0007_backfills_existing_users():
             count = conn.execute(text(
                 "SELECT count(*) FROM memory_profiles"
             )).scalar_one()
-        assert head == "0011_sms_intelligence"
+        assert head == "0012_research_engine"
         assert count == 2
     finally:
         engine.dispose()

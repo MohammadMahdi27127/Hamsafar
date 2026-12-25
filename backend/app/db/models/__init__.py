@@ -85,6 +85,11 @@ from app.db.models.sms import (  # noqa: F401
     SmsMonitoringHistory,
     SmsExtractionFeedback,
 )
+from app.db.models.research import (  # noqa: F401
+    ResearchJobRecord,
+    ResearchSourceRecord,
+    ResearchEvidenceRecord,
+)
 
 __all__ = [
     "AgentRun",
@@ -131,6 +136,9 @@ __all__ = [
     "SmsMonitoringRule",
     "SmsMonitoringHistory",
     "SmsExtractionFeedback",
+    "ResearchJobRecord",
+    "ResearchSourceRecord",
+    "ResearchEvidenceRecord",
 ]
 
 

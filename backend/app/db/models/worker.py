@@ -106,6 +106,7 @@ class BackgroundJob(Base):
             name="fk_jobs_schedule", ondelete="SET NULL",
         ),
         UniqueConstraint("job_type", "idempotency_key", name="uq_jobs_type_idempotency"),
+        UniqueConstraint("user_id", "id", name="uq_background_jobs_user_id_id"),
         CheckConstraint(
             "status IN ('pending','queued','running','retry_wait',"
             "'succeeded','dead_letter','cancelled')",

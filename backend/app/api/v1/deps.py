@@ -162,7 +162,28 @@ def get_storage_service(request: Request):
     return service
 
 
+def get_research_service(request: Request):
+    """Phase 7 ResearchService; built from settings + DB runtime (DI-overridable)."""
+    service = getattr(request.app.state, "research_service", None)
+    if service is not None:
+        return service
+    runtime = getattr(request.app.state, "db_runtime", None)
+    if runtime is None:
+        raise DependencyUnavailableError(
+            "Database is not configured (set DATABASE_URL).")
+    from app.feature.research.research_service import ResearchService
+    components = getattr(request.app.state, "agent_components", None) or {}
+    service = ResearchService(
+        runtime.session_factory,
+        request.app.state.settings,
+        llm_gateway=components.get("gateway"),
+    )
+    request.app.state.research_service = service
+    return service
+
+
 __all__ = ["get_settings", "get_db_session", "get_identity_service",
            "get_agent_components", "get_planner_service", "get_sync_service",
            "get_calendar_service", "get_gmail_service", "get_scanner_service",
-           "get_memory_service", "get_storage_service"]
+           "get_memory_service", "get_storage_service", "get_job_service",
+           "get_research_service"]

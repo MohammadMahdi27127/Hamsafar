@@ -30,5 +30,5 @@ include(
     ":core:permissions", ":core:testing",
     ":feature:chat", ":feature:planner", ":feature:calendar", ":feature:scanner",
     ":feature:extensions", ":feature:settings", ":feature:addtask", ":feature:mytasks",
-    ":feature:sms",
+    ":feature:sms", ":feature:search",
 )

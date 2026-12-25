@@ -142,6 +142,64 @@ class Settings:
         default_factory=lambda: (_env("HAMSAFAR_PERIODIC_HEALTH_CHECK_ENABLED", "true") or "true").lower()
         in {"1", "true", "yes"}
     )
+    # Search & Research Engine (Phase 7). No provider is selected by default;
+    # the search capability fails closed until a real provider is configured.
+    research_enabled: bool = field(
+        default_factory=lambda: (_env("HAMSAFAR_RESEARCH_ENABLED", "true") or "true").lower()
+        in {"1", "true", "yes"}
+    )
+    research_deep_enabled: bool = field(
+        default_factory=lambda: (_env("HAMSAFAR_RESEARCH_DEEP_ENABLED", "false") or "false").lower()
+        in {"1", "true", "yes"}
+    )
+    search_provider_enabled: bool = field(
+        default_factory=lambda: (_env("SEARCH_PROVIDER_ENABLED", "false") or "false").lower()
+        in {"1", "true", "yes"}
+    )
+    search_provider_name: str = field(
+        default_factory=lambda: _env("SEARCH_PROVIDER_NAME", "configured") or "configured"
+    )
+    search_provider_base_url: str | None = field(default_factory=lambda: _env("SEARCH_PROVIDER_BASE_URL"))
+    search_provider_api_key: str | None = field(default=None, repr=False)
+    search_provider_auth_header: str = field(
+        default_factory=lambda: _env("SEARCH_PROVIDER_AUTH_HEADER", "Authorization") or "Authorization"
+    )
+    search_provider_auth_scheme: str = field(
+        default_factory=lambda: _env("SEARCH_PROVIDER_AUTH_SCHEME", "Bearer") or "Bearer"
+    )
+    search_provider_timeout_seconds: float = field(
+        default_factory=lambda: float(_env("SEARCH_PROVIDER_TIMEOUT_SECONDS", "15") or "15")
+    )
+    search_provider_max_results: int = field(
+        default_factory=lambda: int(_env("SEARCH_PROVIDER_MAX_RESULTS", "10") or "10")
+    )
+    research_max_steps: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_STEPS", "8") or "8")
+    )
+    research_max_subqueries: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_SUBQUERIES", "6") or "6")
+    )
+    research_max_sources: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_SOURCES", "10") or "10")
+    )
+    research_max_fetches: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_FETCHES", "12") or "12")
+    )
+    research_max_redirects: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_REDIRECTS", "4") or "4")
+    )
+    research_max_response_bytes: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_RESPONSE_BYTES", "1000000") or "1000000")
+    )
+    research_max_total_bytes: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_TOTAL_BYTES", "8000000") or "8000000")
+    )
+    research_max_duration_seconds: float = field(
+        default_factory=lambda: float(_env("HAMSAFAR_RESEARCH_MAX_DURATION_SECONDS", "90") or "90")
+    )
+    research_max_provider_calls: int = field(
+        default_factory=lambda: int(_env("HAMSAFAR_RESEARCH_MAX_PROVIDER_CALLS", "12") or "12")
+    )
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.
@@ -155,6 +213,8 @@ class Settings:
             object.__setattr__(self, "storage_s3_access_key", _env("STORAGE_S3_ACCESS_KEY"))
         if self.storage_s3_secret_key is None:
             object.__setattr__(self, "storage_s3_secret_key", _env("STORAGE_S3_SECRET_KEY"))
+        if self.search_provider_api_key is None:
+            object.__setattr__(self, "search_provider_api_key", _env("SEARCH_PROVIDER_API_KEY"))
         if self.operations_token is None:
             object.__setattr__(self, "operations_token", _env("HAMSAFAR_OPERATIONS_TOKEN"))
         if self.auth_signing_key is None and self.environment != "production":
@@ -310,6 +370,30 @@ class Settings:
             raise ConfigurationError(
                 "HAMSAFAR_TOKEN_KEK is required when Google Calendar is configured in production."
             )
+        if self.search_provider_enabled:
+            if not self.search_provider_base_url:
+                raise ConfigurationError(
+                    "SEARCH_PROVIDER_BASE_URL is required when SEARCH_PROVIDER_ENABLED=true."
+                )
+            if not self.search_provider_base_url.lower().startswith("https://"):
+                raise ConfigurationError("SEARCH_PROVIDER_BASE_URL must use https://.")
+            if self.search_provider_timeout_seconds <= 0 or self.search_provider_max_results <= 0:
+                raise ConfigurationError("SEARCH_PROVIDER timeout and max results must be positive.")
+        research_limits = {
+            "HAMSAFAR_RESEARCH_MAX_STEPS": self.research_max_steps,
+            "HAMSAFAR_RESEARCH_MAX_SUBQUERIES": self.research_max_subqueries,
+            "HAMSAFAR_RESEARCH_MAX_SOURCES": self.research_max_sources,
+            "HAMSAFAR_RESEARCH_MAX_FETCHES": self.research_max_fetches,
+            "HAMSAFAR_RESEARCH_MAX_REDIRECTS": self.research_max_redirects,
+            "HAMSAFAR_RESEARCH_MAX_RESPONSE_BYTES": self.research_max_response_bytes,
+            "HAMSAFAR_RESEARCH_MAX_TOTAL_BYTES": self.research_max_total_bytes,
+            "HAMSAFAR_RESEARCH_MAX_PROVIDER_CALLS": self.research_max_provider_calls,
+        }
+        for name, value in research_limits.items():
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be a positive integer.")
+        if self.research_max_duration_seconds <= 0:
+            raise ConfigurationError("HAMSAFAR_RESEARCH_MAX_DURATION_SECONDS must be positive.")
         self._validate_worker_settings()
 
 
@@ -328,4 +412,23 @@ REQUIRED_ENVIRONMENT_VARIABLES = {
     "HAMSAFAR_ACCESS_TOKEN_TTL_SECONDS": "Provisional access token lifetime (default 900; final value TBD-B12).",
     "HAMSAFAR_SESSION_TTL_SECONDS": "Provisional session lifetime (default 2592000 / 30 days; final value TBD-B12).",
     "HAMSAFAR_DEV_AUTH_ENABLED": "Development-only session bootstrap; must be false/absent in production.",
+    "HAMSAFAR_RESEARCH_ENABLED": "Enable the read-only Research capability (default true; fails closed without a provider).",
+    "HAMSAFAR_RESEARCH_DEEP_ENABLED": "Feature flag for bounded Deep Research (default false).",
+    "SEARCH_PROVIDER_ENABLED": "Enable live web search; default false (no provider selected yet).",
+    "SEARCH_PROVIDER_BASE_URL": "HTTPS endpoint of the chosen JSON Search Provider API (required when enabled).",
+    "SEARCH_PROVIDER_NAME": "Provider identifier for normalized results/usage (default configured).",
+    "SEARCH_PROVIDER_API_KEY": "SECRET: server-side Search Provider API key, if required by the chosen provider.",
+    "SEARCH_PROVIDER_AUTH_HEADER": "Header name for provider auth (default Authorization).",
+    "SEARCH_PROVIDER_AUTH_SCHEME": "Auth scheme prefix, empty for raw key (default Bearer).",
+    "SEARCH_PROVIDER_TIMEOUT_SECONDS": "Provider HTTP timeout (default 15).",
+    "SEARCH_PROVIDER_MAX_RESULTS": "Maximum candidate results per provider call (default 10).",
+    "HAMSAFAR_RESEARCH_MAX_STEPS": "Maximum research steps per job (default 8).",
+    "HAMSAFAR_RESEARCH_MAX_SUBQUERIES": "Maximum subqueries per job (default 6).",
+    "HAMSAFAR_RESEARCH_MAX_SOURCES": "Maximum distinct sources per job (default 10).",
+    "HAMSAFAR_RESEARCH_MAX_FETCHES": "Maximum page fetches per job (default 12).",
+    "HAMSAFAR_RESEARCH_MAX_REDIRECTS": "Maximum redirects per fetch (default 4).",
+    "HAMSAFAR_RESEARCH_MAX_RESPONSE_BYTES": "Maximum bytes per fetched response (default 1000000).",
+    "HAMSAFAR_RESEARCH_MAX_TOTAL_BYTES": "Maximum total response bytes per job (default 8000000).",
+    "HAMSAFAR_RESEARCH_MAX_DURATION_SECONDS": "Maximum execution duration per job (default 90).",
+    "HAMSAFAR_RESEARCH_MAX_PROVIDER_CALLS": "Maximum provider calls per job (default 12).",
 }
