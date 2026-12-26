@@ -2,6 +2,7 @@ package app.hamsafar.android.core.network
 
 import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
+import app.hamsafar.android.core.network.ChatDiagnostics
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,9 +31,15 @@ class OkHttpHamsafarApiTransport(
 
     override suspend fun execute(request: ApiRequest): AppResult<ApiResponse> {
         val httpRequest = buildRequest(request)
+        ChatDiagnostics.d(
+            "http request: method=${request.method} url=${httpRequest.url}"
+        )
         return try {
             withContext(Dispatchers.IO) {
                 client.newCall(httpRequest).execute().use { response ->
+                    ChatDiagnostics.d(
+                        "http response: status=${response.code} url=${httpRequest.url}"
+                    )
                     AppResult.Success(
                         ApiResponse(
                             statusCode = response.code,
@@ -42,6 +49,9 @@ class OkHttpHamsafarApiTransport(
                 }
             }
         } catch (e: IOException) {
+            ChatDiagnostics.w(
+                "http IOException: method=${request.method} url=${httpRequest.url} exc=${e.message ?: "unknown"}"
+            )
             AppResult.Failure(
                 AppError(
                     code = "NETWORK_ERROR",

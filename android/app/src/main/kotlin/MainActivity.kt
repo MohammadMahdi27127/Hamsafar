@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -156,10 +157,47 @@ class MainActivity : ComponentActivity() {
                 var edgeSwipePage by remember {
                     mutableStateOf(prefs.getString("edge_swipe_page", AppRoutes.TASKS) ?: AppRoutes.TASKS)
                 }
+
+                // Observe session state to gate auth/main app routing.
+                val sessionState by remember {
+                    container.sessionManager?.sessionState
+                        ?: kotlinx.coroutines.flow.MutableStateFlow(app.hamsafar.android.core.network.SessionState.AUTHENTICATED)
+                }.collectAsState()
+
+                val needsAuth = sessionState == app.hamsafar.android.core.network.SessionState.UNAUTHENTICATED
+                    || sessionState == app.hamsafar.android.core.network.SessionState.INITIALIZATION_FAILED
+
+                // Build AuthViewModel lazily; only needed when auth is required.
+                val authViewModel = remember(container) {
+                    val client = container.authApiClient
+                    val session = container.sessionManager
+                    if (client != null && session != null) {
+                        app.hamsafar.android.feature.auth.AuthViewModel(
+                            authApiClient = client,
+                            tokenStore = container.secureTokenStore,
+                            sessionManager = session,
+                            scope = kotlinx.coroutines.CoroutineScope(
+                                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+                            ),
+                        )
+                    } else null
+                }
+
                 if (firstRunDone) {
-                    HamsafarAppHost(container, themeManager, edgeSwipePage) { page ->
-                        edgeSwipePage = page
-                        prefs.edit().putString("edge_swipe_page", page).apply()
+                    // Show auth flow when no valid session exists and auth infrastructure is configured.
+                    if (needsAuth && authViewModel != null) {
+                        app.hamsafar.android.feature.auth.AuthFlow(
+                            viewModel = authViewModel,
+                            installationId = container.deviceIdentityStore.installationId(),
+                            onAuthenticated = {
+                                // AuthViewModel already called notifyAuthenticated(); nothing else needed.
+                            },
+                        )
+                    } else {
+                        HamsafarAppHost(container, themeManager, edgeSwipePage) { page ->
+                            edgeSwipePage = page
+                            prefs.edit().putString("edge_swipe_page", page).apply()
+                        }
                     }
                 } else {
                     FirstRunPermissionsScreen(

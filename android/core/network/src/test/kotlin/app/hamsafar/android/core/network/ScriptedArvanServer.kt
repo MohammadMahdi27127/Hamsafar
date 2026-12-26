@@ -2,6 +2,7 @@ package app.hamsafar.android.core.network
 
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -39,6 +40,22 @@ internal class ScriptedArvanServer {
 
     fun enqueueIoFailure() {
         enqueue { throw IOException("scripted transport failure") }
+    }
+
+    /** Respond after [delayMs] so concurrent callers overlap in flight. */
+    fun enqueueDelayedJson(code: Int, body: String, delayMs: Long) {
+        enqueue { request ->
+            Thread.sleep(delayMs)
+            buildResponse(request, code, body, null)
+        }
+    }
+
+    /** Block the response until [gate] is released, then respond. */
+    fun enqueueGatedJson(code: Int, body: String, gate: CountDownLatch) {
+        enqueue { request ->
+            gate.await()
+            buildResponse(request, code, body, null)
+        }
     }
 
     fun enqueueSse(body: String, code: Int = 200) {

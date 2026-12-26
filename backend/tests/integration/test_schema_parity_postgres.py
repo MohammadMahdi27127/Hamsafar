@@ -31,6 +31,7 @@ PHASE7_EXTENSION_TABLES = {
     "sms_monitoring_rules",
     "sms_monitoring_history",
     "sms_extraction_feedback",
+    "otp_challenges",
 }
 ALLOWED_EXTENSION_TABLES = (
     PHASE5_EXTENSION_TABLES | PHASE6_EXTENSION_TABLES | PHASE7_EXTENSION_TABLES

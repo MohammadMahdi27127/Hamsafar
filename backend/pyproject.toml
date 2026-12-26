@@ -29,10 +29,16 @@ dependencies = [
 [project.optional-dependencies]
 # pyyaml: test_scanner.py validates the ratified YAML contracts.
 # psycopg2-binary: sync driver used by the PostgreSQL integration test fixtures.
-dev = ["pytest", "httpx", "aiosqlite", "pyyaml", "psycopg2-binary", "python-multipart", "openapi-spec-validator", "fakeredis"]
+dev = ["pytest", "httpx", "aiosqlite", "pyyaml", "psycopg2-binary", "python-multipart", "openapi-spec-validator", "fakeredis", "pytest-asyncio"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# pytest-asyncio: run all async tests without per-file markers (CI passes
+# --asyncio-mode=auto explicitly as well; this makes local runs identical).
+asyncio_mode = "auto"
+# Deterministic fixture loop scope; silences the pytest-asyncio deprecation
+# warning about the unset default and pins behavior for future releases.
+asyncio_default_fixture_loop_scope = "function"

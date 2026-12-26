@@ -31,7 +31,7 @@ jobs:
           pip install -e "backend[dev]"
       - name: Run unit suite
         working-directory: backend
-        run: python -m pytest tests/unit -q -rs --junitxml=reports/unit.xml
+        run: python -m pytest tests/unit -q -rs --asyncio-mode=auto --junitxml=reports/unit.xml
       - name: Upload unit report
         if: always()
         uses: actions/upload-artifact@v4
@@ -178,6 +178,13 @@ jobs:
           tests/integration/test_migrations.py
           tests/integration/test_schema_parity_postgres.py
           -q -rs --junitxml=reports/schema.xml
+      - name: Run hermetic identity/OTP API integration suites (SQLite)
+        working-directory: backend
+        run: >-
+          python -m pytest
+          tests/integration/test_identity_api.py
+          tests/integration/test_otp_api.py
+          -q -rs --junitxml=reports/otp.xml
       - name: Verify Alembic metadata matches migrations (alembic check)
         working-directory: backend
         env:
@@ -496,7 +503,8 @@ jobs:
             :feature:settings:compileDebugKotlin \
             :feature:addtask:compileDebugKotlin \
             :feature:mytasks:compileDebugKotlin \
-            :feature:sms:compileDebugKotlin
+            :feature:sms:compileDebugKotlin \
+            :feature:auth:compileDebugKotlin
 
   android-unit-tests:
     name: Android unit tests (all modules)
@@ -553,7 +561,8 @@ jobs:
             :feature:settings:testDebugUnitTest \
             :feature:addtask:testDebugUnitTest \
             :feature:mytasks:testDebugUnitTest \
-            :feature:sms:testDebugUnitTest
+            :feature:sms:testDebugUnitTest \
+            :feature:auth:testDebugUnitTest
       - name: Upload Android test reports
         if: always()
         uses: actions/upload-artifact@v4
