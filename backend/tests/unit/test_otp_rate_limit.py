@@ -2,7 +2,10 @@
 
 Covers:
 - In-memory backend window counting (allow → deny → window reset).
-- Redis backend INCR/EXPIRE contract (fake client) and fail-closed errors.
+- Redis backend atomic Lua semantics (fake eval client): first-hit expiry,
+  no window extension on subsequent increments, TTL repair for pre-existing
+  keys without expiry, unique counts under concurrency, and fail-closed
+  errors.
 - OtpRateLimiter scopes: per-phone, per-IP, per-installation, verify-side.
 - Key hygiene: raw phone numbers and raw IPs never appear in keys.
 - Concurrent increments cannot slip under the limit.
@@ -69,49 +72,98 @@ class TestInMemoryBackend:
 
 
 class FakeRedisOK:
+    """Deterministic Lua-eval simulator matching the backend script contract.
+
+    Implements exactly the semantics of ``RedisRateLimitBackend._LUA_INCR_WITH_TTL``
+    so unit tests verify the atomic increment/TTL/repair behavior without a
+    live Redis server:
+    - INCR (or a seeded pre-existing value) atomically increments.
+    - EXPIRE runs only when ``count == 1`` or TTL is missing/negative,
+      repairing pre-existing keys that lack expiry.
+    - Ordinary subsequent increments never touch the TTL.
+    """
+
     def __init__(self):
         self.counts: dict[str, int] = {}
-        self.ttls: dict[str, int] = {}
+        self.ttls: dict[str, float | None] = {}
         self.calls: list[tuple] = []
 
-    async def incr(self, key):
-        self.calls.append(("incr", key))
+    def seed(self, key: str, count: int, ttl: float | None) -> None:
+        self.counts[key] = count
+        self.ttls[key] = ttl
+
+    async def eval(self, script, numkeys, key, ttl):
+        self.calls.append(("eval", key, ttl))
         self.counts[key] = self.counts.get(key, 0) + 1
+        current_ttl = self.ttls.get(key)
+        if self.counts[key] == 1 or current_ttl is None or current_ttl < 0:
+            self.ttls[key] = float(ttl)
         return self.counts[key]
 
-    async def expire(self, key, ttl):
-        self.calls.append(("expire", key, ttl))
-        self.ttls[key] = ttl
-        return True
+    async def ttl(self, key):
+        value = self.ttls.get(key)
+        if value is None:
+            return -1
+        return int(value)
 
 
 class FakeRedisBroken:
-    async def incr(self, key):
-        raise ConnectionError("redis down")
-
-    async def expire(self, key, ttl):
+    async def eval(self, script, numkeys, key, ttl):
         raise ConnectionError("redis down")
 
 
 class TestRedisBackend:
     @pytest.mark.asyncio
-    async def test_incr_sets_ttl_only_on_first_hit(self):
+    async def test_first_increment_sets_expiration(self):
         client = FakeRedisOK()
         backend = RedisRateLimitBackend(client)
         assert await backend.incr_with_ttl("k", 42) == 1
-        assert client.ttls["k"] == 42
+        assert client.ttls["k"] == 42.0
+        # Exactly one eval performed the atomic increment + expiry.
+        assert len(client.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_subsequent_increments_do_not_extend_window(self):
+        client = FakeRedisOK()
+        backend = RedisRateLimitBackend(client)
+        await backend.incr_with_ttl("k", 42)
+        # Simulate window elapsing partway: TTL shrinks below the original 42.
+        client.ttls["k"] = 30.0
         await backend.incr_with_ttl("k", 42)
         await backend.incr_with_ttl("k", 42)
         assert client.counts["k"] == 3
-        # expire must have been called exactly once for the window start.
-        expire_calls = [c for c in client.calls if c[0] == "expire"]
-        assert len(expire_calls) == 1
+        # The original (shrinking) window is preserved, not reset to 42.
+        assert client.ttls["k"] == 30.0
+        assert len(client.calls) == 3
+
+    @pytest.mark.asyncio
+    async def test_pre_existing_key_without_ttl_is_repaired(self):
+        client = FakeRedisOK()
+        # A crash between INCR and EXPIRE left a counter with no expiry.
+        client.seed("k", count=5, ttl=None)
+        backend = RedisRateLimitBackend(client)
+        assert await backend.incr_with_ttl("k", 42) == 6
+        # TTL repair applied the full window again for the repaired key.
+        assert client.ttls["k"] == 42.0
+        # A further ordinary increment keeps the repaired window.
+        client.ttls["k"] = 20.0
+        assert await backend.incr_with_ttl("k", 42) == 7
+        assert client.ttls["k"] == 20.0
+
+    @pytest.mark.asyncio
+    async def test_negative_ttl_key_is_repaired_on_next_increment(self):
+        client = FakeRedisOK()
+        client.seed("k", count=2, ttl=-1)
+        backend = RedisRateLimitBackend(client)
+        assert await backend.incr_with_ttl("k", 42) == 3
+        assert client.ttls["k"] == 42.0
 
     @pytest.mark.asyncio
     async def test_backend_failure_raises_and_never_permits(self):
         backend = RedisRateLimitBackend(FakeRedisBroken())
         with pytest.raises(RateLimitBackendError):
             await backend.incr_with_ttl("k", 60)
+
 
 
 class TestOtpRateLimiter:
@@ -209,6 +261,17 @@ class TestOtpRateLimiter:
             assert raw_ip not in key
             assert "0912" not in key
         assert all(key.startswith("otp:rl:") for key in keys)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_redis_increments_produce_unique_counts(self):
+        client = FakeRedisOK()
+        backend = RedisRateLimitBackend(client)
+        counts = await asyncio.gather(
+            *[backend.incr_with_ttl("k", 60) for _ in range(20)]
+        )
+        assert sorted(counts) == list(range(1, 21))
+        assert client.ttls["k"] == 60.0
+
 
     @pytest.mark.asyncio
     async def test_concurrent_requests_cannot_slip_under_limit(self):

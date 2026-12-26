@@ -7,8 +7,9 @@ Independent, configurable limits for the public OTP endpoints:
 - Per-installation (opaque client UUID, never the sole control).
 
 Backends:
-- ``RedisRateLimitBackend`` — atomic INCR + EXPIRE window counters backed by
-  the existing Redis infrastructure.  Any Redis failure raises
+- ``RedisRateLimitBackend`` — a single Lua ``EVAL`` performs the windowed
+  counter increment, first-hit expiry, and TTL repair atomically over the
+  existing Redis infrastructure.  Any Redis failure raises
   :class:`RateLimitBackendError`; callers must fail CLOSED (503), never
   silently bypass the control.
 - ``InMemoryRateLimitBackend`` — per-process window counters for local/test
@@ -55,27 +56,46 @@ class RateLimitBackend(Protocol):
 
 
 class RedisRateLimitBackend:
-    """Redis INCR/EXPIRE window backend.
+    """Atomic Redis window backend (single Lua script).
 
-    Uses the plain ``incr``/``expire`` calls on an existing async Redis
-    client; the increment itself is atomic, and the TTL is set on the first
-    hit of each window.  All Redis errors surface as
-    :class:`RateLimitBackendError` so endpoints can fail closed with 503.
+    One ``EVAL`` performs INCR, TTL inspection, and (when needed) EXPIRE as
+    a single atomic operation, so a process failure between incrementing and
+    expiring can never leave a counter key without a TTL:
+
+    - INCR atomically increments the counter.
+    - On the first hit (``count == 1``) the window TTL is set.
+    - A pre-existing key with no expiry (``TTL == -1``) is repaired by
+      applying the window TTL, restoring bounded window semantics.
+    - Ordinary subsequent increments neither reset nor extend the window.
+    - The script returns the counter value, matching the Python contract.
+
+    All Redis errors surface as :class:`RateLimitBackendError` so endpoints
+    can fail closed with 503.
     """
+
+    _LUA_INCR_WITH_TTL = """
+local count = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if count == 1 or ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
 
     def __init__(self, client) -> None:
         self._client = client
 
     async def incr_with_ttl(self, key: str, ttl_seconds: int) -> int:
         try:
-            count = int(await self._client.incr(key))
-            if count == 1:
-                await self._client.expire(key, ttl_seconds)
-            return count
+            count = await self._client.eval(
+                self._LUA_INCR_WITH_TTL, 1, key, ttl_seconds
+            )
+            return int(count)
         except RateLimitBackendError:
             raise
         except Exception as exc:  # noqa: BLE001 - backend failure boundary
             raise RateLimitBackendError("Redis rate-limit backend failed.") from exc
+
 
 
 class InMemoryRateLimitBackend:
