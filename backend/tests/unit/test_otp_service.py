@@ -1,4 +1,15 @@
-"""Unit tests for OTP service, phone normalization, and Faraz SMS adapter."""
+"""Unit tests for OTP service, phone normalization, Faraz adapter, and security fixes.
+
+Covers:
+- Phone normalization (various Iranian formats, Persian/Arabic digits).
+- OTP crypto (fingerprint, digest, verify, generate).
+- FakeSmsProvider.
+- OtpService.verify_otp: phone binding (critical security fix).
+- OtpService.verify_otp: attempt counting.
+- OtpService.verify_otp: expiry, max-attempts, not-found.
+- OtpService.request_otp: resend cooldown, SMS failure.
+- Faraz URL validation (strict hostname check, SSRF prevention).
+"""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +29,7 @@ from app.domains.identity.otp_service import (
     OtpExpired,
     OtpInvalid,
     OtpMaxAttemptsExceeded,
+    OtpPhoneMismatch,
     OtpService,
     OtpTooSoon,
     SmsSendError,
@@ -168,6 +180,57 @@ class TestFakeSmsProvider:
 
 
 # ---------------------------------------------------------------------------
+# Faraz URL validation tests (security fix: strict hostname check)
+# ---------------------------------------------------------------------------
+
+class TestFarazUrlValidation:
+    def _make_provider(self, base_url):
+        from app.providers.sms.faraz import FarazSmsProvider
+        import httpx
+        return FarazSmsProvider(
+            api_key="key",
+            originator="line",
+            pattern_code="uid",
+            base_url=base_url,
+            client=httpx.AsyncClient(),  # won't be used
+        )
+
+    def test_valid_url_accepted(self):
+        p = self._make_provider("https://api.iranpayamak.com")
+        assert "api.iranpayamak.com" in p._url
+
+    def test_http_rejected(self):
+        with pytest.raises(ValueError, match="scheme"):
+            self._make_provider("http://api.iranpayamak.com")
+
+    def test_lookalike_subdomain_rejected(self):
+        with pytest.raises(ValueError, match="host"):
+            self._make_provider("https://api.iranpayamak.com.evil.com")
+
+    def test_userinfo_tricks_rejected(self):
+        # e.g. https://api.iranpayamak.com@evil.com
+        with pytest.raises(ValueError):
+            self._make_provider("https://api.iranpayamak.com@evil.com")
+
+    def test_alternate_port_rejected(self):
+        with pytest.raises(ValueError, match="port"):
+            self._make_provider("https://api.iranpayamak.com:9999")
+
+    def test_path_in_base_rejected(self):
+        with pytest.raises(ValueError, match="path"):
+            self._make_provider("https://api.iranpayamak.com/custom")
+
+    def test_trailing_slash_accepted(self):
+        # Trailing slash only should not be treated as a meaningful path.
+        p = self._make_provider("https://api.iranpayamak.com/")
+        assert "api.iranpayamak.com" in p._url
+
+    def test_different_host_rejected(self):
+        with pytest.raises(ValueError, match="host"):
+            self._make_provider("https://api.otherprovider.com")
+
+
+# ---------------------------------------------------------------------------
 # OtpService integration tests (using mock DB session)
 # ---------------------------------------------------------------------------
 
@@ -175,7 +238,16 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def _make_challenge(*, status="sent", attempt_count=0, max_attempts=5, expires_delta_s=120):
+def _make_challenge(
+    *,
+    status="sent",
+    attempt_count=0,
+    max_attempts=5,
+    expires_delta_s=120,
+    phone="+989121234567",
+    secret=None,
+):
+    _s = secret or _SECRET
     challenge = MagicMock()
     challenge.id = uuid.uuid4()
     challenge.correlation_id = uuid.uuid4()
@@ -185,16 +257,18 @@ def _make_challenge(*, status="sent", attempt_count=0, max_attempts=5, expires_d
     challenge.expires_at = _now() + timedelta(seconds=expires_delta_s)
     challenge.resend_after = _now() - timedelta(seconds=10)  # already past cooldown
     challenge.otp_digest = compute_otp_digest(
-        "123456", challenge_id=challenge.id, hmac_secret=_SECRET
+        "123456", challenge_id=challenge.id, hmac_secret=_s
     )
+    challenge.phone_fingerprint = compute_phone_fingerprint(phone, hmac_secret=_s)
+    challenge.purpose = "login"
     return challenge
 
 
 class TestOtpServiceVerify:
-    def _service(self, provider=None):
+    def _service(self, provider=None, secret=None):
         return OtpService(
             sms_provider=provider or FakeSmsProvider(),
-            hmac_secret=_SECRET,
+            hmac_secret=secret or _SECRET,
             ttl_seconds=120,
             max_attempts=5,
             resend_cooldown_seconds=60,
@@ -203,44 +277,116 @@ class TestOtpServiceVerify:
     @pytest.mark.asyncio
     async def test_verify_correct_code_marks_verified(self):
         service = self._service()
-        challenge = _make_challenge()
+        phone = "+989121234567"
+        challenge = _make_challenge(phone=phone)
         db = AsyncMock()
 
-        async def flush():
-            pass
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+        repo.increment_attempt_atomic = AsyncMock(return_value=1)
+        repo.mark_verified = AsyncMock()
+        repo.mark_failed = AsyncMock()
 
-        db.flush = flush
-
-        with patch.object(
-            service, "_OtpService__get_repo_by_correlation", create=True
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
         ):
-            # Directly patch the repository method via constructor injection.
-            repo = AsyncMock()
-            repo.get_by_correlation_id = AsyncMock(return_value=challenge)
-            repo.increment_attempt = AsyncMock()
-            repo.mark_verified = AsyncMock()
-            repo.mark_failed = AsyncMock()
+            await service.verify_otp(
+                db=db,
+                correlation_id=challenge.correlation_id,
+                submitted_code="123456",
+                canonical_phone=phone,
+            )
+            repo.mark_verified.assert_called_once()
 
-            with patch(
-                "app.domains.identity.otp_service.OtpChallengeRepository",
-                return_value=repo,
-            ):
+    @pytest.mark.asyncio
+    async def test_phone_mismatch_raises_otp_phone_mismatch(self):
+        """CRITICAL: OTP for phone A must not authenticate phone B."""
+        service = self._service()
+        phone_a = "+989121234567"
+        phone_b = "+989129999999"
+        challenge = _make_challenge(phone=phone_a)
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            with pytest.raises(OtpPhoneMismatch):
                 await service.verify_otp(
                     db=db,
                     correlation_id=challenge.correlation_id,
                     submitted_code="123456",
+                    canonical_phone=phone_b,  # different phone!
                 )
-                repo.mark_verified.assert_called_once()
+            # Must not increment attempt or mark verified for wrong phone.
+            repo.increment_attempt_atomic.assert_not_called()
+            repo.mark_verified.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_correct_otp_correct_phone_authenticates(self):
+        """OTP for phone A authenticates phone A — positive case."""
+        service = self._service()
+        phone = "+989121234567"
+        challenge = _make_challenge(phone=phone)
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+        repo.increment_attempt_atomic = AsyncMock(return_value=1)
+        repo.mark_verified = AsyncMock()
+        repo.mark_failed = AsyncMock()
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            await service.verify_otp(
+                db=db,
+                correlation_id=challenge.correlation_id,
+                submitted_code="123456",
+                canonical_phone=phone,
+            )
+            repo.mark_verified.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_purpose_mismatch_raises_not_found(self):
+        """A challenge with purpose 'phone_change' cannot be used for 'login'."""
+        service = self._service()
+        phone = "+989121234567"
+        challenge = _make_challenge(phone=phone)
+        challenge.purpose = "phone_change"
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            with pytest.raises(OtpChallengeNotFound):
+                await service.verify_otp(
+                    db=db,
+                    correlation_id=challenge.correlation_id,
+                    submitted_code="123456",
+                    canonical_phone=phone,
+                    purpose="login",
+                )
 
     @pytest.mark.asyncio
     async def test_verify_wrong_code_raises_otp_invalid(self):
         service = self._service()
-        challenge = _make_challenge(attempt_count=0, max_attempts=5)
+        phone = "+989121234567"
+        challenge = _make_challenge(attempt_count=0, max_attempts=5, phone=phone)
         db = AsyncMock()
 
         repo = AsyncMock()
-        repo.get_by_correlation_id = AsyncMock(return_value=challenge)
-        repo.increment_attempt = AsyncMock(side_effect=lambda c: setattr(c, 'attempt_count', c.attempt_count + 1))
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+        repo.increment_attempt_atomic = AsyncMock(return_value=1)
         repo.mark_failed = AsyncMock()
         repo.mark_verified = AsyncMock()
 
@@ -253,17 +399,19 @@ class TestOtpServiceVerify:
                     db=db,
                     correlation_id=challenge.correlation_id,
                     submitted_code="000000",
+                    canonical_phone=phone,
                 )
             assert exc_info.value.attempts_remaining >= 0
 
     @pytest.mark.asyncio
     async def test_verify_expired_raises_otp_expired(self):
         service = self._service()
-        challenge = _make_challenge(expires_delta_s=-1)  # already expired
+        phone = "+989121234567"
+        challenge = _make_challenge(expires_delta_s=-1, phone=phone)  # already expired
         db = AsyncMock()
 
         repo = AsyncMock()
-        repo.get_by_correlation_id = AsyncMock(return_value=challenge)
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
 
         with patch(
             "app.domains.identity.otp_service.OtpChallengeRepository",
@@ -274,16 +422,18 @@ class TestOtpServiceVerify:
                     db=db,
                     correlation_id=challenge.correlation_id,
                     submitted_code="123456",
+                    canonical_phone=phone,
                 )
 
     @pytest.mark.asyncio
     async def test_verify_max_attempts_raises(self):
         service = self._service()
-        challenge = _make_challenge(attempt_count=5, max_attempts=5)
+        phone = "+989121234567"
+        challenge = _make_challenge(attempt_count=5, max_attempts=5, phone=phone)
         db = AsyncMock()
 
         repo = AsyncMock()
-        repo.get_by_correlation_id = AsyncMock(return_value=challenge)
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
         repo.mark_failed = AsyncMock()
 
         with patch(
@@ -295,7 +445,36 @@ class TestOtpServiceVerify:
                     db=db,
                     correlation_id=challenge.correlation_id,
                     submitted_code="123456",
+                    canonical_phone=phone,
                 )
+
+    @pytest.mark.asyncio
+    async def test_atomic_increment_exceeding_max_raises(self):
+        """When atomic increment pushes count above max, raise OtpMaxAttemptsExceeded."""
+        service = self._service()
+        phone = "+989121234567"
+        # attempt_count=4, max_attempts=5; atomic increment returns 6 (simulating race).
+        challenge = _make_challenge(attempt_count=4, max_attempts=5, phone=phone)
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+        # Atomic increment returns 6 (above max), simulating a concurrent request.
+        repo.increment_attempt_atomic = AsyncMock(return_value=6)
+        repo.mark_failed = AsyncMock()
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            with pytest.raises(OtpMaxAttemptsExceeded):
+                await service.verify_otp(
+                    db=db,
+                    correlation_id=challenge.correlation_id,
+                    submitted_code="123456",
+                    canonical_phone=phone,
+                )
+            repo.mark_failed.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_verify_not_found_raises(self):
@@ -303,7 +482,7 @@ class TestOtpServiceVerify:
         db = AsyncMock()
 
         repo = AsyncMock()
-        repo.get_by_correlation_id = AsyncMock(return_value=None)
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=None)
 
         with patch(
             "app.domains.identity.otp_service.OtpChallengeRepository",
@@ -314,6 +493,7 @@ class TestOtpServiceVerify:
                     db=db,
                     correlation_id=uuid.uuid4(),
                     submitted_code="123456",
+                    canonical_phone="+989121234567",
                 )
 
     @pytest.mark.asyncio
@@ -361,4 +541,52 @@ class TestOtpServiceVerify:
                     db=db,
                     canonical_phone="+989121234567",
                     national_phone="09121234567",
+                )
+
+    @pytest.mark.asyncio
+    async def test_phone_a_otp_cannot_authenticate_phone_b(self):
+        """Regression test: OTP for +98912... must not work for +98913..."""
+        service = self._service()
+        phone_a = "+989121234567"
+        phone_b = "+989131234567"
+        challenge = _make_challenge(phone=phone_a)
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            # Attempt to verify with phone_b but the challenge belongs to phone_a.
+            with pytest.raises(OtpPhoneMismatch):
+                await service.verify_otp(
+                    db=db,
+                    correlation_id=challenge.correlation_id,
+                    submitted_code="123456",  # correct OTP for phone_a
+                    canonical_phone=phone_b,
+                )
+
+    @pytest.mark.asyncio
+    async def test_verified_challenge_cannot_be_reused(self):
+        """A consumed challenge must reject subsequent verification."""
+        service = self._service()
+        phone = "+989121234567"
+        challenge = _make_challenge(status="verified", phone=phone)
+        db = AsyncMock()
+
+        repo = AsyncMock()
+        repo.get_by_correlation_id_for_update = AsyncMock(return_value=challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            with pytest.raises(OtpChallengeNotFound):
+                await service.verify_otp(
+                    db=db,
+                    correlation_id=challenge.correlation_id,
+                    submitted_code="123456",
+                    canonical_phone=phone,
                 )

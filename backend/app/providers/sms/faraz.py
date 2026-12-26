@@ -18,12 +18,14 @@ Security rules:
 - OTP code is NEVER logged.
 - Recipient number is logged only as a masked prefix.
 - Provider response body is validated but never forwarded to callers.
-- Base URL is a fixed allowlist; it cannot be overridden from user input.
+- Base URL is validated by parsing the actual hostname to prevent SSRF via
+  lookalike domains, URL tricks, alternate ports, or HTTP downgrades.
 """
 from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -31,9 +33,47 @@ from app.providers.sms.base import SmsDeliveryError
 
 logger = logging.getLogger(__name__)
 
-_ALLOWED_BASE_URL = "https://api.iranpayamak.com"
+_ALLOWED_HOST = "api.iranpayamak.com"
+_ALLOWED_SCHEME = "https"
 _PATTERN_PATH = "/ws/v1/sms/pattern"
 _DEFAULT_TIMEOUT = 15.0
+
+
+def _validate_base_url(url: str) -> str:
+    """Parse and validate the Faraz base URL.
+
+    Rejects:
+    - Non-HTTPS schemes (prevents HTTP downgrade).
+    - Any host other than exactly ``api.iranpayamak.com`` (prevents SSRF via
+      lookalike domains such as api.iranpayamak.com.evil.com or
+      api.iranpayamak.com@evil.com).
+    - Explicit non-standard ports.
+    - User-info components (URL credential injection).
+    - Non-empty paths in the base URL.
+
+    Returns the normalized base URL with trailing slash removed.
+    """
+    parsed = urlparse(url)
+
+    if parsed.scheme != _ALLOWED_SCHEME:
+        raise ValueError(
+            f"FARAZ_BASE_URL scheme must be '{_ALLOWED_SCHEME}', got {parsed.scheme!r}."
+        )
+    if parsed.hostname != _ALLOWED_HOST:
+        raise ValueError(
+            f"FARAZ_BASE_URL host must be exactly '{_ALLOWED_HOST}', got {parsed.hostname!r}."
+        )
+    if parsed.port is not None:
+        raise ValueError(
+            f"FARAZ_BASE_URL must not specify a non-standard port, got {parsed.port!r}."
+        )
+    if parsed.username or parsed.password:
+        raise ValueError("FARAZ_BASE_URL must not contain user-info credentials.")
+    if parsed.path and parsed.path not in ("", "/"):
+        raise ValueError(
+            f"FARAZ_BASE_URL must not include a path component, got {parsed.path!r}."
+        )
+    return f"{_ALLOWED_SCHEME}://{_ALLOWED_HOST}"
 
 
 class FarazSmsProvider:
@@ -49,20 +89,16 @@ class FarazSmsProvider:
         api_key: str,
         originator: str,
         pattern_code: str,
-        base_url: str = _ALLOWED_BASE_URL,
+        base_url: str = f"{_ALLOWED_SCHEME}://{_ALLOWED_HOST}",
         timeout_seconds: float = _DEFAULT_TIMEOUT,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        # Validate that the base URL is an allowed endpoint to prevent SSRF.
-        if not base_url.startswith(_ALLOWED_BASE_URL):
-            raise ValueError(
-                f"FARAZ_BASE_URL must start with {_ALLOWED_BASE_URL!r}. "
-                "Override is only permitted for the official Faraz endpoint."
-            )
+        # Strict hostname validation prevents SSRF.
+        validated_base = _validate_base_url(base_url)
         self._api_key = api_key
         self._originator = originator
         self._pattern_code = pattern_code
-        self._url = base_url.rstrip("/") + _PATTERN_PATH
+        self._url = validated_base + _PATTERN_PATH
         self._timeout = timeout_seconds
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._own_client = client is None

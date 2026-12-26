@@ -9,6 +9,7 @@
 | ARCH-CONFLICT-03 | Sync conflict policy: automatic merge vs user decision for ambiguous | C-06, C-08 | Simple conflicts auto-merged per C-06; ambiguous conflicts presented to user per C-08 workflow | RESOLVED (LOCKED per C-06/C-08) |
 | ARCH-CONFLICT-04 | Reminder creation: separate vs simultaneous with Task in same transaction | C-08, L-16 | Reminder and Task created in same transaction per L-16; failure rolls back both | RESOLVED (LOCKED per L-16) |
 | ARCH-CONFLICT-05 | Message retention: until event date vs after event date policy | C-01, L-14 | Source messages kept until event date per C-01; post-event permanent deletion per L-14; Task and Reminder remain independent | RESOLVED (LOCKED per C-01/L-14) |
+| ARCH-CONFLICT-06 | Alembic revision-ID collision: OTP branch and search branch both numbered `0012` descending from `0011_sms_intelligence` | C-01 (schema/migrations), L-13 (OTP) | OTP migration renumbered to `0013_otp_challenges` (down_revision `0011_sms_intelligence`); a single `alembic merge` migration is required at merge time when both `0012_research_engine` and `0013_otp_challenges` exist. Neither branch creates a parallel table; `otp_challenges` is an additive extension. | RESOLVED (renumbered; merge migration required at integration) |
 
 **Note**: C-19 and C-21 removed from all references per F.9 instructions. Only C-01 through C-12 are valid contract identifiers.
 

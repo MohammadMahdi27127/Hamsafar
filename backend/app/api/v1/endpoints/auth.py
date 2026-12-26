@@ -145,6 +145,11 @@ async def verify_otp(
     same token pair as other authentication endpoints.  On failure,
     returns a generic error that does not reveal whether the phone is
     registered.
+
+    SECURITY: OTP consumption and account/session creation happen in the
+    same database transaction.  A failure after OTP consumption but before
+    session issuance rolls back the whole transaction, so the OTP challenge
+    reverts to its unconsumed state and the user may retry.
     """
     if not settings.database_configured:
         raise DependencyUnavailableError("Database is not configured.")
@@ -157,19 +162,32 @@ async def verify_otp(
             details=[{"field": "phone_number", "type": "format"}],
         )
 
+    from app.domains.identity.otp_service import OtpPhoneMismatch
+
     try:
         await otp_service.verify_otp(
             db=db,
             correlation_id=body.correlation_id,
             submitted_code=body.otp_code,
+            canonical_phone=canonical,
+            purpose="login",
         )
-    except (OtpChallengeNotFound, OtpExpired):
+    except (OtpChallengeNotFound, OtpExpired, OtpPhoneMismatch):
+        # Persist any state transition (e.g. expired) before responding so the
+        # security-relevant counter/status is durable even on failure.
+        await db.commit()
+        # Generic response: do not reveal which specific check failed.
         from app.core.errors import UnauthenticatedError
         raise UnauthenticatedError("OTP code is invalid or has expired.")
     except OtpMaxAttemptsExceeded:
+        # The challenge lock (status=failed, attempt_count=max) is a security
+        # control and MUST survive this failure; commit before responding.
+        await db.commit()
         from app.core.errors import UnauthenticatedError
         raise UnauthenticatedError("Too many incorrect attempts. Please request a new code.")
     except OtpInvalid as exc:
+        # Persist the atomic attempt increment before returning the error.
+        await db.commit()
         from fastapi.responses import JSONResponse
         return JSONResponse(
             status_code=401,
@@ -184,10 +202,12 @@ async def verify_otp(
             },
         )
 
-    await db.commit()
-
-    # OTP verified — create or resume the account.
-    result = await service.authenticate_with_otp(
+    # OTP verified — create or resume the account IN THE SAME TRANSACTION.
+    # authenticate_with_otp uses its own _transaction() context manager
+    # which opens a new session; we pass the existing db session directly
+    # to keep OTP consumption and account creation atomic.
+    result = await service.authenticate_with_otp_in_session(
+        db=db,
         phone_e164=canonical,
         installation_id=body.installation_id,
         platform=body.platform,
@@ -195,6 +215,8 @@ async def verify_otp(
         os_version=body.os_version,
         device_label=body.device_label,
     )
+    # The session_scope in get_db_session commits here on success,
+    # rolling back both OTP consumption and account creation on any error.
     return result
 
 

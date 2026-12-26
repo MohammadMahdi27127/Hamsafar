@@ -151,70 +151,126 @@ class IdentityService:
     ) -> dict:
         """Create or resume an account after successful OTP verification.
 
-        Called by the OTP verify endpoint immediately after
-        :meth:`OtpService.verify_otp` succeeds within the same transaction.
-        The phone has already been validated and normalised.
+        Opens its own transaction.  Use :meth:`authenticate_with_otp_in_session`
+        when the OTP consumption and account creation must share a session
+        (the preferred path for atomicity).
         """
         now = self._now()
         async with self._transaction() as db:
-            repo = IdentityRepository(db)
-            # Look up or create the user (single-phone uniqueness enforced by DB).
-            user = await repo.get_user_by_phone(phone_e164)
-            if user is None:
-                user = await repo.create_user(
-                    phone_e164=phone_e164,
-                    display_name=None,
-                    now=now,
-                )
-                # Provision memory profile and storage quota (Phase 4).
-                from app.domains.memory.service import MemoryService
-                from app.domains.memory.repository import MemoryRepository
-                from app.domains.storage.repository import StorageRepository
-                memory_repo = MemoryRepository(db)
-                memory_service = MemoryService(memory_repo)
-                await memory_service.provision_on_user_creation(user.id)
-                await StorageRepository(db).ensure_quota(user.id)
-            elif user.status != "active":
-                raise ForbiddenError("User account is not active.")
-
-            device = await repo.get_device_by_installation(user.id, installation_id)
-            if device is None:
-                device = await repo.create_device(
-                    user_id=user.id,
-                    installation_id=installation_id,
-                    platform=platform,
-                    app_version=app_version,
-                    os_version=os_version,
-                    device_label=device_label,
-                    now=now,
-                )
-            else:
-                if device.status != "active":
-                    raise ForbiddenError("Device is revoked.")
-                device = await repo.update_device(
-                    device,
-                    platform=platform,
-                    app_version=app_version,
-                    os_version=os_version,
-                    device_label=device_label,
-                    last_seen_at=now,
-                )
-
-            refresh_token = generate_refresh_token()
-            session = await repo.create_session(
-                user_id=user.id,
-                device_id=device.id,
-                refresh_token_hash=hash_token(refresh_token),
-                now=now,
-                expires_at=now + timedelta(seconds=self._session_ttl),
-            )
-            return self._issue_pair(
-                session_id=session.id,
-                user_id=user.id,
-                device_id=device.id,
-                refresh_token=refresh_token,
+            return await self._authenticate_with_otp_core(
+                db=db,
+                phone_e164=phone_e164,
+                installation_id=installation_id,
+                platform=platform,
+                app_version=app_version,
+                os_version=os_version,
+                device_label=device_label,
                 now=now,
             )
+
+    async def authenticate_with_otp_in_session(
+        self,
+        *,
+        db,
+        phone_e164: str,
+        installation_id: uuid.UUID,
+        platform: str = "android",
+        app_version: str | None = None,
+        os_version: str | None = None,
+        device_label: str | None = None,
+    ) -> dict:
+        """Create or resume an account using the caller-provided DB session.
+
+        This is the preferred path: the OTP endpoint passes the same session
+        that was used to consume the OTP challenge, so both OTP consumption
+        and account/session creation happen in one atomic transaction.  A
+        failure after OTP consumption rolls back both operations; the user
+        may retry.
+        """
+        now = self._now()
+        return await self._authenticate_with_otp_core(
+            db=db,
+            phone_e164=phone_e164,
+            installation_id=installation_id,
+            platform=platform,
+            app_version=app_version,
+            os_version=os_version,
+            device_label=device_label,
+            now=now,
+        )
+
+    async def _authenticate_with_otp_core(
+        self,
+        *,
+        db,
+        phone_e164: str,
+        installation_id: uuid.UUID,
+        platform: str = "android",
+        app_version: str | None = None,
+        os_version: str | None = None,
+        device_label: str | None = None,
+        now: datetime,
+    ) -> dict:
+        """Shared core logic for OTP-based account resolution and session issuance."""
+        repo = IdentityRepository(db)
+        # Look up or create the user (single-phone uniqueness enforced by DB).
+        user = await repo.get_user_by_phone(phone_e164)
+        if user is None:
+            user = await repo.create_user(
+                phone_e164=phone_e164,
+                display_name=None,
+                now=now,
+            )
+            # Provision memory profile and storage quota (Phase 4).
+            from app.domains.memory.service import MemoryService
+            from app.domains.memory.repository import MemoryRepository
+            from app.domains.storage.repository import StorageRepository
+            memory_repo = MemoryRepository(db)
+            memory_service = MemoryService(memory_repo)
+            await memory_service.provision_on_user_creation(user.id)
+            await StorageRepository(db).ensure_quota(user.id)
+        elif user.status != "active":
+            raise ForbiddenError("User account is not active.")
+
+        device = await repo.get_device_by_installation(user.id, installation_id)
+        device = await repo.get_device_by_installation(user.id, installation_id)
+        if device is None:
+            device = await repo.create_device(
+                user_id=user.id,
+                installation_id=installation_id,
+                platform=platform,
+                app_version=app_version,
+                os_version=os_version,
+                device_label=device_label,
+                now=now,
+            )
+        else:
+            if device.status != "active":
+                raise ForbiddenError("Device is revoked.")
+            device = await repo.update_device(
+                device,
+                platform=platform,
+                app_version=app_version,
+                os_version=os_version,
+                device_label=device_label,
+                last_seen_at=now,
+            )
+
+        refresh_token = generate_refresh_token()
+        session = await repo.create_session(
+            user_id=user.id,
+            device_id=device.id,
+            refresh_token_hash=hash_token(refresh_token),
+            now=now,
+            expires_at=now + timedelta(seconds=self._session_ttl),
+        )
+        return self._issue_pair(
+            session_id=session.id,
+            user_id=user.id,
+            device_id=device.id,
+            refresh_token=refresh_token,
+            now=now,
+        )
 
     # -- provisioning (development-only bootstrap) -----------------------
     async def create_dev_session(

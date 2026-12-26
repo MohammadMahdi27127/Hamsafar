@@ -12,6 +12,11 @@ Responsibilities:
 The raw OTP lives only in memory within :meth:`OtpService.request_otp`
 for the duration of the call; it is never written to any persistent
 store, log, or API response.
+
+SECURITY: :meth:`OtpService.verify_otp` requires the caller to supply the
+canonical phone number.  The service recomputes its fingerprint and compares
+it in constant-time against the fingerprint stored in the challenge.  An OTP
+issued to phone A cannot authenticate phone B.
 """
 from __future__ import annotations
 
@@ -69,6 +74,14 @@ class OtpMaxAttemptsExceeded(Exception):
 
 class OtpChallengeNotFound(Exception):
     """The correlation_id does not match any active challenge."""
+
+
+class OtpPhoneMismatch(Exception):
+    """The phone number supplied during verification does not match the challenge.
+
+    This is treated as an authentication failure — the caller must never
+    reveal which specific check failed to the client.
+    """
 
 
 class SmsSendError(Exception):
@@ -147,11 +160,20 @@ class OtpChallengeRepository:
         )
         return result.scalar_one_or_none()
 
-    async def get_by_correlation_id(self, correlation_id: uuid.UUID) -> OtpChallenge | None:
+    async def get_by_correlation_id_for_update(self, correlation_id: uuid.UUID) -> OtpChallenge | None:
+        """Fetch with a row-level lock (SELECT … FOR UPDATE).
+
+        PostgreSQL row-level locking prevents concurrent requests from both
+        passing the attempt-count check and both incrementing independently.
+        On SQLite (unit tests) FOR UPDATE is silently ignored, which is
+        acceptable for local unit tests but insufficient evidence for
+        PostgreSQL concurrency; integration tests must use PostgreSQL.
+        """
         from sqlalchemy import select
         result = await self._session.execute(
             select(OtpChallenge)
             .where(OtpChallenge.correlation_id == correlation_id)
+            .with_for_update()
         )
         return result.scalar_one_or_none()
 
@@ -181,6 +203,7 @@ class OtpChallengeRepository:
         expires_at: datetime,
         resend_after: datetime,
         now: datetime,
+        purpose: str = "login",
     ) -> OtpChallenge:
         challenge = OtpChallenge(
             phone_fingerprint=phone_fingerprint,
@@ -191,6 +214,7 @@ class OtpChallengeRepository:
             expires_at=expires_at,
             resend_after=resend_after,
             created_at=now,
+            purpose=purpose,
         )
         self._session.add(challenge)
         await self._session.flush()
@@ -205,9 +229,28 @@ class OtpChallengeRepository:
         challenge.sent_at = now
         await self._session.flush()
 
-    async def increment_attempt(self, challenge: OtpChallenge) -> None:
-        challenge.attempt_count += 1
+    async def increment_attempt_atomic(self, challenge: OtpChallenge) -> int:
+        """Atomically increment attempt_count and return the new value.
+
+        Uses a SQL UPDATE … RETURNING to avoid the read-modify-write
+        race condition present in ORM-only attribute updates.  The object is
+        then refreshed from the DB so Python-side state stays consistent.
+        """
+        from sqlalchemy import update, text as sa_text
+        # Atomic increment via UPDATE; the CHECK constraint on the table
+        # prevents attempt_count from exceeding max_attempts.
+        stmt = (
+            update(OtpChallenge)
+            .where(OtpChallenge.id == challenge.id)
+            .values(attempt_count=OtpChallenge.attempt_count + 1)
+            .returning(OtpChallenge.attempt_count)
+        )
+        result = await self._session.execute(stmt)
+        new_count = result.scalar_one()
+        # Sync the in-memory object so callers see the updated value.
+        challenge.attempt_count = new_count
         await self._session.flush()
+        return new_count
 
     async def mark_failed(self, challenge: OtpChallenge) -> None:
         challenge.status = "failed"
@@ -262,6 +305,7 @@ class OtpService:
         canonical_phone: str,
         national_phone: str,
         request_metadata: str | None = None,
+        purpose: str = "login",
     ) -> OtpRequestResult:
         """Create a new OTP challenge and dispatch via SMS.
 
@@ -291,7 +335,8 @@ class OtpService:
         expires_at = now + timedelta(seconds=self._ttl)
         resend_after = now + timedelta(seconds=self._resend_cooldown)
 
-        # Create the challenge record (digest stored, raw code discarded after).
+        # Create the challenge record.  otp_digest requires challenge.id so
+        # we insert with a placeholder, then update immediately.
         challenge = await repo.create(
             phone_fingerprint=fingerprint,
             otp_digest="PLACEHOLDER",  # patched below after we have the id
@@ -299,6 +344,7 @@ class OtpService:
             expires_at=expires_at,
             resend_after=resend_after,
             now=now,
+            purpose=purpose,
         )
 
         # Compute digest now that we have the stable challenge.id.
@@ -353,24 +399,50 @@ class OtpService:
         db: AsyncSession,
         correlation_id: uuid.UUID,
         submitted_code: str,
+        canonical_phone: str,
+        purpose: str = "login",
     ) -> None:
         """Verify the submitted OTP against the challenge.
 
-        On success the challenge is consumed (status=verified) and
-        the caller is responsible for creating the user/session.
+        SECURITY: ``canonical_phone`` is mandatory.  The service recomputes
+        the phone fingerprint and compares it in constant time against the
+        fingerprint stored in the challenge.  A valid OTP for phone A cannot
+        authenticate phone B.
 
         Raises:
             OtpChallengeNotFound: correlation_id is unknown or not active.
+            OtpPhoneMismatch: phone fingerprint does not match the challenge.
             OtpExpired: challenge TTL has elapsed.
             OtpMaxAttemptsExceeded: too many incorrect attempts.
             OtpInvalid: code is incorrect.
         """
         now = self._now()
         repo = OtpChallengeRepository(db)
-        challenge = await repo.get_by_correlation_id(correlation_id)
+
+        # Lock the row to prevent concurrent modification of attempt_count.
+        challenge = await repo.get_by_correlation_id_for_update(correlation_id)
 
         if challenge is None or challenge.status not in ("pending", "sending", "sent"):
             raise OtpChallengeNotFound("OTP challenge not found or already consumed.")
+
+        # Validate purpose before any other check.
+        if challenge.purpose != purpose:
+            # Treat purpose mismatch as not-found (generic response).
+            raise OtpChallengeNotFound("OTP challenge not found or already consumed.")
+
+        # ── CRITICAL: Validate phone binding ────────────────────────────────
+        # Recompute the fingerprint of the supplied phone and compare in
+        # constant time against the stored fingerprint.  This prevents an
+        # attacker who obtained a valid OTP for phone A from using it to
+        # authenticate as phone B.
+        expected_fp = challenge.phone_fingerprint
+        submitted_fp = compute_phone_fingerprint(canonical_phone, hmac_secret=self._hmac_secret)
+        if not hmac.compare_digest(submitted_fp, expected_fp):
+            # Log without revealing which phone was submitted.
+            logger.warning(
+                "otp_service: phone fingerprint mismatch correlation_id=%s", correlation_id
+            )
+            raise OtpPhoneMismatch("Phone number does not match the challenge.")
 
         if _aware(challenge.expires_at) <= now:
             if challenge.status not in ("expired", "verified", "failed", "cancelled"):
@@ -384,9 +456,16 @@ class OtpService:
                 await db.flush()
             raise OtpMaxAttemptsExceeded("Too many incorrect OTP attempts.")
 
-        # Increment attempt count before verifying (prevents time-of-check
-        # / time-of-use window where concurrent requests both see attempt=0).
-        await repo.increment_attempt(challenge)
+        # ── Atomic attempt increment ─────────────────────────────────────────
+        # Use an atomic UPDATE so concurrent requests cannot both see
+        # attempt_count < max_attempts and both proceed.
+        new_count = await repo.increment_attempt_atomic(challenge)
+
+        # Re-check after the atomic increment: another concurrent request may
+        # have pushed us to max_attempts simultaneously.
+        if new_count > challenge.max_attempts:
+            await repo.mark_failed(challenge)
+            raise OtpMaxAttemptsExceeded("Too many incorrect OTP attempts.")
 
         correct = verify_otp_digest(
             submitted_code,
@@ -396,7 +475,7 @@ class OtpService:
         )
 
         if not correct:
-            remaining = challenge.max_attempts - challenge.attempt_count
+            remaining = challenge.max_attempts - new_count
             if remaining <= 0:
                 await repo.mark_failed(challenge)
                 raise OtpMaxAttemptsExceeded("Too many incorrect OTP attempts.")

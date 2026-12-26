@@ -38,7 +38,9 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
-    debugImplementation("androidx.compose.ui:ui-tooling-preview")
+    // @Preview annotation lives in ui-tooling-preview; it must be available in
+    // all variants (release included), unlike the debug-only renderer.
+    implementation("androidx.compose.ui:ui-tooling-preview")
 
     testImplementation(libs.junit)
     // JVM org.json: android.jar's org.json is stubbed in unit tests.

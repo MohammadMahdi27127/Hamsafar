@@ -3,8 +3,13 @@ package app.hamsafar.android.core.network
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.security.DeviceIdentityStore
 import app.hamsafar.android.core.security.SecureTokenStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,6 +37,16 @@ private class FakeDeviceIdentityStore(
 
 private fun ScriptedArvanServer.Recorded.header(name: String): String? =
     headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+/** Build a hsa1 access token whose JWT payload carries uid/exp (seconds). */
+private fun jwtToken(expSeconds: Long, uid: String = "u1"): String {
+    val payload = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString("""{"uid":"$uid","exp":$expSeconds}""".toByteArray())
+    return "hsa1.$payload.sig"
+}
+
+private val FUTURE_EXP: Long = System.currentTimeMillis() / 1000 + 3600
+private val PAST_EXP: Long = System.currentTimeMillis() / 1000 - 3600
 
 class SessionManagerTest {
 
@@ -199,5 +214,134 @@ class SessionManagerTest {
         assertTrue(session.registerDevice(appVersion = "0.1.0", deviceLabel = "Pixel"))
         assertEquals("Bearer access-1", server.requests.single().header("Authorization"))
         assertEquals("server-device-9", deviceStore.deviceId)
+    }
+
+    @Test
+    fun concurrentAwaitSessionSharesOneBootstrap() = runBlocking {
+        val server = ScriptedArvanServer()
+        // One slow bootstrap response; a second bootstrap would exhaust the
+        // scripted queue and fail, proving single-flight.
+        server.enqueueDelayedJson(
+            200,
+            """{"access_token":"access-1","refresh_token":"refresh-1","user_id":"u1"}""",
+            delayMs = 300,
+        )
+        val tokenStore = FakeTokenStore()
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = true,
+        )
+
+        val results = (1..5).map {
+            async(Dispatchers.IO) { session.awaitSession() }
+        }.awaitAll()
+
+        assertTrue(results.all { it == SessionResult.Success })
+        assertEquals(1, server.requests.size)
+        assertEquals("access-1", tokenStore.access)
+    }
+
+    @Test
+    fun logoutDuringRefreshCannotRestoreSession() = runBlocking {
+        val gate = CountDownLatch(1)
+        val server = ScriptedArvanServer()
+        // The refresh response is held until logout has already run.
+        server.enqueueGatedJson(
+            200,
+            """{"access_token":"access-new","refresh_token":"refresh-new","user_id":"u1"}""",
+            gate,
+        )
+        server.enqueueJson(204, "")
+        val tokenStore = FakeTokenStore().apply {
+            access = jwtToken(PAST_EXP)
+            refresh = "refresh-old"
+        }
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = false,
+        )
+
+        val refreshJob = async(Dispatchers.IO) { session.ensureSession() }
+        while (server.requests.none { it.url.endsWith("/auth/token/refresh") }) {
+            delay(10)
+        }
+        session.logout()
+        gate.countDown()
+        refreshJob.await()
+
+        assertNull(tokenStore.access)
+        assertNull(tokenStore.refresh)
+    }
+
+    @Test
+    fun offlineStartupUsesStoredTokenWithoutNetwork() = runBlocking {
+        val server = ScriptedArvanServer()
+        val valid = jwtToken(FUTURE_EXP)
+        val tokenStore = FakeTokenStore().apply {
+            access = valid
+            refresh = "refresh-1"
+        }
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = false,
+        )
+
+        assertTrue(session.ensureSession())
+        assertTrue(server.requests.isEmpty())
+        assertEquals(valid, tokenStore.access)
+    }
+
+    @Test
+    fun expiredStoredAccessTokenTriggersRefresh() = runBlocking {
+        val server = ScriptedArvanServer()
+        server.enqueueJson(
+            200,
+            """{"access_token":"access-new","refresh_token":"refresh-new","user_id":"u1"}""",
+        )
+        val tokenStore = FakeTokenStore().apply {
+            access = jwtToken(PAST_EXP)
+            refresh = "refresh-old"
+        }
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = false,
+        )
+
+        assertTrue(session.ensureSession())
+        assertEquals("access-new", tokenStore.access)
+        assertEquals("refresh-new", tokenStore.refresh)
+        assertTrue(server.requests.single().url.endsWith("/auth/token/refresh"))
+    }
+
+    @Test
+    fun loginAfterLogoutWorks() = runBlocking {
+        val server = ScriptedArvanServer()
+        server.enqueueJson(200, """{"access_token":"a1","refresh_token":"r1","user_id":"u1"}""")
+        server.enqueueJson(204, "")
+        server.enqueueJson(200, """{"access_token":"a2","refresh_token":"r2","user_id":"u1"}""")
+        val tokenStore = FakeTokenStore()
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = true,
+        )
+
+        assertTrue(session.ensureSession())
+        assertEquals("a1", tokenStore.access)
+
+        session.logout()
+        assertNull(tokenStore.access)
+
+        assertTrue(session.ensureSession())
+        assertEquals("a2", tokenStore.access)
     }
 }

@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 @Composable
 fun AuthFlow(
     viewModel: AuthViewModel,
+    installationId: String,
     onAuthenticated: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -59,7 +60,7 @@ fun AuthFlow(
                 onRequestOtp = { phone ->
                     viewModel.requestOtp(
                         rawPhone = phone,
-                        installationId = java.util.UUID.randomUUID().toString(),
+                        installationId = installationId,
                     )
                 },
             )
@@ -81,12 +82,12 @@ fun AuthFlow(
                     onVerify = { otp ->
                         viewModel.verifyOtp(
                             otpCode = otp,
-                            installationId = java.util.UUID.randomUUID().toString(),
+                            installationId = installationId,
                         )
                     },
                     onResend = {
                         viewModel.resendOtp(
-                            installationId = java.util.UUID.randomUUID().toString(),
+                            installationId = installationId,
                         )
                     },
                     onBack = { viewModel.resetToPhoneEntry() },

@@ -188,6 +188,7 @@ class MainActivity : ComponentActivity() {
                     if (needsAuth && authViewModel != null) {
                         app.hamsafar.android.feature.auth.AuthFlow(
                             viewModel = authViewModel,
+                            installationId = container.deviceIdentityStore.installationId(),
                             onAuthenticated = {
                                 // AuthViewModel already called notifyAuthenticated(); nothing else needed.
                             },

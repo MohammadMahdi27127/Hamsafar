@@ -29,8 +29,6 @@ INFRA_EXCLUSIONS = {
 
 # Contract operations not yet implemented but preserved per architecture.
 DEFERRED_OPERATIONS = {
-    "/auth/otp/request",
-    "/auth/otp/verify",
     "/conversations/{conversation_id}",
     "/agent/runs/{run_id}/messages",
     "/agent/tools/capabilities",

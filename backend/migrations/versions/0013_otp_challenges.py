@@ -1,8 +1,22 @@
-"""Migration 0012: OTP challenges table (Phase L-13 phone authentication).
+"""Migration 0013: OTP challenges table (Phase L-13 phone authentication).
 
 Creates ``otp_challenges`` for the server-side OTP lifecycle.
 Raw OTP codes are never stored; only HMAC-SHA-256 digests.
 Phone numbers are stored as keyed fingerprints.
+
+Revision numbering note:
+  ``0012_research_engine`` exists on ``feature/search-research-engine``
+  and also descends from ``0011_sms_intelligence``.  This migration uses
+  revision ID ``0013_otp_challenges`` to avoid a revision-ID collision when
+  both branches are merged into main.
+
+  Merge procedure (must be done by the person merging both PRs):
+  1. Merge ``feature/search-research-engine`` first (adds 0012_research_engine).
+  2. Then merge this branch; Alembic will show two heads.
+  3. Create a merge migration:
+       alembic merge -m "merge_search_and_otp" 0012_research_engine 0013_otp_challenges
+  4. Commit the generated merge migration file.
+  5. Verify: alembic upgrade head  (must run cleanly on a fresh DB).
 
 Additive migration; downgrade drops the table cleanly.
 """
@@ -11,7 +25,7 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0012_otp_challenges"
+revision: str = "0013_otp_challenges"
 down_revision: Union[str, None] = "0011_sms_intelligence"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
