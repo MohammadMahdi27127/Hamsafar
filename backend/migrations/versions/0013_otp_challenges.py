@@ -37,11 +37,11 @@ _OTP_STATUS = sa.Enum(
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    # Create PostgreSQL enum type only when running against PostgreSQL.
-    if bind.dialect.name == "postgresql":
-        _OTP_STATUS.create(bind, checkfirst=True)
-
+    # The PostgreSQL enum type is created exactly once: `op.create_table`
+    # below declares the `status` column with `_OTP_STATUS`, so SQLAlchemy's
+    # DDL visitor emits `CREATE TYPE otpchallengestatus` as part of the table
+    # creation itself.  Creating it manually here as well would issue the
+    # statement twice and fail with DuplicateObjectError.
     op.create_table(
         "otp_challenges",
         sa.Column("id", sa.Uuid(), nullable=False),

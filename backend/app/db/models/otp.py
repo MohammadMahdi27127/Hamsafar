@@ -24,6 +24,7 @@ import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
+    Enum,
     Index,
     SmallInteger,
     String,
@@ -81,7 +82,11 @@ class OtpChallenge(Base):
     attempt_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False)
 
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    status: Mapped[str] = mapped_column(
+        Enum("pending", "sending", "sent", "verified", "expired", "failed", "cancelled", name="otpchallengestatus"),
+        nullable=False,
+        server_default="pending",
+    )
 
     # RFC 9562 v4 UUID used as the public challenge reference returned to Android.
     correlation_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, default=_uuid)
