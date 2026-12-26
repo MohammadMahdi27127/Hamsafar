@@ -85,6 +85,7 @@ from app.db.models.sms import (  # noqa: F401
     SmsMonitoringHistory,
     SmsExtractionFeedback,
 )
+from app.db.models.otp import OtpChallenge  # noqa: F401
 
 __all__ = [
     "AgentRun",
@@ -131,6 +132,7 @@ __all__ = [
     "SmsMonitoringRule",
     "SmsMonitoringHistory",
     "SmsExtractionFeedback",
+    "OtpChallenge",
 ]
 
 

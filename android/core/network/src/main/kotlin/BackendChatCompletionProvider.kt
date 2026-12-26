@@ -36,6 +36,9 @@ class BackendChatCompletionProvider(
         request.conversationId?.takeIf { it.isNotBlank() }?.let {
             payload.put("conversation_id", it)
         }
+        ChatDiagnostics.d(
+            "complete start: POST /api/v1/agent/runs conversationId=${request.conversationId ?: "new"}"
+        )
 
         val created = when (val result = transport.execute(
             ApiRequest(
@@ -45,10 +48,17 @@ class BackendChatCompletionProvider(
                 bodyJson = payload.toString(),
             ),
         )) {
-            is AppResult.Failure -> return failure(mapTransportFailure(result.error))
+            is AppResult.Failure -> {
+                ChatDiagnostics.w(
+                    "run create transport failure: code=${result.error.code} retryable=${result.error.retryable}"
+                )
+                return failure(mapTransportFailure(result.error))
+            }
             is AppResult.Success -> result.value
         }
+        ChatDiagnostics.d("run create response: status=${created.statusCode}")
         if (created.statusCode !in 200..299) {
+            ChatDiagnostics.w("run create rejected: status=${created.statusCode}")
             return failure(mapHttpError(created.statusCode))
         }
         val accepted = parseObject(created.bodyJson)

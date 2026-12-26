@@ -16,6 +16,7 @@ import app.hamsafar.android.core.designsystem.HamsafarLogo
 import app.hamsafar.android.core.designsystem.HamsafarWordmark
 import app.hamsafar.android.core.designsystem.HamsafarShape
 import app.hamsafar.android.core.designsystem.LocalAppColors
+import app.hamsafar.android.core.network.ChatDiagnostics
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -383,8 +384,13 @@ fun ChatScreen(
         conversationId: String?,
         clientMessageId: String? = null,
     ) {
-        val repo = chatRepository ?: return
+        val repo = chatRepository
+        if (repo == null) {
+            ChatDiagnostics.w("doStream rejected: chatRepository is null")
+            return
+        }
         var failMsg: String? = null
+        ChatDiagnostics.d("doStream start: messages=${history.size} conversationId=${conversationId ?: "new"}")
         val buffer = ChatStreamBuffer()
         fun flush() {
             val chunk = buffer.drain() ?: return
@@ -407,7 +413,7 @@ fun ChatScreen(
                                 failMsg = if (event.retryable) {
                                     "ارتباط با هم‌سفر برقرار نشد. لطفاً دوباره تلاش کنید."
                                 } else {
-                                    "ارسال پیام ناموفق بود."
+                                    event.safeMessage
                                 }
                         }
                     }
@@ -416,7 +422,10 @@ fun ChatScreen(
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { failMsg = "خطا در ارتباط با هم‌سفر. لطفاً دوباره تلاش کنید." }
+        catch (e: Exception) {
+            ChatDiagnostics.w("doStream failed with exception: ${e.javaClass.simpleName}")
+            failMsg = "خطا در ارتباط با هم‌سفر. لطفاً دوباره تلاش کنید."
+        }
         flush()
         state = if (failMsg == null) ChatStateLogic.succeed(state, assistantId)
         else ChatStateLogic.fail(state, assistantId, failMsg!!)
@@ -505,12 +514,14 @@ fun ChatScreen(
         }
 
         if (repo == null) {
+            ChatDiagnostics.w("sendUserText rejected: chatRepository is null")
             state = state.copy(isSending = false, errorMessage = "چت هوشمند در این نسخه فعال نیست.")
             return null
         }
         val aid = UUID.randomUUID().toString()
         state = ChatStateLogic.beginAssistant(state, aid, System.currentTimeMillis())
         onSent?.invoke(aid)
+        ChatDiagnostics.d("sendUserText stream start: assistantId=${aid} conversationId=${cid}")
         sendJob = scope.launch { doStream(history, aid, cid, uid) }
         return aid
     }
@@ -526,7 +537,10 @@ fun ChatScreen(
             return
         }
         val repo = chatRepository
-        if (repo == null) return
+        if (repo == null) {
+            ChatDiagnostics.w("startSend retry rejected: chatRepository is null")
+            return
+        }
         val history = buildList {
             add(ChatProviderMessage(ChatRole.SYSTEM, effectiveSystemPrompt))
             addAll(ChatRepository.toProviderMessages(state.messages))

@@ -104,6 +104,13 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         AuthenticatedApiTransport(baseApiTransport!!, session)
     }
 
+    /**
+     * Public authentication client using the base transport directly.
+     * OTP endpoints do not require an access token; use this, not apiTransport.
+     */
+    val authApiClient: app.hamsafar.android.feature.auth.AuthApiClient? =
+        baseApiTransport?.let { app.hamsafar.android.feature.auth.AuthApiClient(it) }
+
     /** Lazily built once; Room opens the file on first query. */
     val database: HamsafarDatabase by lazy {
         Room.databaseBuilder(appContext, HamsafarDatabase::class.java, DATABASE_NAME)

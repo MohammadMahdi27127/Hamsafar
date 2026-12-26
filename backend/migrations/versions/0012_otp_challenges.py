@@ -1,0 +1,91 @@
+"""Migration 0012: OTP challenges table (Phase L-13 phone authentication).
+
+Creates ``otp_challenges`` for the server-side OTP lifecycle.
+Raw OTP codes are never stored; only HMAC-SHA-256 digests.
+Phone numbers are stored as keyed fingerprints.
+
+Additive migration; downgrade drops the table cleanly.
+"""
+from typing import Sequence, Union
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0012_otp_challenges"
+down_revision: Union[str, None] = "0011_sms_intelligence"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+_OTP_STATUS = sa.Enum(
+    "pending", "sending", "sent", "verified", "expired", "failed", "cancelled",
+    name="otpchallengestatus",
+)
+
+
+def upgrade() -> None:
+    bind = op.get_bind()
+    # Create PostgreSQL enum type only when running against PostgreSQL.
+    if bind.dialect.name == "postgresql":
+        _OTP_STATUS.create(bind, checkfirst=True)
+
+    op.create_table(
+        "otp_challenges",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("phone_fingerprint", sa.String(length=64), nullable=False),
+        sa.Column("otp_digest", sa.String(length=64), nullable=False),
+        sa.Column("attempt_count", sa.SmallInteger(), nullable=False, server_default="0"),
+        sa.Column("max_attempts", sa.SmallInteger(), nullable=False),
+        sa.Column(
+            "status",
+            sa.String(length=16) if bind.dialect.name != "postgresql" else _OTP_STATUS,
+            nullable=False,
+            server_default="pending",
+        ),
+        sa.Column("correlation_id", sa.Uuid(), nullable=False),
+        sa.Column("purpose", sa.String(length=32), nullable=False, server_default="login"),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("(CURRENT_TIMESTAMP)"),
+        ),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("resend_after", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("request_metadata", sa.Text(), nullable=True),
+        sa.CheckConstraint(
+            "attempt_count >= 0 AND attempt_count <= max_attempts",
+            name="ck_otp_challenges_attempt_count",
+        ),
+        sa.CheckConstraint(
+            "expires_at > created_at",
+            name="ck_otp_challenges_expires_after_created",
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("correlation_id", name="uq_otp_challenges_correlation_id"),
+    )
+    op.create_index(
+        "ix_otp_challenges_phone_fingerprint_status",
+        "otp_challenges",
+        ["phone_fingerprint", "status"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_otp_challenges_created_at",
+        "otp_challenges",
+        ["created_at"],
+        unique=False,
+    )
+
+
+def downgrade() -> None:
+    op.drop_index("ix_otp_challenges_created_at", table_name="otp_challenges")
+    op.drop_index(
+        "ix_otp_challenges_phone_fingerprint_status", table_name="otp_challenges"
+    )
+    op.drop_table("otp_challenges")
+
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        _OTP_STATUS.drop(bind, checkfirst=True)

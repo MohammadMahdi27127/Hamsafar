@@ -64,6 +64,38 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
                 logger.warning("ai_not_configured agent_endpoints_will_report_503")
         app.state.identity_service = identity_service
         app.state.agent_components = active_agent_components
+        # Build and wire the OTP service (uses ephemeral secret in non-production).
+        otp_service = None
+        if runtime is not None:
+            from app.domains.identity.otp_service import OtpService
+            # Select SMS provider from configuration.
+            if settings.sms_provider == "faraz" and settings.faraz_configured:
+                from app.providers.sms.faraz import FarazSmsProvider
+                sms_provider = FarazSmsProvider(
+                    api_key=settings.faraz_api_key,
+                    originator=settings.faraz_originator,
+                    pattern_code=settings.faraz_pattern_code,
+                    base_url=settings.faraz_base_url,
+                    timeout_seconds=settings.faraz_timeout_seconds,
+                )
+                logger.info("sms_provider=faraz configured")
+            else:
+                from app.providers.sms.fake import FakeSmsProvider
+                sms_provider = FakeSmsProvider()
+                if settings.environment == "production":
+                    logger.error("sms_provider=fake in production — MISCONFIGURATION")
+                else:
+                    logger.info("sms_provider=fake (development/test mode)")
+            otp_service = OtpService(
+                sms_provider=sms_provider,
+                hmac_secret=settings.otp_hmac_secret_bytes,
+                ttl_seconds=settings.otp_ttl_seconds,
+                max_attempts=settings.otp_max_attempts,
+                resend_cooldown_seconds=settings.otp_resend_cooldown_seconds,
+            )
+            if settings.otp_hmac_secret_ephemeral:
+                logger.warning("otp_hmac_secret_ephemeral process_local_otp_only")
+        app.state.otp_service = otp_service
         try:
             yield
         finally:

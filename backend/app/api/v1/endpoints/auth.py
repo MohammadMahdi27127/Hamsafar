@@ -1,26 +1,204 @@
 """Authentication & session HTTP endpoints (Phase 1 provisional policy).
 
-Implements the documented auth/session surface that is safe without OTP/SMS:
-refresh rotation, logout/logout-all, session listing and per-session
-revocation. ``/auth/dev/session`` is a development-only bootstrap and is
-unavailable unless ``HAMSAFAR_DEV_AUTH_ENABLED=true`` (refused in
-production). OTP request/verify endpoints stay out of scope until the SMS
-provider / final auth phase (L-13).
+Implements the documented auth/session surface:
+- OTP request/verify (phone-number authentication, Phase L-13)
+- refresh rotation, logout/logout-all, session listing and per-session
+  revocation.
+- /auth/dev/session (development-only bootstrap; unavailable in production).
 """
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_settings
-from app.core.errors import NotFoundAppError
+from app.api.deps import get_db_session, get_otp_service, get_settings
+from app.core.errors import NotFoundAppError, ValidationAppError, DependencyUnavailableError
 from app.core.security import require_authenticated_identity
+from app.domains.identity.otp_service import (
+    OtpChallengeNotFound,
+    OtpExpired,
+    OtpInvalid,
+    OtpMaxAttemptsExceeded,
+    OtpTooSoon,
+    SmsSendError,
+)
+from app.domains.identity.phone import normalize_phone_number, mask_phone
 from app.domains.identity.provider import get_identity_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+
+# ─── OTP request / verify ───────────────────────────────────────────────────
+
+class OtpRequestBody(BaseModel):
+    phone_number: str = Field(min_length=7, max_length=20)
+    installation_id: uuid.UUID
+    platform: str = Field(default="android", min_length=1, max_length=20)
+    app_version: str | None = Field(default=None, max_length=40)
+    os_version: str | None = Field(default=None, max_length=40)
+    device_label: str | None = Field(default=None, max_length=120)
+
+
+class OtpRequestResponse(BaseModel):
+    correlation_id: uuid.UUID
+    resend_after: datetime
+    expires_at: datetime
+
+
+class OtpVerifyBody(BaseModel):
+    correlation_id: uuid.UUID
+    otp_code: str = Field(min_length=6, max_length=6)
+    installation_id: uuid.UUID
+    phone_number: str = Field(min_length=7, max_length=20)
+    platform: str = Field(default="android", min_length=1, max_length=20)
+    app_version: str | None = Field(default=None, max_length=40)
+    os_version: str | None = Field(default=None, max_length=40)
+    device_label: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/otp/request", response_model=OtpRequestResponse, status_code=200)
+async def request_otp(
+    body: OtpRequestBody,
+    request: Request,
+    db=Depends(get_db_session),
+    otp_service=Depends(get_otp_service),
+    settings=Depends(get_settings),
+):
+    """Request an OTP SMS for phone-number authentication.
+
+    Does NOT require an existing access token.  Returns a challenge
+    reference (correlation_id) that must be submitted with the OTP.
+    The response is intentionally generic: it does not reveal whether
+    the phone number is already registered.
+    """
+    if not settings.database_configured:
+        raise DependencyUnavailableError("Database is not configured.")
+
+    try:
+        canonical = normalize_phone_number(body.phone_number)
+    except ValidationAppError:
+        # Return a generic error to prevent phone enumeration.
+        raise ValidationAppError(
+            "phone_number must be a valid Iranian mobile number.",
+            details=[{"field": "phone_number", "type": "format"}],
+        )
+
+    from app.domains.identity.phone import phone_to_national_format
+    national = phone_to_national_format(canonical)
+
+    # Collect safe request metadata for rate-limiting / audit.
+    client_ip = getattr(request.state, "client_ip", None) or (
+        request.client.host if request.client else None
+    )
+    metadata = client_ip or ""
+
+    try:
+        result = await otp_service.request_otp(
+            db=db,
+            canonical_phone=canonical,
+            national_phone=national,
+            request_metadata=metadata,
+        )
+        await db.commit()
+    except OtpTooSoon as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": {
+                    "code": "OTP_TOO_SOON",
+                    "message": "Please wait before requesting a new code.",
+                    "retryable": True,
+                    "resend_after": exc.resend_after.isoformat(),
+                    "details": [],
+                    "request_id": getattr(request.state, "request_id", None),
+                }
+            },
+        )
+    except SmsSendError as exc:
+        from app.core.errors import DependencyUnavailableError
+        raise DependencyUnavailableError(
+            "Could not send OTP at this time. Please try again shortly."
+        )
+
+    return OtpRequestResponse(
+        correlation_id=result.correlation_id,
+        resend_after=result.resend_after,
+        expires_at=result.expires_at,
+    )
+
+
+@router.post("/otp/verify", status_code=200)
+async def verify_otp(
+    body: OtpVerifyBody,
+    db=Depends(get_db_session),
+    otp_service=Depends(get_otp_service),
+    service=Depends(get_identity_service),
+    settings=Depends(get_settings),
+):
+    """Verify an OTP code and return an authenticated session.
+
+    Does NOT require an existing access token.  On success, returns the
+    same token pair as other authentication endpoints.  On failure,
+    returns a generic error that does not reveal whether the phone is
+    registered.
+    """
+    if not settings.database_configured:
+        raise DependencyUnavailableError("Database is not configured.")
+
+    try:
+        canonical = normalize_phone_number(body.phone_number)
+    except ValidationAppError:
+        raise ValidationAppError(
+            "phone_number must be a valid Iranian mobile number.",
+            details=[{"field": "phone_number", "type": "format"}],
+        )
+
+    try:
+        await otp_service.verify_otp(
+            db=db,
+            correlation_id=body.correlation_id,
+            submitted_code=body.otp_code,
+        )
+    except (OtpChallengeNotFound, OtpExpired):
+        from app.core.errors import UnauthenticatedError
+        raise UnauthenticatedError("OTP code is invalid or has expired.")
+    except OtpMaxAttemptsExceeded:
+        from app.core.errors import UnauthenticatedError
+        raise UnauthenticatedError("Too many incorrect attempts. Please request a new code.")
+    except OtpInvalid as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": {
+                    "code": "OTP_INVALID",
+                    "message": "Incorrect code.",
+                    "retryable": True,
+                    "attempts_remaining": exc.attempts_remaining,
+                    "details": [],
+                }
+            },
+        )
+
+    await db.commit()
+
+    # OTP verified — create or resume the account.
+    result = await service.authenticate_with_otp(
+        phone_e164=canonical,
+        installation_id=body.installation_id,
+        platform=body.platform,
+        app_version=body.app_version,
+        os_version=body.os_version,
+        device_label=body.device_label,
+    )
+    return result
+
+
+# ─── Dev session ────────────────────────────────────────────────────────────
 
 class DevSessionRequest(BaseModel):
     installation_id: uuid.UUID
