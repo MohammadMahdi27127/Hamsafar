@@ -47,6 +47,10 @@ class OtpRequestResponse(BaseModel):
     correlation_id: uuid.UUID
     resend_after: datetime
     expires_at: datetime
+    # "delivered" — the provider confirmed the dispatch; "unknown" — the
+    # dispatch outcome is ambiguous (timeout/5xx/malformed).  Android must
+    # treat "unknown" as a neutral, retry-safe state, never a failure.
+    delivery_status: str = Field(default="delivered", pattern="^(delivered|unknown)$")
 
 
 class OtpVerifyBody(BaseModel):
@@ -140,15 +144,16 @@ async def request_otp(
             },
         )
     except SmsSendError as exc:
-        from app.core.errors import DependencyUnavailableError
-        raise DependencyUnavailableError(
-            "Could not send OTP at this time. Please try again shortly."
-        )
+        # The provider explicitly rejected the request: the OTP was NOT sent.
+        # Return a typed, retry-safe error; never leak provider internals.
+        from app.core.errors import SmsProviderRejectedError
+        raise SmsProviderRejectedError() from exc
 
     return OtpRequestResponse(
         correlation_id=result.correlation_id,
         resend_after=result.resend_after,
         expires_at=result.expires_at,
+        delivery_status=result.delivery_status,
     )
 
 

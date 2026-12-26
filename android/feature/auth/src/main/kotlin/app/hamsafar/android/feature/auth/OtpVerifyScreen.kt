@@ -75,6 +75,7 @@ fun OtpVerifyScreen(
     onResend: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    deliveryUnknown: Boolean = false,
 ) {
     val colors = LocalAppColors.current
     val scope = rememberCoroutineScope()
@@ -159,6 +160,18 @@ fun OtpVerifyScreen(
                 fontSize = 15.sp,
                 textAlign = TextAlign.Center,
             )
+
+            // Neutral, retry-safe hint for an ambiguous delivery: the code may
+            // still arrive, so this is never presented as a failure.
+            AnimatedVisibility(visible = deliveryUnknown, enter = fadeIn(), exit = fadeOut()) {
+                Text(
+                    text = "ارسال کد تأیید شد؛ اگر پیامک را دریافت نکردید، پس از پایان شمارش معکوس دوباره درخواست کنید.",
+                    color = colors.gold,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
 
             Spacer(Modifier.height(32.dp))
 

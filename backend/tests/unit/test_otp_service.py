@@ -43,7 +43,6 @@ from app.domains.identity.phone import (
     phone_to_national_format,
     mask_phone,
 )
-from app.providers.sms.base import SmsDeliveryError
 from app.providers.sms.fake import FakeSmsProvider
 
 
@@ -160,23 +159,32 @@ class TestFakeSmsProvider:
     @pytest.mark.asyncio
     async def test_records_delivery(self):
         provider = FakeSmsProvider()
-        await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        result = await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        assert result.delivered
         assert len(provider.deliveries) == 1
         recipient, _ = provider.deliveries[0]
         assert recipient == "09121234567"
 
     @pytest.mark.asyncio
-    async def test_simulates_failure(self):
+    async def test_simulates_rejection(self):
         provider = FakeSmsProvider(should_fail=True)
-        with pytest.raises(SmsDeliveryError):
-            await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        result = await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        assert result.rejected
+        assert result.retryable is False
 
     @pytest.mark.asyncio
-    async def test_retryable_failure(self):
+    async def test_retryable_rejection(self):
         provider = FakeSmsProvider(should_fail=True, fail_retryable=True)
-        with pytest.raises(SmsDeliveryError) as exc_info:
-            await provider.send_otp(recipient_national="09121234567", otp_code="123456")
-        assert exc_info.value.retryable is True
+        result = await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        assert result.rejected
+        assert result.retryable is True
+
+    @pytest.mark.asyncio
+    async def test_simulates_unknown_delivery(self):
+        provider = FakeSmsProvider(should_fail=True, fail_unknown=True)
+        result = await provider.send_otp(recipient_national="09121234567", otp_code="123456")
+        assert result.unknown
+        assert result.delivered is False
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +528,66 @@ class TestOtpServiceVerify:
                     canonical_phone="+989121234567",
                     national_phone="09121234567",
                 )
+        # Provider explicitly rejected → challenge must be marked failed.
+        assert challenge.status == "failed"
+
+    def _repo_for_request(self, challenge):
+        repo = AsyncMock()
+        repo.get_active_by_fingerprint = AsyncMock(return_value=None)
+        repo.cancel_active_for_fingerprint = AsyncMock()
+        repo.create = AsyncMock(return_value=challenge)
+        repo.mark_sending = AsyncMock()
+
+        async def _mark_sent(ch, *, now):
+            ch.status = "sent"
+
+        repo.mark_sent = AsyncMock(side_effect=_mark_sent)
+        return repo
+
+    @pytest.mark.asyncio
+    async def test_request_otp_delivered_reports_delivered_and_marks_sent(self):
+        provider = FakeSmsProvider()
+        service = self._service(provider=provider)
+        db = AsyncMock()
+        challenge = _make_challenge(status="pending")
+        repo = self._repo_for_request(challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            result = await service.request_otp(
+                db=db,
+                canonical_phone="+989121234567",
+                national_phone="09121234567",
+            )
+        assert result.delivery_status == "delivered"
+        repo.mark_sent.assert_called_once()
+        assert challenge.status == "sent"
+        assert len(provider.deliveries) == 1
+
+    @pytest.mark.asyncio
+    async def test_request_otp_unknown_keeps_challenge_usable_without_error(self):
+        """An ambiguous delivery must NOT be reported as a failure."""
+        provider = FakeSmsProvider(should_fail=True, fail_unknown=True)
+        service = self._service(provider=provider)
+        db = AsyncMock()
+        challenge = _make_challenge(status="pending")
+        repo = self._repo_for_request(challenge)
+
+        with patch(
+            "app.domains.identity.otp_service.OtpChallengeRepository",
+            return_value=repo,
+        ):
+            result = await service.request_otp(
+                db=db,
+                canonical_phone="+989121234567",
+                national_phone="09121234567",
+            )
+        assert result.delivery_status == "unknown"
+        # Challenge stays verifiable so a possibly-delivered OTP still works.
+        repo.mark_sent.assert_called_once()
+        assert challenge.status == "sent"
 
     @pytest.mark.asyncio
     async def test_request_otp_resend_cooldown(self):

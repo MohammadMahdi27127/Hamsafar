@@ -66,6 +66,8 @@ class AuthViewModel(
                     val error = result.error
                     _authState.value = when (error.code) {
                         "OTP_TOO_SOON" -> AuthState.PhoneError("لطفاً چند لحظه صبر کنید.")
+                        "SMS_PROVIDER_REJECTED" ->
+                            AuthState.PhoneError("ارسال کد تأیید ناموفق بود. لطفاً دوباره تلاش کنید.")
                         "NETWORK_ERROR" -> AuthState.PhoneError("خطای شبکه. اتصال اینترنت را بررسی کنید.")
                         else -> AuthState.PhoneError(error.message.ifBlank { "خطا رخ داد." })
                     }
@@ -78,6 +80,7 @@ class AuthViewModel(
                         correlationId = result.value.correlationId,
                         resendAfter = result.value.resendAfter,
                         expiresAt = result.value.expiresAt,
+                        deliveryUnknown = result.value.deliveryUnknown,
                     )
                 }
             }
@@ -245,6 +248,10 @@ sealed interface AuthState {
         val correlationId: String,
         val resendAfter: String,
         val expiresAt: String,
+        // True when the backend could not confirm delivery (ambiguous
+        // provider outcome).  The UI shows a neutral, retry-safe hint instead
+        // of a failure message, and the user may still enter a code.
+        val deliveryUnknown: Boolean = false,
     ) : AuthState
     data object VerifyingOtp : AuthState
     data object Authenticated : AuthState

@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import ValidationAppError
 from app.db.models.otp import OtpChallenge
 from app.domains.identity.phone import mask_phone
-from app.providers.sms.base import SmsDeliveryError, SmsProvider
+from app.providers.sms.base import SmsDeliveryStatus, SmsProvider
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +270,10 @@ class OtpRequestResult:
     correlation_id: uuid.UUID
     resend_after: datetime
     expires_at: datetime
+    # "delivered" — provider confirmed the dispatch; "unknown" — the dispatch
+    # outcome is ambiguous (timeout/5xx/malformed) and must NOT be presented
+    # to the user as a definite failure.
+    delivery_status: str = "delivered"
 
 
 # ---------------------------------------------------------------------------
@@ -368,38 +372,55 @@ class OtpService:
             challenge.request_metadata = request_metadata
             await db.flush()
 
-        # Dispatch SMS.
+        # Dispatch SMS.  The provider returns a classified result; an
+        # ambiguous (UNKNOWN) outcome is NOT a definite failure and must not
+        # be surfaced as one.
         await repo.mark_sending(challenge)
         try:
-            await self._provider.send_otp(
+            send_result = await self._provider.send_otp(
                 recipient_national=national_phone,
                 otp_code=otp_code,
             )
-        except SmsDeliveryError as exc:
-            # Mark the challenge as failed so the user can request another.
-            challenge.status = "failed"
-            await db.flush()
-            logger.warning(
-                "otp_service: SMS delivery failed phone_prefix=%s retryable=%s",
-                mask_phone(canonical_phone),
-                exc.retryable,
-            )
-            raise SmsSendError(str(exc), retryable=exc.retryable) from exc
         finally:
             # Ensure otp_code is not referenced further (Python GC hint).
             del otp_code
 
+        if send_result.status is SmsDeliveryStatus.REJECTED:
+            # Provider explicitly refused: the OTP was definitely not sent.
+            challenge.status = "failed"
+            await db.flush()
+            logger.warning(
+                "otp_service: SMS rejected phone_prefix=%s category=%s retryable=%s",
+                mask_phone(canonical_phone),
+                send_result.failure_category,
+                send_result.retryable,
+            )
+            raise SmsSendError(
+                "SMS provider rejected the OTP request.",
+                retryable=send_result.retryable,
+            )
+
+        # DELIVERED and UNKNOWN both keep the challenge usable: a possibly
+        # delivered OTP must remain verifiable, so the challenge stays in the
+        # ``sent`` state and the resend cooldown still applies.  UNKNOWN is
+        # surfaced to the client so the app shows a neutral state instead of a
+        # false failure.
         await repo.mark_sent(challenge, now=now)
+        delivery_status = (
+            "delivered" if send_result.status is SmsDeliveryStatus.DELIVERED else "unknown"
+        )
         logger.info(
-            "otp_service: challenge created phone_prefix=%s correlation_id=%s",
+            "otp_service: challenge created phone_prefix=%s correlation_id=%s delivery=%s",
             mask_phone(canonical_phone),
             challenge.correlation_id,
+            delivery_status,
         )
 
         return OtpRequestResult(
             correlation_id=challenge.correlation_id,
             resend_after=resend_after,
             expires_at=expires_at,
+            delivery_status=delivery_status,
         )
 
     async def verify_otp(

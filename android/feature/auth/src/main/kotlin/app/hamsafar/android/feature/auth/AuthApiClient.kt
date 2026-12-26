@@ -116,10 +116,18 @@ class AuthApiClient(private val baseTransport: HamsafarApiTransport) {
         val correlationId = json.optString("correlation_id")
         val resendAfter = json.optString("resend_after")
         val expiresAt = json.optString("expires_at")
+        // "delivered" — provider confirmed dispatch; "unknown" — ambiguous
+        // outcome (timeout/5xx/malformed).  Absent → assume delivered for
+        // backward compatibility with older backends.
+        val deliveryStatus = json.optString("delivery_status")
+            .takeIf { it == "delivered" || it == "unknown" }
+            ?: "delivered"
         if (correlationId.isBlank()) {
             return AppResult.Failure(AppError("MALFORMED_RESPONSE", "پاسخ نامعتبر", false))
         }
-        return AppResult.Success(OtpRequestResponse(correlationId, resendAfter, expiresAt))
+        return AppResult.Success(
+            OtpRequestResponse(correlationId, resendAfter, expiresAt, deliveryStatus)
+        )
     }
 
     private fun parseOtpVerifyResponse(response: ApiResponse): AppResult<OtpVerifyResponse> {
@@ -193,7 +201,10 @@ data class OtpRequestResponse(
     val correlationId: String,
     val resendAfter: String,
     val expiresAt: String,
-)
+    val deliveryStatus: String = "delivered",
+) {
+    val deliveryUnknown: Boolean get() = deliveryStatus == "unknown"
+}
 
 data class OtpVerifyResponse(
     val accessToken: String,

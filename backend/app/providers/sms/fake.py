@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-from app.providers.sms.base import SmsDeliveryError
+from app.providers.sms.base import SmsDeliveryStatus, SmsSendResult
 
 logger = logging.getLogger(__name__)
 
@@ -17,21 +17,33 @@ logger = logging.getLogger(__name__)
 class FakeSmsProvider:
     """In-memory SMS stub.
 
-    Inject ``should_fail=True`` to simulate provider failure in tests.
+    Injection knobs:
+    - ``should_fail=True``       → classify the dispatch as failed.
+    - ``fail_unknown=True``      → classify the failure as UNKNOWN
+                                   (ambiguous/timeout) instead of REJECTED.
+    - ``fail_retryable=True``    → mark a REJECTED failure as retryable.
     """
 
     should_fail: bool = False
     fail_retryable: bool = False
+    fail_unknown: bool = False
 
     # Test introspection: list of (recipient_national, otp_code) tuples.
     # NOTE: otp_code is recorded ONLY for test-assertion purposes; this
     # provider must never be enabled in production.
     deliveries: list[tuple[str, str]] = field(default_factory=list)
 
-    async def send_otp(self, *, recipient_national: str, otp_code: str) -> None:
+    async def send_otp(self, *, recipient_national: str, otp_code: str) -> SmsSendResult:
         if self.should_fail:
-            raise SmsDeliveryError(
-                "FakeSmsProvider: simulated failure.",
+            if self.fail_unknown:
+                return SmsSendResult(
+                    status=SmsDeliveryStatus.UNKNOWN,
+                    failure_category="provider_timeout",
+                    retryable=True,
+                )
+            return SmsSendResult(
+                status=SmsDeliveryStatus.REJECTED,
+                failure_category="provider_rejected",
                 retryable=self.fail_retryable,
             )
         self.deliveries.append((recipient_national, otp_code))
@@ -39,3 +51,4 @@ class FakeSmsProvider:
             "fake_sms_provider: delivery recorded recipient_prefix=%s",
             recipient_national[:4] + "***" if len(recipient_national) >= 4 else "***",
         )
+        return SmsSendResult(status=SmsDeliveryStatus.DELIVERED)

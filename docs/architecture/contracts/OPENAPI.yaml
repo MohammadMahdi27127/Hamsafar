@@ -81,13 +81,16 @@ paths:
       description: |
         Public endpoint. Response is intentionally uniform so it never reveals
         whether the phone number is already registered (anti-enumeration).
-        The raw OTP is never returned.
+        The raw OTP is never returned. ``delivery_status`` distinguishes a
+        provider-confirmed dispatch (``delivered``) from an ambiguous one
+        (``unknown``); an explicit provider rejection returns 503 with code
+        ``SMS_PROVIDER_REJECTED`` (the OTP was not sent, retry is safe).
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequest' } } } }
       responses:
         '200': { description: OTP challenge accepted (generic), content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequestResponse' } } } }
         '422': { $ref: '#/components/responses/Validation' }
         '429': { $ref: '#/components/responses/RateLimited' }
-        '503': { $ref: '#/components/responses/DependencyUnavailable' }
+        '503': { description: Provider rejected the dispatch (code SMS_PROVIDER_REJECTED) or a dependency is unavailable, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
   /auth/otp/verify:
     post:
       tags: [Auth]
@@ -859,11 +862,20 @@ components:
         device_label: { type: ["string", "null"], maxLength: 120 }
     OtpRequestResponse:
       type: object
-      required: [correlation_id, resend_after, expires_at]
+      required: [correlation_id, resend_after, expires_at, delivery_status]
       properties:
         correlation_id: { $ref: '#/components/schemas/Uuid' }
         resend_after: { $ref: '#/components/schemas/Timestamp' }
         expires_at: { $ref: '#/components/schemas/Timestamp' }
+        delivery_status:
+          type: string
+          enum: [delivered, unknown]
+          description: |
+            Delivery classification. ``delivered`` — the SMS provider returned
+            its documented success response. ``unknown`` — the dispatch outcome
+            is ambiguous (timeout/5xx/malformed response); the challenge remains
+            valid and the client must show a neutral, retry-safe state, never a
+            hard failure. The client may still verify a code that arrives.
     OtpVerify:
       type: object
       required: [correlation_id, otp_code, installation_id, phone_number]

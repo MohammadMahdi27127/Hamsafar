@@ -79,6 +79,7 @@ fun AuthFlow(
                     isLoading = currentState is AuthState.VerifyingOtp,
                     errorMessage = (currentState as? AuthState.OtpError)?.message,
                     resendAfterIso = resendAfter,
+                    deliveryUnknown = otpState?.deliveryUnknown ?: false,
                     onVerify = { otp ->
                         viewModel.verifyOtp(
                             otpCode = otp,

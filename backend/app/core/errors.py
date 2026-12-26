@@ -81,6 +81,18 @@ class DependencyUnavailableError(AppError):
         self.retryable = True
 
 
+class SmsProviderRejectedError(AppError):
+    """503 — the SMS provider explicitly rejected the OTP dispatch.
+
+    The OTP was definitely NOT sent, so the user may retry.  Provider
+    internals (status codes, bodies, credentials) are never exposed.
+    """
+
+    def __init__(self, message="Could not send the verification code. Please try again shortly."):
+        super().__init__(code="SMS_PROVIDER_REJECTED", status_code=503, message=message)
+        self.retryable = True
+
+
 def _request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None) or request_id_var.get()
 
