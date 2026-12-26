@@ -14,8 +14,8 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_db_session, get_otp_service, get_settings
-from app.core.errors import NotFoundAppError, ValidationAppError, DependencyUnavailableError
+from app.api.deps import get_db_session, get_otp_service, get_otp_rate_limiter, get_settings
+from app.core.errors import NotFoundAppError, RateLimitedError, ValidationAppError, DependencyUnavailableError
 from app.core.security import require_authenticated_identity
 from app.domains.identity.otp_service import (
     OtpChallengeNotFound,
@@ -25,7 +25,8 @@ from app.domains.identity.otp_service import (
     OtpTooSoon,
     SmsSendError,
 )
-from app.domains.identity.phone import normalize_phone_number, mask_phone
+from app.domains.identity.rate_limit import OtpRateLimitExceeded, RateLimitBackendError
+from app.domains.identity.phone import normalize_phone_number
 from app.domains.identity.provider import get_identity_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -65,6 +66,7 @@ async def request_otp(
     request: Request,
     db=Depends(get_db_session),
     otp_service=Depends(get_otp_service),
+    rate_limiter=Depends(get_otp_rate_limiter),
     settings=Depends(get_settings),
 ):
     """Request an OTP SMS for phone-number authentication.
@@ -89,18 +91,37 @@ async def request_otp(
     from app.domains.identity.phone import phone_to_national_format
     national = phone_to_national_format(canonical)
 
-    # Collect safe request metadata for rate-limiting / audit.
-    client_ip = getattr(request.state, "client_ip", None) or (
-        request.client.host if request.client else None
-    )
-    metadata = client_ip or ""
+    # Peer address comes ONLY from the transport-level socket.  Forwarded
+    # headers (X-Forwarded-For and friends) are untrusted input and are never
+    # used for anti-abuse accounting.
+    peer_ip = request.client.host if request.client else None
+
+    # Abuse protection runs before any persistence or SMS dispatch.  Keys use
+    # the keyed phone fingerprint (never the raw number), a SHA-256 digest of
+    # the peer address, and the opaque installation UUID.  Backend failures
+    # fail CLOSED with a generic 503.
+    try:
+        await rate_limiter.check_request(
+            phone_fingerprint=otp_service.phone_fingerprint(canonical),
+            peer_ip=peer_ip,
+            installation_id=body.installation_id,
+        )
+    except OtpRateLimitExceeded as exc:
+        raise RateLimitedError(
+            "Too many OTP requests. Please retry later.",
+            retry_after_seconds=exc.retry_after_seconds,
+        )
+    except RateLimitBackendError:
+        raise DependencyUnavailableError(
+            "Could not process OTP requests at this time. Please try again shortly."
+        )
 
     try:
         result = await otp_service.request_otp(
             db=db,
             canonical_phone=canonical,
             national_phone=national,
-            request_metadata=metadata,
+            request_metadata=peer_ip or "",
         )
         await db.commit()
     except OtpTooSoon as exc:
@@ -134,8 +155,10 @@ async def request_otp(
 @router.post("/otp/verify", status_code=200)
 async def verify_otp(
     body: OtpVerifyBody,
+    request: Request,
     db=Depends(get_db_session),
     otp_service=Depends(get_otp_service),
+    rate_limiter=Depends(get_otp_rate_limiter),
     service=Depends(get_identity_service),
     settings=Depends(get_settings),
 ):
@@ -160,6 +183,24 @@ async def verify_otp(
         raise ValidationAppError(
             "phone_number must be a valid Iranian mobile number.",
             details=[{"field": "phone_number", "type": "format"}],
+        )
+
+    # Verify-side abuse protection (per-peer-address window).  Socket-level
+    # peer only; forwarded headers are untrusted.  Fails CLOSED.
+    peer_ip = request.client.host if request.client else None
+    try:
+        await rate_limiter.check_verify(
+            peer_ip=peer_ip,
+            installation_id=body.installation_id,
+        )
+    except OtpRateLimitExceeded as exc:
+        raise RateLimitedError(
+            "Too many verification attempts. Please retry later.",
+            retry_after_seconds=exc.retry_after_seconds,
+        )
+    except RateLimitBackendError:
+        raise DependencyUnavailableError(
+            "Could not process OTP verification at this time. Please try again shortly."
         )
 
     from app.domains.identity.otp_service import OtpPhoneMismatch

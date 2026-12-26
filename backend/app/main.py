@@ -64,6 +64,41 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
                 logger.warning("ai_not_configured agent_endpoints_will_report_503")
         app.state.identity_service = identity_service
         app.state.agent_components = active_agent_components
+        # Build the OTP abuse-protection rate limiter.  Production startup
+        # validation already requires REDIS_URL, so production always uses the
+        # Redis backend; non-production without Redis uses the per-process
+        # in-memory backend (documented, test-only semantics).
+        otp_rate_limiter = None
+        rate_limit_redis_client = None
+        from app.domains.identity.rate_limit import (
+            InMemoryRateLimitBackend,
+            OtpRateLimiter,
+            OtpRateLimits,
+            RedisRateLimitBackend,
+        )
+        limits = OtpRateLimits(
+            phone_max=settings.otp_rate_limit_phone_max,
+            phone_window_seconds=settings.otp_rate_limit_phone_window_seconds,
+            ip_max=settings.otp_rate_limit_ip_max,
+            ip_window_seconds=settings.otp_rate_limit_ip_window_seconds,
+            install_max=settings.otp_rate_limit_install_max,
+            install_window_seconds=settings.otp_rate_limit_install_window_seconds,
+            verify_ip_max=settings.otp_rate_limit_verify_ip_max,
+            verify_ip_window_seconds=settings.otp_rate_limit_verify_ip_window_seconds,
+        )
+        if settings.redis_configured:
+            import redis.asyncio as redis_asyncio
+            rate_limit_redis_client = redis_asyncio.from_url(
+                settings.redis_url, decode_responses=True
+            )
+            otp_rate_limiter = OtpRateLimiter(RedisRateLimitBackend(rate_limit_redis_client), limits)
+            logger.info("otp_rate_limiter=redis")
+        else:
+            otp_rate_limiter = OtpRateLimiter(InMemoryRateLimitBackend(), limits)
+            logger.warning(
+                "otp_rate_limiter=in_memory (non-production; per-process counters only)"
+            )
+        app.state.otp_rate_limiter = otp_rate_limiter
         # Build and wire the OTP service (uses ephemeral secret in non-production).
         otp_service = None
         if runtime is not None:
@@ -101,6 +136,12 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
         finally:
             app.state.agent_components = agent_components
             app.state.identity_service = None
+            app.state.otp_rate_limiter = None
+            if rate_limit_redis_client is not None:
+                try:
+                    await rate_limit_redis_client.aclose()
+                except Exception:  # noqa: BLE001 - shutdown best effort
+                    pass
             if runtime is not None and db_runtime is None:
                 await runtime.dispose()
             app.state.db_runtime = None

@@ -268,9 +268,41 @@ class SessionManager(
      * Notify the SessionManager that tokens were stored externally
      * (e.g. after OTP verification via [AuthViewModel]) so it transitions to
      * the Authenticated state and unblocks any awaiting callers.
+     *
+     * SECURITY: the authenticated state is NEVER published unless a complete,
+     * readable access+refresh token pair exists in the shared [SecureTokenStore].
+     * A partial or missing pair clears any residual token state and publishes
+     * UNAUTHENTICATED instead — this also guarantees a late login result can
+     * never resurrect a session after logout cleared the store.
+     *
+     * Returns true only when the authenticated state was actually published.
      */
-    fun notifyAuthenticated() {
+    suspend fun notifyAuthenticated(serverDeviceId: String? = null): Boolean {
+        val access = try {
+            tokenStore.loadAccessToken()
+        } catch (_: Exception) {
+            ChatDiagnostics.w("session notify: access token read failed")
+            null
+        }
+        val refresh = try {
+            tokenStore.loadRefreshToken()
+        } catch (_: Exception) {
+            ChatDiagnostics.w("session notify: refresh token read failed")
+            null
+        }
+        if (access.isNullOrBlank() || refresh.isNullOrBlank()) {
+            safeClearTokens()
+            updateAccountScope(null)
+            publishState(SessionState.UNAUTHENTICATED)
+            ChatDiagnostics.w("session notify: rejected authenticated transition without stored token pair")
+            return false
+        }
+        if (!serverDeviceId.isNullOrBlank() && serverDeviceId != "null") {
+            runCatching { deviceIdentityStore.storeServerDeviceId(serverDeviceId) }
+        }
         publishState(SessionState.AUTHENTICATED)
+        ChatDiagnostics.d("session notify: authenticated state published after external token persist")
+        return true
     }
 
     // ── Development bootstrap (not for production) ────────────────────────────

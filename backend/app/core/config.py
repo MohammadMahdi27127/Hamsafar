@@ -61,6 +61,34 @@ class Settings:
     otp_resend_cooldown_seconds: int = field(
         default_factory=lambda: int(_env("OTP_RESEND_COOLDOWN_SECONDS", "60") or "60")
     )
+    # ── OTP abuse-protection rate limits (Redis-backed in production) ────────
+    # Keys store only keyed phone fingerprints / SHA-256 IP digests / the
+    # opaque installation UUID — never raw phones or IPs.  Redis failures
+    # fail CLOSED (503) because these are security controls.
+    otp_rate_limit_phone_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_PHONE_MAX", "5") or "5")
+    )
+    otp_rate_limit_phone_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_PHONE_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_ip_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_IP_MAX", "30") or "30")
+    )
+    otp_rate_limit_ip_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_IP_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_install_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_INSTALL_MAX", "10") or "10")
+    )
+    otp_rate_limit_install_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_INSTALL_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_verify_ip_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_VERIFY_IP_MAX", "60") or "60")
+    )
+    otp_rate_limit_verify_ip_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS", "600") or "600")
+    )
     # ── Faraz SMS provider ───────────────────────────────────────────────────
     # All Faraz values are server-side only. Never commit, log, or send to Android.
     faraz_api_key: str | None = field(default=None, repr=False)
@@ -365,6 +393,30 @@ class Settings:
             raise ConfigurationError(
                 "SMS_PROVIDER=faraz requires FARAZ_API_KEY, FARAZ_ORIGINATOR, and FARAZ_PATTERN_CODE."
             )
+        # OTP rate limits are security controls backed by Redis window
+        # counters; production must fail closed, so REDIS_URL is mandatory.
+        if self.environment == "production" and not self.redis_configured:
+            raise ConfigurationError(
+                "REDIS_URL is required when HAMSAFAR_ENV=production "
+                "(OTP rate limiting fails closed without Redis; see backend/.env.example)."
+            )
+        rate_limit_positive = {
+            "OTP_RATE_LIMIT_PHONE_MAX": self.otp_rate_limit_phone_max,
+            "OTP_RATE_LIMIT_PHONE_WINDOW_SECONDS": self.otp_rate_limit_phone_window_seconds,
+            "OTP_RATE_LIMIT_IP_MAX": self.otp_rate_limit_ip_max,
+            "OTP_RATE_LIMIT_IP_WINDOW_SECONDS": self.otp_rate_limit_ip_window_seconds,
+            "OTP_RATE_LIMIT_INSTALL_MAX": self.otp_rate_limit_install_max,
+            "OTP_RATE_LIMIT_INSTALL_WINDOW_SECONDS": self.otp_rate_limit_install_window_seconds,
+            "OTP_RATE_LIMIT_VERIFY_IP_MAX": self.otp_rate_limit_verify_ip_max,
+            "OTP_RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS": self.otp_rate_limit_verify_ip_window_seconds,
+            "OTP_TTL_SECONDS": self.otp_ttl_seconds,
+            "OTP_MAX_ATTEMPTS": self.otp_max_attempts,
+            "OTP_RESEND_COOLDOWN_SECONDS": self.otp_resend_cooldown_seconds,
+        }
+        for name, value in rate_limit_positive.items():
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be a positive integer.")
+
         if self.auth_signing_key:
             try:
                 auth_raw = base64.b64decode(self.auth_signing_key, validate=True)

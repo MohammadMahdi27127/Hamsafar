@@ -344,4 +344,60 @@ class SessionManagerTest {
         assertTrue(session.ensureSession())
         assertEquals("a2", tokenStore.access)
     }
+
+    @Test
+    fun notifyAuthenticatedPublishesOnlyWithCompleteStoredPair() = runBlocking {
+        val server = ScriptedArvanServer()
+        val tokenStore = FakeTokenStore()
+        val deviceStore = FakeDeviceIdentityStore()
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            deviceStore,
+            devAuthEnabled = false,
+        )
+
+        // No stored pair at all: transition must be rejected.
+        assertFalse(session.notifyAuthenticated(serverDeviceId = "device-9"))
+        assertEquals(SessionState.UNAUTHENTICATED, session.sessionState.value)
+        assertNull(deviceStore.deviceId)
+
+        // Partial pair (access only): rejected AND residual token cleared.
+        tokenStore.access = "access-only"
+        assertFalse(session.notifyAuthenticated())
+        assertNull(tokenStore.access)
+        assertNull(tokenStore.refresh)
+        assertEquals(SessionState.UNAUTHENTICATED, session.sessionState.value)
+
+        // Complete pair: transition published, server device id stored.
+        tokenStore.access = "access-1"
+        tokenStore.refresh = "refresh-1"
+        assertTrue(session.notifyAuthenticated(serverDeviceId = "device-9"))
+        assertEquals(SessionState.AUTHENTICATED, session.sessionState.value)
+        assertEquals("device-9", deviceStore.deviceId)
+        assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun notifyAuthenticatedCannotResurrectSessionAfterLogout() = runBlocking {
+        val server = ScriptedArvanServer()
+        server.enqueueJson(200, """{"access_token":"a1","refresh_token":"r1","user_id":"u1"}""")
+        server.enqueueJson(204, "")
+        val tokenStore = FakeTokenStore()
+        val session = SessionManager(
+            OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore,
+            FakeDeviceIdentityStore(),
+            devAuthEnabled = true,
+        )
+
+        assertTrue(session.ensureSession())
+        session.logout()
+
+        // A stale/late login callback arrives after logout cleared the store.
+        assertFalse(session.notifyAuthenticated())
+        assertEquals(SessionState.UNAUTHENTICATED, session.sessionState.value)
+        assertNull(tokenStore.access)
+        assertNull(tokenStore.refresh)
+    }
 }

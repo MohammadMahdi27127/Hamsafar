@@ -63,6 +63,18 @@ class PreconditionFailedError(AppError):
         super().__init__(code="PRECONDITION_FAILED", status_code=412, message=message, details=details)
 
 
+class RateLimitedError(AppError):
+    """429 — OTP/public-endpoint abuse controls (OPENAPI RateLimited)."""
+
+    def __init__(self, message="Too many requests. Please retry later.", retry_after_seconds=None):
+        details = []
+        if retry_after_seconds is not None:
+            details = [{"field": "retry_after", "type": "seconds"}]
+        super().__init__(code="RATE_LIMITED", status_code=429, message=message, retryable=True, details=details)
+        self.retry_after_seconds = retry_after_seconds
+
+
+
 class DependencyUnavailableError(AppError):
     def __init__(self, message="A required dependency is not available.", details=None):
         super().__init__(code="DEPENDENCY_UNAVAILABLE", status_code=503, message=message, details=details)

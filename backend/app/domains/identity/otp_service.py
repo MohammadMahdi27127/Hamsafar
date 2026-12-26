@@ -298,6 +298,15 @@ class OtpService:
     def _now(self) -> datetime:
         return _aware(self._clock())
 
+    def phone_fingerprint(self, canonical_phone: str) -> str:
+        """Public keyed fingerprint helper for rate-limit key derivation.
+
+        Uses the same dedicated OTP HMAC secret and canonicalisation rules
+        as challenge creation, so rate-limit keys can never be linked to a
+        raw phone number by reading Redis.
+        """
+        return compute_phone_fingerprint(canonical_phone, hmac_secret=self._hmac_secret)
+
     async def request_otp(
         self,
         *,

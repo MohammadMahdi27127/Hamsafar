@@ -2,7 +2,6 @@ package app.hamsafar.android.feature.auth
 
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.SessionManager
-import app.hamsafar.android.core.network.SessionResult
 import app.hamsafar.android.core.security.SecureTokenStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -126,26 +125,71 @@ class AuthViewModel(
     }
 
     private suspend fun persistSessionAndTransition(response: OtpVerifyResponse) {
+        // Persist the pair atomically from the UI's point of view: any failure
+        // clears residual partial token state so a half-written session can
+        // never be treated as authenticated later.
         try {
             tokenStore.storeAccessToken(response.accessToken)
-            tokenStore.storeRefreshToken(response.refreshToken)
         } catch (_: Exception) {
+            clearTokenStateSafely()
             _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
             return
         }
-        // Update account scope in SessionManager so the whole app moves to authenticated state.
+        try {
+            tokenStore.storeRefreshToken(response.refreshToken)
+        } catch (_: Exception) {
+            clearTokenStateSafely()
+            _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
+            return
+        }
+
+        // Read back the persisted pair; a mismatch also clears partial state.
+        val persistedAccess = try {
+            tokenStore.loadAccessToken()
+        } catch (_: Exception) {
+            null
+        }
+        val persistedRefresh = try {
+            tokenStore.loadRefreshToken()
+        } catch (_: Exception) {
+            null
+        }
+        if (persistedAccess != response.accessToken || persistedRefresh != response.refreshToken) {
+            clearTokenStateSafely()
+            _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
+            return
+        }
+
+        // Update account scope so the whole app moves to the authenticated owner.
         val userId = response.userId.ifBlank {
             userIdFromAccessToken(response.accessToken)
         }
         if (!userId.isNullOrBlank()) {
             sessionManager.updateAccountScope("account:$userId")
         }
-        // Trigger the SessionManager to reflect the new authenticated state.
-        sessionManager.notifyAuthenticated()
+
+        // SessionManager publishes AUTHENTICATED only when the stored pair is
+        // complete; a rejected transition keeps the auth flow on screen.
+        val published = sessionManager.notifyAuthenticated(serverDeviceId = response.deviceId)
+        if (!published) {
+            clearTokenStateSafely()
+            sessionManager.updateAccountScope(null)
+            _authState.value = AuthState.OtpError("احراز هویت تکمیل نشد. دوباره تلاش کنید.")
+            return
+        }
 
         pendingPhone = ""
         pendingCorrelationId = ""
         _authState.value = AuthState.Authenticated
+    }
+
+    private suspend fun clearTokenStateSafely() {
+        try {
+            tokenStore.clearAll()
+        } catch (_: Exception) {
+            // Best effort; SessionManager's guarded notifyAuthenticated also
+            // refuses to publish an authenticated state without a full pair.
+        }
     }
 
     fun resendOtp(
