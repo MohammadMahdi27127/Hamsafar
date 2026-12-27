@@ -12,6 +12,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import app.hamsafar.android.core.common.AppResult
 import kotlinx.coroutines.launch
 
@@ -57,6 +60,19 @@ fun GoogleCalendarScreen(
             is AppResult.Failure -> error = result.error.message
         }
         loadingConnections = false
+    }
+
+    // The backend now completes the OAuth exchange itself and hands the
+    // browser back to the app with only a status. Refresh on resume so the
+    // real connection state is read after the user returns from the browser.
+    val lifecycleOwner = LocalContext.current as? LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshConnections()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     fun loadRecords(connId: String) {
@@ -184,8 +200,8 @@ fun GoogleCalendarScreen(
                                         when (val r = repository.syncNow(conn.id)) {
                                             is AppResult.Success -> {
                                                 val o = r.value
-                                                message = "Sync ${o.status}: ${o.inboundCreated} imported, ${o.inboundUpdated} updated, ${o.pushed} pushed, ${o.conflicts} conflict(s), ${o.failed} failed" +
-                                                    if (o.writeBlocked) " (write blocked: enable write access)" else ""
+                                                message = "Sync queued (job ${o.jobId.ifBlank { "pending" }}); " +
+                                                    "the backend worker is running it. Refresh in a moment."
                                                 loadRecords(conn.id)
                                             }
                                             is AppResult.Failure -> error = r.error.message

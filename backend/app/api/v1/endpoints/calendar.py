@@ -20,9 +20,11 @@ fails closed with 503.
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.api.v1.deps import get_calendar_service
-from app.core.errors import ValidationAppError
+from app.api.deps import get_settings
+from app.api.v1.deps import get_calendar_service, get_job_service
+from app.core.errors import AppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 
 router = APIRouter(prefix="/calendar", tags=["calendar"])
@@ -72,25 +74,64 @@ async def oauth_callback(body: dict = Body(...),
     return await service.complete_oauth(_user_id(identity), code=str(code), state=str(state))
 
 
+@router.get("/oauth/callback")
+async def oauth_callback_get(code: str | None = Query(default=None),
+                             state: str | None = Query(default=None),
+                             error: str | None = Query(default=None),
+                             service=Depends(get_calendar_service),
+                             settings=Depends(get_settings)):
+    """Backend-owned OAuth redirect target (no Android Bearer token).
+
+    Google redirects the browser here after consent. The backend exchanges
+    the code itself, then hands the browser back to the app with only a
+    safe status/provider/correlation — never the code or state.
+    """
+    def _redirect(status: str, correlation: str | None = None) -> RedirectResponse:
+        return RedirectResponse(
+            settings.android_oauth_redirect_uri(
+                provider="calendar", status=status, correlation=correlation),
+            status_code=303,
+        )
+
+    if error or not code or not state:
+        if state:
+            try:
+                payload = service.decode_callback_state(state)
+                await service._claim_oauth_state(payload["uid"], payload)
+            except AppError:
+                pass
+        return _redirect("error")
+    try:
+        conn = await service.complete_oauth_from_state(code=str(code), state=str(state))
+    except AppError:
+        return _redirect("error")
+    return _redirect("connected", conn.get("id"))
+
+
 @router.post("/connections/{connection_id}/sync")
 async def trigger_sync(connection_id: str, body: dict | None = Body(default=None),
                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
                        identity=Depends(require_authenticated_identity),
-                       service=Depends(get_calendar_service)):
+                       service=Depends(get_calendar_service),
+                       job_service=Depends(get_job_service)):
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
-
-    async def producer(_session):
-        result = await service.sync_connection(user_id, connection_id)
-        # Canonical 202-accepted shape; the MVP runs the sync inline
-        # (no worker phase yet), so the outcome rides along under
-        # `result` (additive).
-        return 202, {"connection_id": connection_id, "status": "pending", "result": result}
-
-    _, result = await service.run_idempotent(
-        user_id, scope=f"calendar.sync:{connection_id}", key=key,
-        request_obj=body or {}, producer=producer)
-    return result
+    # Verify ownership before enqueueing so a foreign/unknown connection
+    # cannot create an orphan job. The actual sync runs durably in a worker
+    # (CalendarService.sync_connection), never inline in the request.
+    await service.assert_connection(user_id, connection_id)
+    job, created = await job_service.create_job(
+        job_type="calendar.sync",
+        payload={"user_id": user_id, "connection_id": connection_id},
+        user_id=user_id,
+        idempotency_key=key,
+        queue="default",
+    )
+    return JSONResponse(
+        status_code=202,
+        content={"connection_id": connection_id, "job_id": job["id"],
+                 "status": job["status"], "created": created},
+    )
 
 
 @router.post("/connections/{connection_id}/disconnect")

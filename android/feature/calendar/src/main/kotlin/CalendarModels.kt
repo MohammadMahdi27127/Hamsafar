@@ -83,3 +83,12 @@ data class CalendarSyncOutcome(
     val status: String,
     val errorCode: String?,
 )
+
+/** Durable sync acknowledgement (HTTP 202): the backend enqueued a real
+ *  worker job; the client polls connection/records for the outcome. */
+data class CalendarSyncQueued(
+    val connectionId: String,
+    val jobId: String,
+    val status: String,
+    val created: Boolean,
+)

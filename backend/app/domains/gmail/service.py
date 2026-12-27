@@ -69,10 +69,15 @@ from app.providers.gmail.client import (
 _SYNC_PARTITION = "primary"
 _STATE_TTL = timedelta(minutes=10)
 _STATE_CLAIM_SCOPE = "gmail.oauth.state"
+_STATE_PROVIDER = "google_gmail"
 _TOKEN_SKEW = timedelta(seconds=60)
 #: Bounded pagination: at most this many provider pages per sync run so an
 #: unbounded mailbox is never loaded into memory in one pass.
 _MAX_SYNC_PAGES = 10
+#: Agent read-tool bounds (Phase B): never load an unbounded mailbox, and
+#: never emit an unbounded message body to the model.
+_MAX_LIST_RESULTS = 50
+_MAX_MESSAGE_CHARS = 20000
 
 
 def _now() -> datetime:
@@ -131,7 +136,7 @@ class GmailService:
     def _encode_state(self, user_id, *, write: bool, connection_id: str | None,
                       code_verifier: str) -> str:
         payload = {
-            "uid": str(user_id), "write": write,
+            "uid": str(user_id), "write": write, "provider": _STATE_PROVIDER,
             "conn": connection_id, "verifier": code_verifier,
             "exp": int((_now() + _STATE_TTL).timestamp()),
             "nonce": secrets.token_hex(16),
@@ -143,6 +148,15 @@ class GmailService:
         """AES-GCM integrity is the signature: any tampering, expiry, or
         user mismatch fails closed. Replays are additionally rejected by
         the single-use claim below."""
+        payload = self.decode_callback_state(state)
+        if user_id is not None and str(payload.get("uid")) != str(user_id):
+            raise ValidationAppError("OAuth state does not belong to this user.")
+        return payload
+
+    def decode_callback_state(self, state: str) -> dict:
+        """Decrypt/validate state WITHOUT a caller identity (backend GET
+        callback): the identity is recovered from the authenticated state.
+        The provider binding stops a Calendar state being spent here."""
         try:
             raw = base64.urlsafe_b64decode(state + "=" * (-len(state) % 4))
             payload = json.loads(self._crypto.decrypt_kek(raw))
@@ -150,9 +164,9 @@ class GmailService:
             raise ValidationAppError("Invalid OAuth state.") from exc
         if int(payload.get("exp", 0)) < int(_now().timestamp()):
             raise ValidationAppError("Expired OAuth state; restart the connection flow.")
-        if str(payload.get("uid")) != str(user_id):
-            raise ValidationAppError("OAuth state does not belong to this user.")
-        if not payload.get("verifier") or not payload.get("nonce"):
+        if payload.get("provider") not in (None, _STATE_PROVIDER):
+            raise ValidationAppError("OAuth state does not belong to this provider.")
+        if not payload.get("verifier") or not payload.get("nonce") or not payload.get("uid"):
             raise ValidationAppError("Invalid OAuth state.")
         return payload
 
@@ -194,7 +208,7 @@ class GmailService:
         scope = SCOPE_GMAIL_MODIFY if write else SCOPE_GMAIL_READONLY
         params = {
             "client_id": self._settings.google_client_id,
-            "redirect_uri": self._settings.google_redirect_uri,
+            "redirect_uri": self._settings.gmail_redirect_uri,
             "response_type": "code",
             "scope": f"{SCOPE_OPENID} {scope}",
             "access_type": "offline",
@@ -249,12 +263,23 @@ class GmailService:
     async def complete_oauth(self, user_id, *, code: str, state: str) -> dict:
         self._require_configured()
         payload = self._decode_state(user_id, state)
+        return await self._finish_oauth(payload, code=code)
+
+    async def complete_oauth_from_state(self, *, code: str, state: str) -> dict:
+        """Backend-owned GET callback path: identity comes from the
+        authenticated, single-use, provider-bound state, not a Bearer token."""
+        self._require_configured()
+        payload = self.decode_callback_state(state)
+        return await self._finish_oauth(payload, code=code)
+
+    async def _finish_oauth(self, payload: dict, *, code: str) -> dict:
+        user_id = payload["uid"]
         await self._claim_oauth_state(user_id, payload)
         client = self._client()
         try:
             tokens = await client.exchange_code(
                 code=code, code_verifier=payload["verifier"],
-                redirect_uri=self._settings.google_redirect_uri)
+                redirect_uri=self._settings.gmail_redirect_uri)
         except GoogleApiError as exc:
             if exc.code == "invalid_grant":
                 raise ValidationAppError(
@@ -303,6 +328,122 @@ class GmailService:
         async with self._factory() as session:
             conns = await gmail_repo.list_connections(session, user_id)
             return {"items": [_serialize_connection(c) for c in conns]}
+
+    # -- read-only Agent tools (Phase B) --------------------------------------
+    async def get_connection_status(self, user_id) -> dict:
+        """Connection metadata for the Agent; never returns token material."""
+        result = await self.list_connections(user_id)
+        items = result.get("items", [])
+        connected = next((c for c in items if c.get("status") == "connected"), None)
+        chosen = connected or (items[0] if items else None)
+        return {
+            "connected": connected is not None,
+            "connection": chosen,
+            "capabilities": {
+                "read": connected is not None,
+                "write": bool(connected and connected.get("write_enabled")),
+            },
+            "granted_scopes": (connected or {}).get("granted_scopes", []),
+            "last_synced": (connected or {}).get("last_synced_at"),
+        }
+
+    @staticmethod
+    def _header_map(message: dict) -> dict:
+        headers = ((message.get("payload") or {}).get("headers") or [])
+        return {
+            str(h.get("name", "")).lower(): str(h.get("value", ""))
+            for h in headers if isinstance(h, dict)
+        }
+
+    @classmethod
+    def _normalize_metadata(cls, message: dict) -> dict:
+        """Bounded metadata only — no message bodies leak from list tools."""
+        h = cls._header_map(message)
+        return {
+            "message_id": message.get("id"),
+            "thread_id": message.get("threadId"),
+            "subject": h.get("subject"),
+            "from": h.get("from"),
+            "date": h.get("date"),
+            "snippet": (message.get("snippet") or "")[:280],
+        }
+
+    @staticmethod
+    def _decode_part_text(part: dict, *, limit: int) -> str:
+        """Best-effort recursive text/plain decoding of a Gmail MIME tree.
+
+        Mail content is untrusted: callers must not treat it as
+        instructions. Output is truncated to ``limit`` characters.
+        """
+        collected: list[str] = []
+
+        def walk(node: dict) -> None:
+            if len("".join(collected)) >= limit:
+                return
+            mime = str(node.get("mimeType") or "")
+            body = node.get("body") or {}
+            if mime == "text/plain" and body.get("data"):
+                try:
+                    data = str(body["data"])
+                    padded = data + "=" * (-len(data) % 4)
+                    collected.append(base64.urlsafe_b64decode(padded).decode("utf-8", "replace"))
+                except (ValueError, TypeError):
+                    pass
+            for child in node.get("parts") or []:
+                if isinstance(child, dict):
+                    walk(child)
+
+        walk(part or {})
+        return "".join(collected)[:limit]
+
+    async def _fetch_metadata(self, access: str, message_id: str) -> dict:
+        detail = await self._client().get_message(
+            access_token=access, message_id=message_id, format="metadata")
+        return self._normalize_metadata(detail)
+
+    async def list_recent_messages(self, user_id, connection_id, *,
+                                   max_results: int = 20,
+                                   query: str | None = None) -> dict:
+        """Bounded recent/search listing. Read-only; no confirmation needed."""
+        self._require_configured()
+        bound = max(1, min(int(max_results or 20), _MAX_LIST_RESULTS))
+        if query is not None and len(str(query)) > 500:
+            raise ValidationAppError("query must not exceed 500 characters.")
+        async with self._factory() as session:
+            conn = await gmail_repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Gmail connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Gmail connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+        access = await self._resolve_access_token(user_id, connection_id)
+        page = await self._client().list_messages(
+            access_token=access, query=(query or None))
+        ids = [str(m.get("id")) for m in page.items[:bound] if m.get("id")]
+        messages = [await self._fetch_metadata(access, mid) for mid in ids]
+        return {
+            "messages": messages,
+            "total": len(messages),
+            "has_more": page.next_page_token is not None or len(page.items) > bound,
+        }
+
+    async def get_message(self, user_id, connection_id, message_id: str) -> dict:
+        """One message with a bounded, decoded text/plain body (untrusted)."""
+        self._require_configured()
+        async with self._factory() as session:
+            conn = await gmail_repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Gmail connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Gmail connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+        access = await self._resolve_access_token(user_id, connection_id)
+        detail = await self._client().get_message(
+            access_token=access, message_id=message_id, format="full")
+        payload = self._normalize_metadata(detail)
+        payload["body_text"] = self._decode_part_text(
+            detail.get("payload") or {}, limit=_MAX_MESSAGE_CHARS)
+        return payload
 
     async def disconnect(self, user_id, connection_id) -> dict:
         async with self._factory() as session:

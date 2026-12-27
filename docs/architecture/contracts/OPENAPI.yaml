@@ -459,6 +459,15 @@ paths:
       requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartRequest' } } } }
       responses: { '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/CalendarOAuthStartResponse' } } } } }
   /calendar/oauth/callback:
+    get:
+      tags: [Calendar]
+      x-blocker: B-06
+      summary: Backend-owned OAuth redirect target (no client token; returns only status/correlation to the app)
+      parameters:
+        - { name: code, in: query, required: false, schema: { type: string } }
+        - { name: state, in: query, required: false, schema: { type: string } }
+        - { name: error, in: query, required: false, schema: { type: string } }
+      responses: { '303': { description: Redirect back to the app with safe status } }
     post:
       tags: [Calendar]
       x-blocker: B-06
@@ -549,6 +558,15 @@ paths:
       requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthStartRequest' } } } }
       responses: { '200': { description: Authorization URL payload, content: { application/json: { schema: { $ref: '#/components/schemas/GmailOAuthStartResponse' } } } } }
   /gmail/oauth/callback:
+    get:
+      tags: [Gmail]
+      x-blocker: B-06
+      summary: Backend-owned OAuth redirect target (no client token; returns only status/correlation to the app)
+      parameters:
+        - { name: code, in: query, required: false, schema: { type: string } }
+        - { name: state, in: query, required: false, schema: { type: string } }
+        - { name: error, in: query, required: false, schema: { type: string } }
+      responses: { '303': { description: Redirect back to the app with safe status } }
     post:
       tags: [Gmail]
       x-blocker: B-06

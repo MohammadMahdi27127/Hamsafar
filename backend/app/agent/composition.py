@@ -22,6 +22,7 @@ from app.agent.planner_read_tools import (
     register_planner_read_tools,
 )
 from app.agent.calendar_tools import register_calendar_tools, make_calendar_executors
+from app.agent.gmail_tools import register_gmail_tools, make_gmail_executors
 from app.agent.scanner_tools import register_scanner_tools
 from app.agent.tools.sms_tools import (
     register_sms_tools,
@@ -32,12 +33,14 @@ from app.agent.tool_registry import ToolRegistry
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
 from app.domains.calendar.service import CalendarService
+from app.domains.gmail.service import GmailService
 from app.domains.memory.service import MemoryService
 from app.domains.planner.service import PlannerService
 from app.feature.sms.sms_service import SmsService
 from app.feature.research.research_service import ResearchService
 from app.providers.arvan.client import provider_from_settings
 from app.providers.google.client import GoogleHttpCalendarClient
+from app.providers.gmail.client import GoogleHttpGmailClient
 
 
 def _calendar_service(settings, runtime) -> CalendarService:
@@ -57,12 +60,30 @@ def _calendar_service(settings, runtime) -> CalendarService:
     return CalendarService(runtime.session_factory, settings, encryptor, client_factory)
 
 
+def _gmail_service(settings, runtime) -> GmailService:
+    encryptor = None
+    if settings.token_kek:
+        try:
+            encryptor = EnvelopeEncryptor(settings.token_kek,
+                                          version=settings.token_kek_version)
+        except TokenCryptoError:
+            encryptor = None
+
+    def client_factory():
+        return GoogleHttpGmailClient(
+            client_id=settings.google_client_id or "",
+            client_secret=settings.google_client_secret or "")
+
+    return GmailService(runtime.session_factory, settings, encryptor, client_factory)
+
+
 def build_agent_components(settings, runtime, *, provider=None) -> dict:
     session_factory = runtime.session_factory
     repository = SqlAlchemyAgentRepository(session_factory)
     registry = ToolRegistry()
     planner_service = PlannerService(session_factory)
     calendar_service = _calendar_service(settings, runtime)
+    gmail_service = _gmail_service(settings, runtime)
     sms_service = SmsService(session_factory)
     memory_service = MemoryService(session_factory)
 
@@ -71,6 +92,7 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
     register_planner_read_tools(registry)
     register_calendar_read_tools(registry)
     register_calendar_tools(registry)
+    register_gmail_tools(registry)
     register_scanner_tools(registry)
     register_sms_tools(registry)
 
@@ -80,6 +102,8 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
     for name, executor in make_calendar_tool_executors(calendar_service).items():
         backend_executors[(name, READ_TOOL_VERSION)] = executor
     for (name, version), executor in make_calendar_executors(calendar_service, planner_service).items():
+        backend_executors[(name, version)] = executor
+    for (name, version), executor in make_gmail_executors(gmail_service).items():
         backend_executors[(name, version)] = executor
 
     sms_executors = make_sms_executors(sms_service, planner_service, memory_service)

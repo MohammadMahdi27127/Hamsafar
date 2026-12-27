@@ -722,3 +722,128 @@ def test_register_calendar_tools_registers_all_manifests():
         else:
             assert m.risk_level == "low", f"{m.tool_name} should be low risk"
             assert m.confirmation_policy == "never"
+
+
+# ---------------------------------------------------------------------------
+# Phase C hardening: FreeBusy merge/error and PATCH validation
+# ---------------------------------------------------------------------------
+
+def _real_calendar_service(fake_client):
+    from app.domains.calendar.service import CalendarService
+    from app.core.config import Settings
+    from app.core.token_crypto import EnvelopeEncryptor
+    import base64
+
+    kek = base64.b64encode(bytes(range(32))).decode()
+    settings = Settings(token_kek=kek)
+    encryptor = EnvelopeEncryptor(settings.token_kek, version="v1")
+    svc = CalendarService(
+        session_factory=None, settings=settings, encryptor=encryptor,
+        client_factory=lambda: fake_client,
+    )
+
+    class _Conn:
+        id = uuid.uuid4()
+        status = "connected"
+        write_enabled = True
+        granted_scopes = ["https://www.googleapis.com/auth/calendar"]
+
+    class _Session:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def execute(self, *a, **kw):
+            return types.SimpleNamespace(scalar_one_or_none=lambda: _Conn())
+        async def commit(self): pass
+
+    svc._factory = lambda: _Session()
+
+    async def _token(*a, **kw):
+        return "access"
+
+    async def _cal(*a, **kw):
+        return "cal-primary"
+
+    svc._resolve_access_token = _token
+    svc._selected_calendar = _cal
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_free_busy_merges_overlaps_and_computes_windows():
+    fake = FakeGoogleClient()
+    fake._free_busy_response = {
+        "cal-a": {"busy": [
+            {"start": "2026-01-01T10:00:00+00:00", "end": "2026-01-01T11:00:00+00:00"},
+            {"start": "2026-01-01T10:30:00+00:00", "end": "2026-01-01T12:00:00+00:00"},
+        ]},
+        "cal-b": {"busy": [
+            {"start": "2026-01-01T13:00:00+00:00", "end": "2026-01-01T14:00:00+00:00"},
+        ]},
+    }
+    svc = _real_calendar_service(fake)
+    out = await svc.get_free_busy(
+        "user-1", "conn-1",
+        time_min="2026-01-01T09:00:00+00:00",
+        time_max="2026-01-01T15:00:00+00:00",
+        timezone="UTC",
+        calendar_ids=["cal-a", "cal-b"],
+    )
+    assert out["complete"] is True and out["errors"] == {}
+    assert len(out["busy"]) == 2
+    assert out["busy"][0] == {"start": "2026-01-01T10:00:00+00:00",
+                              "end": "2026-01-01T12:00:00+00:00"}
+    assert len(out["free_windows"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_free_busy_never_reports_free_on_provider_error():
+    fake = FakeGoogleClient()
+    fake._free_busy_response = {
+        "cal-a": {"busy": [], "errors": [{"domain": "global", "reason": "notFound"}]},
+    }
+    svc = _real_calendar_service(fake)
+    out = await svc.get_free_busy(
+        "user-1", "conn-1",
+        time_min="2026-01-01T09:00:00+00:00",
+        time_max="2026-01-01T10:00:00+00:00",
+        timezone="UTC",
+        calendar_ids=["cal-a"],
+    )
+    assert out["complete"] is False
+    assert out["free_windows"] == [] and out["busy"] == []
+    assert "cal-a" in out["errors"]
+
+
+@pytest.mark.asyncio
+async def test_free_busy_rejects_invalid_range():
+    fake = FakeGoogleClient()
+    svc = _real_calendar_service(fake)
+    with pytest.raises(ValidationAppError):
+        await svc.get_free_busy(
+            "user-1", "conn-1",
+            time_min="2026-01-02T00:00:00+00:00",
+            time_max="2026-01-01T00:00:00+00:00",
+            timezone="UTC",
+            calendar_ids=["cal-a"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_patch_event_rejects_empty_patch():
+    fake = FakeGoogleClient()
+    svc = _real_calendar_service(fake)
+    with pytest.raises(ValidationAppError):
+        await svc.patch_event(str(uuid.uuid4()), str(uuid.uuid4()),
+                              event_id="evt-1", patch_fields={})
+
+
+@pytest.mark.asyncio
+async def test_patch_event_rejects_bad_time_range():
+    fake = FakeGoogleClient()
+    svc = _real_calendar_service(fake)
+    with pytest.raises(ValidationAppError):
+        await svc.patch_event(
+            str(uuid.uuid4()), str(uuid.uuid4()), event_id="evt-1",
+            patch_fields={"start": "2026-01-01T11:00:00+00:00",
+                          "end": "2026-01-01T10:00:00+00:00"},
+        )

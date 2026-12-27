@@ -276,6 +276,20 @@ def _error_result(error_code: str, message: str) -> dict:
     return {"status": "error", "error_code": error_code, "message": message}
 
 
+def _ok_or_error(result: dict) -> dict:
+    """Service methods return structured ``error_code`` dicts for provider
+    outcomes (ETAG_CONFLICT / EVENT_NOT_FOUND). Never wrap those as a
+    successful tool result."""
+    if isinstance(result, dict) and result.get("error_code"):
+        return {
+            "status": "error",
+            "error_code": result["error_code"],
+            "message": result.get("message"),
+            **{k: v for k, v in result.items() if k not in ("error_code", "message")},
+        }
+    return {"status": "ok", **(result or {})}
+
+
 # ---------------------------------------------------------------------------
 # Executor factories
 # ---------------------------------------------------------------------------
@@ -417,7 +431,7 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
             all_day=arguments.get("all_day", False),
             calendar_id=arguments.get("calendar_id"),
         )
-        return {"status": "ok", **result}
+        return _ok_or_error(result)
 
     async def exec_update_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
@@ -452,7 +466,7 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
             calendar_id=arguments.get("calendar_id"),
             etag=arguments.get("etag"),
         )
-        return {"status": "ok", **result}
+        return _ok_or_error(result)
 
     async def exec_delete_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
@@ -477,7 +491,7 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
             calendar_id=arguments.get("calendar_id"),
             etag=arguments.get("etag"),
         )
-        return {"status": "ok", **result}
+        return _ok_or_error(result)
 
     async def exec_move_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
@@ -505,7 +519,7 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
             calendar_id=arguments.get("calendar_id"),
             etag=arguments.get("etag"),
         )
-        return {"status": "ok", **result}
+        return _ok_or_error(result)
 
     async def exec_create_events_from_approved_plan(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]

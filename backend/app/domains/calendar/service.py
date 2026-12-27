@@ -71,6 +71,7 @@ from app.providers.google.client import (
 _EXT_PROP = "hamsafar_task_id"
 _STATE_TTL = timedelta(minutes=10)
 _STATE_CLAIM_SCOPE = "calendar.oauth.state"
+_STATE_PROVIDER = "google_calendar"
 _SYNC_CLAIM_STALE = timedelta(minutes=10)
 _TOKEN_SKEW = timedelta(seconds=60)
 _PUSHABLE_STATUSES = {"pending", "todo", "in_progress"}
@@ -285,7 +286,7 @@ class CalendarService:
     def _encode_state(self, user_id, *, write: bool, connection_id: str | None,
                       code_verifier: str) -> str:
         payload = {
-            "uid": str(user_id), "write": write,
+            "uid": str(user_id), "write": write, "provider": _STATE_PROVIDER,
             "conn": connection_id, "verifier": code_verifier,
             "exp": int((_now() + _STATE_TTL).timestamp()),
             "nonce": secrets.token_hex(16),
@@ -298,6 +299,19 @@ class CalendarService:
         user mismatch fails closed. (Stateless by design: Google codes
         are single-use, and replays cannot create a second connection â€”
         complete_oauth upserts by provider account.)"""
+        payload = self.decode_callback_state(state)
+        if user_id is not None and str(payload.get("uid")) != str(user_id):
+            raise ValidationAppError("OAuth state does not belong to this user.")
+        return payload
+
+    def decode_callback_state(self, state: str) -> dict:
+        """Decrypt/validate state WITHOUT a caller identity.
+
+        Used by the backend-owned GET callback, where the browser holds no
+        Bearer token: the user identity is recovered from the authenticated
+        (AES-GCM) state itself. Provider binding prevents a Gmail state from
+        being spent on the Calendar callback and vice versa.
+        """
         try:
             raw = base64.urlsafe_b64decode(state + "=" * (-len(state) % 4))
             payload = json.loads(self._crypto.decrypt_kek(raw))
@@ -305,9 +319,9 @@ class CalendarService:
             raise ValidationAppError("Invalid OAuth state.") from exc
         if int(payload.get("exp", 0)) < int(_now().timestamp()):
             raise ValidationAppError("Expired OAuth state; restart the connection flow.")
-        if str(payload.get("uid")) != str(user_id):
-            raise ValidationAppError("OAuth state does not belong to this user.")
-        if not payload.get("verifier") or not payload.get("nonce"):
+        if payload.get("provider") not in (None, _STATE_PROVIDER):
+            raise ValidationAppError("OAuth state does not belong to this provider.")
+        if not payload.get("verifier") or not payload.get("nonce") or not payload.get("uid"):
             raise ValidationAppError("Invalid OAuth state.")
         return payload
 
@@ -349,7 +363,7 @@ class CalendarService:
         scope = SCOPE_WRITE if write else SCOPE_READONLY
         params = {
             "client_id": self._settings.google_client_id,
-            "redirect_uri": self._settings.google_redirect_uri,
+            "redirect_uri": self._settings.calendar_redirect_uri,
             "response_type": "code",
             "scope": f"{SCOPE_OPENID} {scope}",
             "access_type": "offline",
@@ -405,12 +419,27 @@ class CalendarService:
     async def complete_oauth(self, user_id, *, code: str, state: str) -> dict:
         self._require_configured()
         payload = self._decode_state(user_id, state)
+        return await self._finish_oauth(payload, code=code)
+
+    async def complete_oauth_from_state(self, *, code: str, state: str) -> dict:
+        """Backend-owned GET callback path: identity comes from the
+        authenticated, single-use, provider-bound state, not a Bearer token.
+
+        Returns a connection dict; raises ValidationAppError for replay,
+        tamper, cross-provider, cross-user or expired state.
+        """
+        self._require_configured()
+        payload = self.decode_callback_state(state)
+        return await self._finish_oauth(payload, code=code)
+
+    async def _finish_oauth(self, payload: dict, *, code: str) -> dict:
+        user_id = payload["uid"]
         await self._claim_oauth_state(user_id, payload)
         client = self._client()
         try:
             tokens = await client.exchange_code(
                 code=code, code_verifier=payload["verifier"],
-                redirect_uri=self._settings.google_redirect_uri)
+                redirect_uri=self._settings.calendar_redirect_uri)
         except GoogleApiError as exc:
             if exc.code == "invalid_grant":
                 raise ValidationAppError(
@@ -458,6 +487,17 @@ class CalendarService:
         async with self._factory() as session:
             conns = await repo.list_connections(session, user_id)
             return {"items": [_serialize_connection(c) for c in conns]}
+
+    async def assert_connection(self, user_id, connection_id) -> None:
+        """Ownership guard used by the durable-sync endpoint before a job
+        is enqueued (no provider call, no state change)."""
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
 
     async def disconnect(self, user_id, connection_id) -> dict:
         """Revoke at the provider (best effort) and wipe local token
@@ -1284,6 +1324,17 @@ class CalendarService:
         result = await self.list_connections(user_id)
         items = result.get("items", [])
         connected = next((c for c in items if c.get("status") == "connected"), None)
+        last_synced = None
+        if connected is not None:
+            async with self._factory() as session:
+                state = (await session.execute(
+                    select(CalendarSyncState).where(
+                        CalendarSyncState.user_id == _uid(user_id),
+                        CalendarSyncState.connection_id == _uid(connected["id"]),
+                    ).order_by(CalendarSyncState.updated_at.desc())
+                )).scalars().first()
+                if state is not None and state.last_synced_at is not None:
+                    last_synced = state.last_synced_at.isoformat()
         if connected:
             return {
                 "connected": True,
@@ -1293,7 +1344,7 @@ class CalendarService:
                     "write": bool(connected.get("write_enabled")),
                 },
                 "granted_scopes": connected.get("granted_scopes", []),
-                "last_synced": None,
+                "last_synced": last_synced,
             }
         elif items:
             return {
@@ -1301,14 +1352,14 @@ class CalendarService:
                 "connection": items[0],
                 "capabilities": {"read": False, "write": False},
                 "granted_scopes": items[0].get("granted_scopes", []),
-                "last_synced": None,
+                "last_synced": last_synced,
             }
         return {
             "connected": False,
             "connection": None,
             "capabilities": {"read": False, "write": False},
             "granted_scopes": [],
-            "last_synced": None,
+            "last_synced": last_synced,
         }
 
     async def get_events(self, user_id, connection_id: str, *,
@@ -1499,13 +1550,48 @@ class CalendarService:
                              calendar_ids: list[str] | None = None) -> dict:
         """Query the Google FreeBusy API and return busy/free intervals.
 
-        Uses the selected calendar when calendar_ids is None or empty.
-        Computes free windows between busy intervals.
+        Validates the range, rejects a provider error per calendar instead
+        of reporting a false "free", and merges overlapping busy intervals
+        across calendars so free windows are computed on an aware,
+        non-overlapping timeline.
         """
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValidationAppError(
+                f"Invalid IANA timezone: {timezone!r}",
+                details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+            ) from exc
+
+        t_min = _parse_dt(time_min)
+        t_max = _parse_dt(time_max)
+        if t_min is None or t_max is None:
+            raise ValidationAppError(
+                "time_min and time_max must be RFC3339 strings.",
+                details=[{"field": "time_min", "type": "INVALID_TIME_RANGE"}],
+            )
+        if t_max <= t_min:
+            raise ValidationAppError(
+                "time_max must be after time_min.",
+                details=[{"field": "time_max", "type": "INVALID_TIME_RANGE"}],
+            )
+        if (t_max - t_min).days > 366:
+            raise ValidationAppError(
+                "Time range must not exceed 366 days.",
+                details=[{"field": "time_max", "type": "INVALID_TIME_RANGE"}],
+            )
+
         access = await self._resolve_access_token(user_id, connection_id)
         if not calendar_ids:
             cal_id = await self._selected_calendar(user_id, connection_id, access)
             calendar_ids = [cal_id]
+        if len(calendar_ids) > 50:
+            raise ValidationAppError(
+                "At most 50 calendars may be queried at once.",
+                details=[{"field": "calendar_ids", "type": "INVALID_VALUE"}],
+            )
 
         raw = await self._client().get_free_busy(
             access_token=access,
@@ -1514,44 +1600,75 @@ class CalendarService:
             calendar_ids=calendar_ids,
         )
 
-        # Build a flat sorted list of busy intervals across all calendars
-        all_busy: list[dict] = []
-        per_calendar: dict[str, list[dict]] = {}
-        for cal_id, cal_data in raw.items():
-            if isinstance(cal_data, dict) and "errors" in cal_data:
+        errors: dict[str, list] = {}
+        per_calendar: dict[str, list] = {}
+        intervals: list[tuple[datetime, datetime]] = []
+        for cal_id, cal_data in (raw or {}).items():
+            if not isinstance(cal_data, dict):
+                continue
+            cal_errors = cal_data.get("errors")
+            if cal_errors:
+                errors[cal_id] = [dict(e) if isinstance(e, dict) else {"error": str(e)}
+                                  for e in cal_errors]
                 continue
             busy_list: list[dict] = []
             for interval in (cal_data.get("busy") or []):
+                start = _parse_dt(interval.get("start"))
+                end = _parse_dt(interval.get("end"))
+                if start is None or end is None or end <= start:
+                    continue
                 entry = {"start": interval.get("start"), "end": interval.get("end"),
                          "calendar_id": cal_id}
-                all_busy.append(entry)
                 busy_list.append({"start": interval.get("start"), "end": interval.get("end")})
+                intervals.append((start, end))
             per_calendar[cal_id] = busy_list
 
-        # Sort by start
-        all_busy.sort(key=lambda x: x.get("start") or "")
+        # Provider returned an error for at least one requested calendar:
+        # never report availability as if the timeline were complete.
+        if errors:
+            return {
+                "time_min": time_min,
+                "time_max": time_max,
+                "timezone": timezone,
+                "calendars_checked": list(per_calendar.keys()),
+                "busy": [],
+                "free_windows": [],
+                "per_calendar": per_calendar,
+                "errors": errors,
+                "complete": False,
+            }
 
-        # Compute free windows (simple gap analysis between busy intervals)
+        # Merge overlapping/adjacent intervals across calendars.
+        intervals.sort(key=lambda pair: pair[0])
+        merged: list[list[datetime]] = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1]:
+                if end > merged[-1][1]:
+                    merged[-1][1] = end
+            else:
+                merged.append([start, end])
+
+        busy = [{"start": s.isoformat(), "end": e.isoformat()} for s, e in merged]
         free_windows: list[dict] = []
-        prev_end = time_min
-        for interval in all_busy:
-            start = interval.get("start") or ""
-            end = interval.get("end") or ""
-            if start > prev_end:
-                free_windows.append({"start": prev_end, "end": start})
-            if end > prev_end:
-                prev_end = end
-        if prev_end < time_max:
-            free_windows.append({"start": prev_end, "end": time_max})
+        cursor = t_min
+        for start, end in merged:
+            if start > cursor:
+                free_windows.append({"start": cursor.isoformat(), "end": start.isoformat()})
+            if end > cursor:
+                cursor = end
+        if cursor < t_max:
+            free_windows.append({"start": cursor.isoformat(), "end": t_max.isoformat()})
 
         return {
             "time_min": time_min,
             "time_max": time_max,
             "timezone": timezone,
             "calendars_checked": list(per_calendar.keys()),
-            "busy": all_busy,
+            "busy": busy,
             "free_windows": free_windows,
             "per_calendar": per_calendar,
+            "errors": {},
+            "complete": True,
         }
 
     async def create_event(self, user_id, connection_id: str, *,
@@ -1596,11 +1713,31 @@ class CalendarService:
                     code="WRITE_NOT_ENABLED",
                 )
 
-        # Validate start/end order
-        if not all_day:
+        # Validate start/end order (and that timestamps actually parse).
+        if all_day:
+            from datetime import date as _date
+            try:
+                start_date = _date.fromisoformat(str(start))
+                end_date = _date.fromisoformat(str(end))
+            except ValueError as exc:
+                raise ValidationAppError(
+                    "all-day start/end must be YYYY-MM-DD dates.",
+                    details=[{"field": "start", "type": "INVALID_DATE"}],
+                ) from exc
+            if end_date <= start_date:
+                raise ValidationAppError(
+                    "all-day end date must be after the start date.",
+                    details=[{"field": "end", "type": "INVALID_TIME_RANGE"}],
+                )
+        else:
             t_start = _parse_dt(start)
             t_end = _parse_dt(end)
-            if t_start is not None and t_end is not None and t_end <= t_start:
+            if t_start is None or t_end is None:
+                raise ValidationAppError(
+                    "start and end must be RFC3339 strings.",
+                    details=[{"field": "start", "type": "INVALID_TIME_RANGE"}],
+                )
+            if t_end <= t_start:
                 raise ValidationAppError(
                     "end must be after start.",
                     details=[{"field": "end", "type": "INVALID_TIME_RANGE"}],
@@ -1670,6 +1807,42 @@ class CalendarService:
         access = await self._resolve_access_token(user_id, connection_id)
         cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
 
+        # A PATCH must actually change at least one field.
+        if not patch_fields:
+            raise ValidationAppError(
+                "At least one field must be provided to update.",
+                details=[{"field": "patch_fields", "type": "empty"}],
+            )
+
+        # Validate the timezone if supplied.
+        tz = patch_fields.get("timezone")
+        if tz is not None:
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+            try:
+                ZoneInfo(str(tz))
+            except (ZoneInfoNotFoundError, KeyError) as exc:
+                raise ValidationAppError(
+                    f"Invalid IANA timezone: {tz!r}",
+                    details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+                ) from exc
+
+        # Validate start/end whenever either is supplied. Without a timezone
+        # in the patch the values must still be valid RFC3339 themselves.
+        for field in ("start", "end"):
+            if field in patch_fields and _parse_dt(patch_fields.get(field)) is None:
+                raise ValidationAppError(
+                    f"{field} must be an RFC3339 string.",
+                    details=[{"field": field, "type": "INVALID_TIME_RANGE"}],
+                )
+        if "start" in patch_fields and "end" in patch_fields:
+            t_start = _parse_dt(patch_fields["start"])
+            t_end = _parse_dt(patch_fields["end"])
+            if t_start is not None and t_end is not None and t_end <= t_start:
+                raise ValidationAppError(
+                    "end must be after start.",
+                    details=[{"field": "end", "type": "INVALID_TIME_RANGE"}],
+                )
+
         # Build PATCH body from only the fields in patch_fields
         patch_body: dict = {}
         if "summary" in patch_fields:
@@ -1680,7 +1853,6 @@ class CalendarService:
             patch_body["location"] = patch_fields["location"]
 
         # Handle time fields — build start/end sub-dicts only if changed
-        tz = patch_fields.get("timezone")
         if "start" in patch_fields:
             start_val = patch_fields["start"]
             if tz:
@@ -1703,6 +1875,12 @@ class CalendarService:
                 body=patch_body,
             )
         except GoogleApiError as exc:
+            if exc.code == "not_found":
+                return {
+                    "error_code": "EVENT_NOT_FOUND",
+                    "message": "The event was not found (it may have been deleted).",
+                    "event_id": event_id,
+                }
             if exc.code == "etag_conflict":
                 return {
                     "error_code": "ETAG_CONFLICT",

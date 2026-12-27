@@ -61,6 +61,7 @@ class FakeGmail:
         self.revoked: list[str] = []
         self.last_verifier: str | None = None
         self.last_redirect_uri: str | None = None
+        self.last_query: str | None = None
 
     async def exchange_code(self, *, code, code_verifier, redirect_uri):
         self.last_verifier = code_verifier
@@ -82,7 +83,9 @@ class FakeGmail:
     async def get_profile(self, *, access_token):
         return {"historyId": self.history_id}
 
-    async def list_messages(self, *, access_token, page_token=None, include_spam_trash=False):
+    async def list_messages(self, *, access_token, page_token=None, include_spam_trash=False,
+                            query=None):
+        self.last_query = query
         offset = int(page_token) if page_token else 0
         page = self.messages[offset:offset + self.page_size]
         next_offset = offset + self.page_size
@@ -90,7 +93,7 @@ class FakeGmail:
         return MessagePage(items=list(page),
                            next_page_token=str(next_offset) if has_more else None)
 
-    async def get_message(self, *, access_token, message_id):
+    async def get_message(self, *, access_token, message_id, format="metadata"):
         return {"id": message_id}
 
     async def list_history(self, *, access_token, start_history_id, page_token=None):
@@ -320,3 +323,56 @@ def test_ownership_isolation(tmp_path):
             await svc.enable_write(OTHER, conn["id"])
 
     _run(scenario, tmp_path)
+
+
+def test_agent_read_tools_are_bounded_and_user_scoped(tmp_path):
+    async def scenario(factory):
+        fake = FakeGmail()
+        svc, conn = await _connect(factory, fake)
+        status = await svc.get_connection_status(USER)
+        assert status["connected"] is True
+        assert status["capabilities"]["read"] is True
+        listing = await svc.list_recent_messages(USER, conn["id"], max_results=2)
+        assert listing["total"] == 2
+        assert listing["has_more"] is True
+        # Search passes the query through the provider boundary.
+        await svc.list_recent_messages(USER, conn["id"], max_results=1, query="from:boss")
+        assert fake.last_query == "from:boss"
+        message = await svc.get_message(USER, conn["id"], "m0")
+        assert message["message_id"] == "m0"
+        # Ownership: another user cannot read through this connection.
+        with pytest.raises(NotFoundAppError):
+            await svc.list_recent_messages(OTHER, conn["id"])
+        with pytest.raises(NotFoundAppError):
+            await svc.get_message(OTHER, conn["id"], "m0")
+
+    _run(scenario, tmp_path)
+
+
+def test_gmail_tool_registration_and_user_scoping():
+    from app.agent.gmail_tools import (
+        TOOL_VERSION as GMAIL_TOOL_VERSION,
+        make_gmail_executors,
+        register_gmail_tools,
+    )
+    from app.agent.tool_registry import ToolRegistry
+
+    class _Svc:
+        async def get_connection_status(self, user_id):
+            return {"connected": False, "user_seen": user_id}
+
+    registry = ToolRegistry()
+    manifests = register_gmail_tools(registry)
+    names = {m.tool_name for m in manifests}
+    assert names == {
+        "gmail.get_connection_status",
+        "gmail.list_recent_messages",
+        "gmail.search_messages",
+        "gmail.get_message",
+    }
+    executors = make_gmail_executors(_Svc())
+    executor = executors[("gmail.get_connection_status", GMAIL_TOOL_VERSION)]
+    import asyncio
+
+    result = asyncio.run(executor({}, {"user_id": "ctx-user"}))
+    assert result["status"] == "ok" and result["user_seen"] == "ctx-user"

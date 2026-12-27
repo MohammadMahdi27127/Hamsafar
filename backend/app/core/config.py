@@ -123,7 +123,21 @@ class Settings:
     # project (B-06) — never invented here.
     google_client_id: str | None = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID"))
     google_client_secret: str | None = field(default=None, repr=False)
+    # Legacy shared redirect. New deployments register separate exact-match
+    # URIs per provider (Google requires the redirect_uri to match exactly),
+    # so GOOGLE_CALENDAR_REDIRECT_URI / GOOGLE_GMAIL_REDIRECT_URI take
+    # precedence when present; GOOGLE_REDIRECT_URI remains a fallback so
+    # existing local/test configuration keeps working.
     google_redirect_uri: str | None = field(default_factory=lambda: _env("GOOGLE_REDIRECT_URI"))
+    google_calendar_redirect_uri: str | None = field(
+        default_factory=lambda: _env("GOOGLE_CALENDAR_REDIRECT_URI"))
+    google_gmail_redirect_uri: str | None = field(
+        default_factory=lambda: _env("GOOGLE_GMAIL_REDIRECT_URI"))
+    # Where the backend returns the browser after a backend-owned OAuth
+    # callback. May be an HTTPS App Link or the app's registered scheme; it
+    # carries only a safe status + opaque correlation, never code/state.
+    oauth_android_redirect_uri: str | None = field(
+        default_factory=lambda: _env("HAMSAFAR_OAUTH_ANDROID_REDIRECT_URI"))
     # Token envelope-encryption KEK: base64 of exactly 32 bytes, server env
     # only. token_key_version labels the KEK generation stored per row.
     token_kek: str | None = field(default=None, repr=False)
@@ -331,7 +345,38 @@ class Settings:
 
     @property
     def google_configured(self) -> bool:
-        return bool(self.google_client_id and self.google_client_secret and self.google_redirect_uri)
+        return bool(self.google_client_id and self.google_client_secret and self._google_redirect())
+
+    @property
+    def calendar_redirect_uri(self) -> str | None:
+        """Provider-specific exact-match redirect; falls back to the shared value."""
+        return self.google_calendar_redirect_uri or self.google_redirect_uri
+
+    @property
+    def gmail_redirect_uri(self) -> str | None:
+        return self.google_gmail_redirect_uri or self.google_redirect_uri
+
+    def _google_redirect(self) -> str | None:
+        return (self.google_calendar_redirect_uri or self.google_gmail_redirect_uri
+                or self.google_redirect_uri)
+
+    def android_oauth_redirect_uri(self, *, provider: str, status: str,
+                                   correlation: str | None = None) -> str:
+        """Safe post-callback handoff back to the app.
+
+        Carries only ``status``/``provider``/``correlation`` — never the
+        authorization code or OAuth state. Defaults to the app's registered
+        custom scheme when no HTTPS App Link is configured; the manifest
+        registers this scheme as an OAuth return intent filter.
+        """
+        from urllib.parse import urlencode
+
+        base = self.oauth_android_redirect_uri or "hamsafar://oauth/callback"
+        params = {"status": status, "provider": provider}
+        if correlation:
+            params["correlation"] = correlation
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}{urlencode(params)}"
 
     @property
     def token_crypto_configured(self) -> bool:

@@ -84,26 +84,20 @@ class CalendarRepository(
             mapOf("calendar_id" to calendarId),
         ) { body -> connectionFrom(body) }
 
-    /** Trigger a sync. The backend executes it (MVP inline) and returns
-     *  the accepted shape plus the outcome summary. */
-    suspend fun syncNow(connectionId: String): AppResult<CalendarSyncOutcome> =
+    /** Trigger a durable sync. The backend accepts the work (HTTP 202)
+     *  with a real worker job id; the outcome is read back from the
+     *  connection/records endpoints as the job progresses. */
+    suspend fun syncNow(connectionId: String): AppResult<CalendarSyncQueued> =
         request(
             "POST", "/api/v1/calendar/connections/$connectionId/sync",
             emptyMap(),
             idempotencyKey = idFactory(),
         ) { body ->
-            val result = body["result"] as? Map<*, *> ?: emptyMap<String, Any?>()
-            CalendarSyncOutcome(
+            CalendarSyncQueued(
                 connectionId = body["connection_id"] as? String ?: connectionId,
-                inboundCreated = (result["inbound_created"] as? Number)?.toInt() ?: 0,
-                inboundUpdated = (result["inbound_updated"] as? Number)?.toInt() ?: 0,
-                externalDeletions = (result["external_deletions"] as? Number)?.toInt() ?: 0,
-                conflicts = (result["conflicts"] as? Number)?.toInt() ?: 0,
-                pushed = (result["pushed"] as? Number)?.toInt() ?: 0,
-                failed = (result["failed"] as? Number)?.toInt() ?: 0,
-                writeBlocked = result["write_blocked"] == true,
-                status = result["status"] as? String ?: "unknown",
-                errorCode = result["error_code"] as? String,
+                jobId = body["job_id"] as? String ?: "",
+                status = body["status"] as? String ?: "pending",
+                created = body["created"] == true,
             )
         }
 

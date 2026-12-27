@@ -64,6 +64,28 @@ def _make_fake_planner(tmp_path):
 # ---------------------------------------------------------------------- test helper
 
 
+def _make_fake_gmail():
+    """Fake Gmail service: message content is fetched server-side, never
+    trusted from the request body."""
+
+    class _FakeGmail:
+        async def get_message(self, user_id, connection_id, message_id):
+            return {
+                "message_id": message_id,
+                "thread_id": "thread-1",
+                "subject": "Lunch meeting next week",
+                "from": "boss@example.com",
+                "date": None,
+                "body_text": (
+                    "Lunch meeting next week on Friday at 1pm. "
+                    "Please call client after."
+                ),
+                "snippet": "Lunch meeting next week.",
+            }
+
+    return _FakeGmail()
+
+
 def _http_client(tmp_path):
     """Create a TestClient with dependency overrides for the extract-intelligence endpoint."""
     planner, factory = _make_fake_planner(tmp_path)
@@ -78,7 +100,7 @@ def _http_client(tmp_path):
     app.dependency_overrides[require_authenticated_identity] = _identity
     app.dependency_overrides[get_intelligence_service] = _get_intel_service
     app.dependency_overrides[get_planner_service] = lambda: planner
-    app.dependency_overrides[get_gmail_service] = lambda: None  # type: ignore
+    app.dependency_overrides[get_gmail_service] = lambda: _make_fake_gmail()
 
     client = TestClient(app, raise_server_exceptions=False)
     return client, engine_or_none(planner, factory)

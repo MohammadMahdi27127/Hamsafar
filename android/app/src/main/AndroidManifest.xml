@@ -66,12 +66,12 @@
             </intent-filter>
 
             <!--
-              Google OAuth return (approved fallback, architect decision D):
-              the Google-registered redirect URI points at the BACKEND
-              callback, never directly at the app. The backend then hands
-              the browser back to this custom scheme carrying code+state,
-              which MainActivity forwards to POST /api/v1/calendar/oauth/callback.
-              An HTTPS Android App Link is preferred once a production
+              Google OAuth return: the Google-registered redirect URI points
+              at the BACKEND GET callback, never directly at the app. The
+              backend performs the code exchange itself and then redirects
+              the browser here with only a safe status/provider/correlation
+              (never the code or state). An HTTPS App Link can be configured
+              via HAMSAFAR_OAUTH_ANDROID_REDIRECT_URI once a production
               domain + /.well-known/assetlinks.json + signing SHA-256 exist
               (B-06 prerequisites, currently missing — no domain is invented).
             -->

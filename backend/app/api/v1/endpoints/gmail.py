@@ -13,10 +13,12 @@ closed with 503.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi.responses import JSONResponse, RedirectResponse
 
+from app.api.deps import get_settings
 from app.api.v1.deps import get_gmail_service, get_intelligence_service, get_job_service, get_planner_service
-from app.core.errors import ValidationAppError
+from app.core.errors import AppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 from app.domains.message_intelligence.service import IntelligenceCandidate
 
@@ -67,6 +69,40 @@ async def oauth_callback(body: dict = Body(...),
     return await service.complete_oauth(_user_id(identity), code=str(code), state=str(state))
 
 
+@router.get("/oauth/callback")
+async def oauth_callback_get(code: str | None = Query(default=None),
+                             state: str | None = Query(default=None),
+                             error: str | None = Query(default=None),
+                             service=Depends(get_gmail_service),
+                             settings=Depends(get_settings)):
+    """Backend-owned OAuth redirect target (no Android Bearer token).
+
+    Google redirects the browser here after consent; the backend exchanges
+    the code, then returns only a safe status/provider/correlation to the
+    app — never the code or OAuth state.
+    """
+    def _redirect(status: str, correlation: str | None = None) -> RedirectResponse:
+        return RedirectResponse(
+            settings.android_oauth_redirect_uri(
+                provider="gmail", status=status, correlation=correlation),
+            status_code=303,
+        )
+
+    if error or not code or not state:
+        if state:
+            try:
+                payload = service.decode_callback_state(state)
+                await service._claim_oauth_state(payload["uid"], payload)
+            except AppError:
+                pass
+        return _redirect("error")
+    try:
+        conn = await service.complete_oauth_from_state(code=str(code), state=str(state))
+    except AppError:
+        return _redirect("error")
+    return _redirect("connected", conn.get("id"))
+
+
 @router.post("/connections/{connection_id}/sync")
 async def trigger_sync(connection_id: str, body: dict | None = Body(default=None),
                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -83,7 +119,10 @@ async def trigger_sync(connection_id: str, body: dict | None = Body(default=None
         idempotency_key=key,
         queue="default",
     )
-    return {"job_id": job["id"], "status": job["status"], "created": created}
+    return JSONResponse(
+        status_code=202,
+        content={"job_id": job["id"], "status": job["status"], "created": created},
+    )
 
 
 @router.post("/connections/{connection_id}/disconnect")
@@ -118,49 +157,60 @@ async def extract_intelligence(
     connection_id: str,
     body: dict = Body(...),
     identity=Depends(require_authenticated_identity),
+    gmail=Depends(get_gmail_service),
     service=Depends(get_intelligence_service),
     planner=Depends(get_planner_service),
 ):
-    """Extract intelligence candidates from a Gmail message and convert
-    them into Planner proposal items. The proposal is created in
-    pending_approval status."""
+    """Extract intelligence candidates from one Gmail message and convert
+    them into a pending_approval Planner proposal.
+
+    The message is fetched server-side through the user's own connection;
+    any client-supplied content fields are ignored (never trusted). The
+    proposal is created idempotently per (connection, message).
+    """
     user_id = _user_id(identity)
-    # The body should contain a "gmail_message_id" pointing to the message to process
     message_id = body.get("gmail_message_id")
     if not message_id:
         raise ValidationAppError("gmail_message_id is required in request body.",
                                   details=[{"field": "gmail_message_id", "type": "missing"}])
-    # Call the intelligence extractor. The body may optionally carry the
-    # message's content fields; otherwise only the id is used.
+    # Ownership is enforced by GmailService.get_message (raises 404 for a
+    # foreign/unknown connection) and the content is fetched by the backend.
+    fetched = await gmail.get_message(user_id, connection_id, str(message_id))
     message = {
-        "id": message_id,
-        "thread_id": body.get("thread_id"),
-        "subject": body.get("subject"),
-        "from": body.get("from"),
-        "date": body.get("date"),
-        "body_text": body.get("body_text"),
-        "snippet": body.get("snippet"),
+        "id": fetched.get("message_id"),
+        "thread_id": fetched.get("thread_id"),
+        "subject": fetched.get("subject"),
+        "from": fetched.get("from"),
+        "date": fetched.get("date"),
+        "body_text": fetched.get("body_text"),
+        "snippet": fetched.get("snippet"),
     }
-    extract_fn = service["extract_from_gmail"]
-    raw_candidates = extract_fn(message)
-    candidates = list(raw_candidates)
-    # Convert to proposal items
-    proposal_items_fn = service["intelligence_to_proposal_items"]
-    proposal_items = proposal_items_fn(candidates)
+    raw_candidates = list(service["extract_from_gmail"](message))
+    proposal_items = list(service["intelligence_to_proposal_items"](raw_candidates))
     if not proposal_items:
         raise ValidationAppError("No intelligence candidates were extracted from the message.",
                                   details=[{"field": "gmail_message_id", "type": "no_candidates"}])
-    # Create the proposal via PlannerService
     summary = f"Intelligence extraction from {connection_id}"
-    proposal_body = await planner.create_proposal(
-        user_id=user_id,
-        summary=summary,
-        items=proposal_items,
-        expires_at=None,
-        status="pending_approval",
+
+    async def producer(_session):
+        proposal_body = await planner.create_proposal(
+            user_id=user_id,
+            summary=summary,
+            items=proposal_items,
+            expires_at=None,
+            status="pending_approval",
+        )
+        return 200, {
+            "candidates_extracted": len(raw_candidates),
+            "proposal_items": proposal_items,
+            "proposal": proposal_body,
+        }
+
+    _, result = await planner.run_idempotent(
+        user_id,
+        scope=f"gmail.extract_intelligence:{connection_id}",
+        key=f"{connection_id}:{message_id}",
+        request_obj={"connection_id": connection_id, "gmail_message_id": str(message_id)},
+        producer=producer,
     )
-    return {
-        "candidates_extracted": len(candidates),
-        "proposal_items": proposal_items,
-        "proposal": proposal_body,
-    }
+    return result

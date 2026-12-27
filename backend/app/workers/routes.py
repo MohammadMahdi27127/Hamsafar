@@ -21,9 +21,11 @@ INFRASTRUCTURE_JOB_TYPES = (
 )
 
 GMAIL_SYNC_JOB_TYPE = "gmail.sync"
+CALENDAR_SYNC_JOB_TYPE = "calendar.sync"
 RESEARCH_JOB_TYPE = "research.execute"
 BUSINESS_JOB_TYPES = (
     "gmail.sync",
+    "calendar.sync",
     "research.execute",
 )
 
@@ -54,6 +56,7 @@ __all__ = [
     "ROUTED_OUTBOX_EVENT_TYPES",
     "TASK_EXECUTE_JOB",
     "GMAIL_SYNC_JOB_TYPE",
+    "CALENDAR_SYNC_JOB_TYPE",
     "RESEARCH_JOB_TYPE",
     "BUSINESS_JOB_TYPES",
     "queue_for_job_type",

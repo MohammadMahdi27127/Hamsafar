@@ -67,8 +67,10 @@ class GoogleGmailClient(Protocol):
     async def get_userinfo(self, *, access_token: str) -> dict: ...
     async def get_profile(self, *, access_token: str) -> dict: ...
     async def list_messages(self, *, access_token: str, page_token: str | None = None,
-                            include_spam_trash: bool = False) -> MessagePage: ...
-    async def get_message(self, *, access_token: str, message_id: str) -> dict: ...
+                            include_spam_trash: bool = False,
+                            query: str | None = None) -> MessagePage: ...
+    async def get_message(self, *, access_token: str, message_id: str,
+                          format: str = "metadata") -> dict: ...
     async def list_history(self, *, access_token: str, start_history_id: str,
                            page_token: str | None = None) -> HistoryPage: ...
 
@@ -162,10 +164,13 @@ class GoogleHttpGmailClient:
         return resp.json()
 
     async def list_messages(self, *, access_token: str, page_token: str | None = None,
-                            include_spam_trash: bool = False) -> MessagePage:
+                            include_spam_trash: bool = False,
+                            query: str | None = None) -> MessagePage:
         params: dict[str, str] = {"maxResults": "500"}
         if page_token:
             params["pageToken"] = page_token
+        if query:
+            params["q"] = query
         if not include_spam_trash:
             params["includeSpamTrash"] = "false"
         resp = await self._request("GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages",
@@ -174,10 +179,11 @@ class GoogleHttpGmailClient:
         return MessagePage(items=list(payload.get("messages", [])),
                            next_page_token=payload.get("nextPageToken"))
 
-    async def get_message(self, *, access_token: str, message_id: str) -> dict:
+    async def get_message(self, *, access_token: str, message_id: str,
+                          format: str = "metadata") -> dict:
         resp = await self._request(
             "GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{message_id}",
-            access_token=access_token, params={"format": "metadata"})
+            access_token=access_token, params={"format": format})
         return resp.json()
 
     async def list_history(self, *, access_token: str, start_history_id: str,
