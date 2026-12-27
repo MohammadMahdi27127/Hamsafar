@@ -215,6 +215,7 @@ fun ChatScreen(
     onOpenHistory: (() -> Unit)? = null,
     onOpenTasks: (() -> Unit)? = null,
     onOpenImportantMessages: (() -> Unit)? = null,
+    onOpenSearch: (() -> Unit)? = null,
     workspaceMode: ChatWorkspaceMode = ChatWorkspaceMode.CHAT,
     onWorkspaceModeChange: ((ChatWorkspaceMode) -> Unit)? = null,
     importantMessagesCount: Int? = null,
@@ -945,8 +946,8 @@ fun ChatScreen(
                 workspaceMode = workspaceMode,
                 onWorkspaceModeChange = { mode ->
                     if (mode == ChatWorkspaceMode.SEARCH) {
-                        scope.launch {
-                            snackbarState.showSnackbar("جستجو هنوز فعال نشده است.")
+                        onOpenSearch?.invoke() ?: scope.launch {
+                            snackbarState.showSnackbar("جستجو در دسترس نیست.")
                         }
                     } else {
                         onWorkspaceModeChange?.invoke(mode)
@@ -1262,7 +1263,6 @@ private fun WorkspaceModeSelector(
             entry = ChatWorkspaceMode.SEARCH,
             selected = mode == ChatWorkspaceMode.SEARCH,
             onModeChange = onModeChange,
-            dimmed = true,
         )
         WorkspaceModeButton(
             icon = Icons.Default.ChatBubble,

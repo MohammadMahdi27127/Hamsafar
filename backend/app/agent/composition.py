@@ -26,6 +26,7 @@ from app.agent.tools.sms_tools import (
     register_sms_tools,
     make_sms_executors,
 )
+from app.agent.research_tools import register_research_tools, make_research_executors
 from app.agent.tool_registry import ToolRegistry
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
@@ -33,6 +34,7 @@ from app.domains.calendar.service import CalendarService
 from app.domains.memory.service import MemoryService
 from app.domains.planner.service import PlannerService
 from app.feature.sms.sms_service import SmsService
+from app.feature.research.research_service import ResearchService
 from app.providers.arvan.client import provider_from_settings
 from app.providers.google.client import GoogleHttpCalendarClient
 
@@ -90,4 +92,14 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
         memory_service=memory_service,
     )
     components["memory_service"] = memory_service
+
+    if settings.research_enabled:
+        research_service = ResearchService(
+            session_factory, settings, llm_gateway=components.get("gateway")
+        )
+        register_research_tools(registry, deep_enabled=settings.research_deep_enabled)
+        for (name, version), executor in make_research_executors(research_service).items():
+            backend_executors[(name, version)] = executor
+        components["research_service"] = research_service
+
     return components

@@ -31,6 +31,11 @@ PHASE7_EXTENSION_TABLES = {
     "sms_monitoring_rules",
     "sms_monitoring_history",
     "sms_extraction_feedback",
+    # Search & Research extension tables (migration 0012_research_engine)
+    "research_jobs",
+    "research_sources",
+    "research_evidence",
+    # OTP challenges table (migration 0013_otp_challenges)
     "otp_challenges",
 }
 ALLOWED_EXTENSION_TABLES = (

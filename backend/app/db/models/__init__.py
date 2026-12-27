@@ -85,7 +85,14 @@ from app.db.models.sms import (  # noqa: F401
     SmsMonitoringHistory,
     SmsExtractionFeedback,
 )
+# OTP challenges (migration 0013_otp_challenges, main branch)
 from app.db.models.otp import OtpChallenge  # noqa: F401
+# Search & Research extension tables (migration 0012_research_engine, feature branch)
+from app.db.models.research import (  # noqa: F401
+    ResearchJobRecord,
+    ResearchSourceRecord,
+    ResearchEvidenceRecord,
+)
 
 __all__ = [
     "AgentRun",
@@ -133,6 +140,7 @@ __all__ = [
     "SmsMonitoringHistory",
     "SmsExtractionFeedback",
     "OtpChallenge",
+    "ResearchJobRecord",
+    "ResearchSourceRecord",
+    "ResearchEvidenceRecord",
 ]
-
-
