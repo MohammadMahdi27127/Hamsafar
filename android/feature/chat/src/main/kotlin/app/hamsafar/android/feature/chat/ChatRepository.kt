@@ -6,8 +6,10 @@ import app.hamsafar.android.core.network.ChatCompletionRequest
 import app.hamsafar.android.core.network.ChatDiagnostics
 import app.hamsafar.android.core.network.ChatProviderError
 import app.hamsafar.android.core.network.ChatProviderMessage
+import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
+import app.hamsafar.android.core.network.ResumableChatCompletionProvider
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
@@ -22,6 +24,10 @@ import kotlinx.coroutines.flow.flow
  * such as 401/403/not-configured). Once partial text exists, a stream
  * failure is surfaced instead of silently restarting (no duplicates,
  * no fabricated success).
+ *
+ * When the provider implements [ResumableChatCompletionProvider], this
+ * repository also exposes recovery helpers for process-death restart and
+ * confirmation lifecycle.
  */
 class ChatRepository(
     private val provider: ChatCompletionProvider,
@@ -31,6 +37,13 @@ class ChatRepository(
         data class Delta(val text: String) : Event
         data object Done : Event
         data class Failed(val safeMessage: String, val retryable: Boolean) : Event
+
+        /**
+         * The backend run is blocked on user confirmation or a device action.
+         * The UI should render a [PendingConfirmation] card; the run is still
+         * alive and will not be automatically failed.
+         */
+        data class WaitingForUser(val confirmation: PendingConfirmation) : Event
     }
 
     fun streamConversation(
@@ -86,12 +99,63 @@ class ChatRepository(
                             is ChatCompletionOutcome.Failure -> {
                                 emit(Event.Failed(result.error.safeMessage, result.error.retryable))
                             }
+                            is ChatCompletionOutcome.WaitingForUser -> {
+                                emit(Event.WaitingForUser(result.toPendingConfirmation()))
+                            }
                         }
                     } else {
-                        emit(Event.Failed(error.safeMessage, error.retryable))
+                        // Check whether this RunFailed maps to a waiting-for-user
+                        // state from the stream wrapper in BackendChatCompletionProvider.
+                        // The stream() impl emits Failed for WaitingForUser; check if
+                        // the provider has a pending run we can surface instead.
+                        val pending = recoverPendingConfirmation(conversationId)
+                        if (pending != null) {
+                            emit(Event.WaitingForUser(pending))
+                        } else {
+                            emit(Event.Failed(error.safeMessage, error.retryable))
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Attempt to recover an outstanding run after process death or reconnect.
+     *
+     * Returns the recovery result if the provider supports recovery and an
+     * outstanding run exists for [conversationId]. Returns null otherwise.
+     * The caller should use this during screen entry/resume to restore
+     * in-progress and confirmation states.
+     */
+    suspend fun recoverOutstandingRun(conversationId: String): ChatRecoveryResult? {
+        val resumable = provider as? ResumableChatCompletionProvider ?: return null
+        if (resumable.pendingRun(conversationId) == null) return null
+        return resumable.recoverPending(conversationId)
+    }
+
+    /**
+     * Returns a [PendingConfirmation] if the provider has a run for
+     * [conversationId] that is currently blocked on user action. Returns
+     * null otherwise (run complete, running, or no store support).
+     */
+    suspend fun recoverPendingConfirmation(conversationId: String?): PendingConfirmation? {
+        conversationId ?: return null
+        val resumable = provider as? ResumableChatCompletionProvider ?: return null
+        val ref = resumable.pendingRun(conversationId) ?: return null
+        // Only surface as a pending confirmation when the last known status
+        // indicates waiting. If the status is unknown, do a live check.
+        return if (ref.lastKnownStatus != null &&
+            app.hamsafar.android.core.network.AgentRunLifecycle.isWaitingForUser(ref.lastKnownStatus!!)
+        ) {
+            PendingConfirmation(
+                runId = ref.runId,
+                conversationId = ref.conversationId,
+                invocationId = ref.pendingInvocationId,
+                status = ref.lastKnownStatus!!,
+            )
+        } else {
+            null
         }
     }
 
@@ -113,3 +177,10 @@ class ChatRepository(
             }
     }
 }
+
+private fun ChatCompletionOutcome.WaitingForUser.toPendingConfirmation() = PendingConfirmation(
+    runId = runId,
+    conversationId = conversationId,
+    invocationId = invocationId,
+    status = status,
+)

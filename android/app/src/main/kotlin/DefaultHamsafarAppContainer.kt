@@ -19,6 +19,7 @@ import app.hamsafar.android.core.network.ChatCompletionProvider
 import app.hamsafar.android.core.network.HamsafarApiTransport
 import app.hamsafar.android.core.network.OkHttpHamsafarApiTransport
 import app.hamsafar.android.core.network.SessionManager
+import app.hamsafar.android.core.network.SharedPreferencesAgentRunStore
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
 import app.hamsafar.android.core.security.DeviceIdentityStore
 import app.hamsafar.android.core.security.KeystoreSecureTokenStore
@@ -179,8 +180,12 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     // Chat goes through the authenticated backend Central Agent only. No AI
     // provider credentials or direct provider endpoint ever enter Android.
     override val chatCompletionProvider: ChatCompletionProvider =
-        apiTransport?.let { BackendChatCompletionProvider(it) }
-            ?: UnavailableChatCompletionProvider
+        apiTransport?.let {
+            BackendChatCompletionProvider(
+                transport = it,
+                runStore = SharedPreferencesAgentRunStore(appContext),
+            )
+        } ?: UnavailableChatCompletionProvider
 
     override val chatRepository: ChatRepository = ChatRepository(chatCompletionProvider)
 

@@ -36,6 +36,21 @@ data class ChatCompletionRequest(
 sealed interface ChatCompletionOutcome {
     data class Success(val text: String) : ChatCompletionOutcome
     data class Failure(val error: ChatProviderError) : ChatCompletionOutcome
+
+    /**
+     * The run is blocked on user action (confirmation/device/input). This
+     * is **not** a failure: the run is still alive on the backend. The UI
+     * should display a confirmation card; the user can approve or reject via
+     * [BackendChatCompletionProvider.confirmInvocation] /
+     * [BackendChatCompletionProvider.rejectInvocation].
+     */
+    data class WaitingForUser(
+        val status: String,
+        /** Backend invocation id required to confirm or reject. */
+        val invocationId: String?,
+        val runId: String,
+        val conversationId: String,
+    ) : ChatCompletionOutcome
 }
 
 sealed interface ChatStreamEvent {

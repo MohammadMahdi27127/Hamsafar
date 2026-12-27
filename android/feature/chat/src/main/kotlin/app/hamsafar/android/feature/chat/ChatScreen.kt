@@ -16,6 +16,8 @@ import app.hamsafar.android.core.designsystem.HamsafarLogo
 import app.hamsafar.android.core.designsystem.HamsafarWordmark
 import app.hamsafar.android.core.designsystem.HamsafarShape
 import app.hamsafar.android.core.designsystem.LocalAppColors
+import app.hamsafar.android.core.network.BackendChatCompletionProvider
+import app.hamsafar.android.core.network.ChatCompletionOutcome
 import app.hamsafar.android.core.network.ChatDiagnostics
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
@@ -195,6 +197,14 @@ data class ChatScreenState(
     val feedbackTargetId: String? = null,
     /** Picked attachments waiting in the composer (not sent yet). */
     val attachments: List<ChatAttachment> = emptyList(),
+    /**
+     * Non-null while the backend run is blocked on user action
+     * (`awaiting_confirmation`, `awaiting_device`, `needs_user_input`).
+     * The UI should render a confirmation card; the user can approve via
+     * [BackendChatCompletionProvider.confirmInvocation] or dismiss/reject.
+     * Cleared when the run resumes or is rejected.
+     */
+    val pendingConfirmation: PendingConfirmation? = null,
 )
 
 // ─── Main screen ─────────────────────────────────────────────────────────────
@@ -433,6 +443,15 @@ fun ChatScreen(
                                 } else {
                                     event.safeMessage
                                 }
+                            is ChatRepository.Event.WaitingForUser -> {
+                                // Run is alive but blocked on user action.
+                                // Surface the confirmation card; do not mark as failure.
+                                flush()
+                                state = ChatStateLogic.succeed(state, assistantId)
+                                    .copy(pendingConfirmation = event.confirmation)
+                                persistAssistant(conversationId, assistantId)
+                                return@collect
+                            }
                         }
                     }
                 } finally {
