@@ -506,7 +506,7 @@ jobs:
             :feature:addtask:compileDebugKotlin \
             :feature:mytasks:compileDebugKotlin \
             :feature:sms:compileDebugKotlin \
-            :feature:search:compileDebugKotlin
+            :feature:search:compileDebugKotlin \
             :feature:auth:compileDebugKotlin
 
   android-unit-tests:
@@ -565,7 +565,7 @@ jobs:
             :feature:addtask:testDebugUnitTest \
             :feature:mytasks:testDebugUnitTest \
             :feature:sms:testDebugUnitTest \
-            :feature:search:testDebugUnitTest
+            :feature:search:testDebugUnitTest \
             :feature:auth:testDebugUnitTest
       - name: Upload Android test reports
         if: always()
