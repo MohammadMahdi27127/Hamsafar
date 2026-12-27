@@ -63,11 +63,20 @@ class GoogleCalendarClient(Protocol):
                           sync_token: str | None = None, page_token: str | None = None,
                           time_min: str | None = None,
                           private_extended_property: str | None = None) -> EventPage: ...
+    async def get_events(self, *, access_token: str, calendar_id: str,
+                         time_min: str, time_max: str,
+                         page_token: str | None = None,
+                         max_results: int = 50,
+                         search_query: str | None = None) -> EventPage: ...
     async def create_event(self, *, access_token: str, calendar_id: str, body: dict) -> dict: ...
     async def update_event(self, *, access_token: str, calendar_id: str, event_id: str,
                            etag: str | None, body: dict) -> dict: ...
     async def delete_event(self, *, access_token: str, calendar_id: str, event_id: str,
                            etag: str | None) -> None: ...
+    async def get_free_busy(self, *, access_token: str, time_min: str, time_max: str,
+                             calendar_ids: list[str]) -> dict: ...
+    async def patch_event(self, *, access_token: str, calendar_id: str, event_id: str,
+                          etag: str | None, body: dict) -> dict: ...
 
 
 def _map_status(status: int, payload: dict | None) -> GoogleApiError:
@@ -210,3 +219,50 @@ class GoogleHttpCalendarClient:
         await self._request(
             "DELETE", f"{GOOGLE_API_BASE}/calendars/{calendar_id}/events/{event_id}",
             access_token=access_token, etag=etag)
+
+    async def get_events(self, *, access_token: str, calendar_id: str,
+                         time_min: str, time_max: str,
+                         page_token: str | None = None,
+                         max_results: int = 50,
+                         search_query: str | None = None) -> EventPage:
+        params: dict[str, str | int] = {
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "maxResults": max_results,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        if search_query:
+            params["q"] = search_query
+        resp = await self._request(
+            "GET", f"{GOOGLE_API_BASE}/calendars/{calendar_id}/events",
+            access_token=access_token, params=params)
+        payload = resp.json()
+        return EventPage(
+            items=list(payload.get("items", [])),
+            next_page_token=payload.get("nextPageToken"),
+            next_sync_token=payload.get("nextSyncToken"),
+        )
+
+    async def get_free_busy(self, *, access_token: str, time_min: str, time_max: str,
+                             calendar_ids: list[str]) -> dict:
+        body = {
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "timeZone": "UTC",
+            "items": [{"id": cid} for cid in calendar_ids],
+        }
+        resp = await self._request(
+            "POST", "https://www.googleapis.com/calendar/v3/freeBusy",
+            access_token=access_token, json_body=body)
+        payload = resp.json()
+        return payload.get("calendars", {})
+
+    async def patch_event(self, *, access_token: str, calendar_id: str, event_id: str,
+                          etag: str | None, body: dict) -> dict:
+        resp = await self._request(
+            "PATCH", f"{GOOGLE_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+            access_token=access_token, json_body=body, etag=etag)
+        return resp.json()

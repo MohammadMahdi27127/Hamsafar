@@ -283,6 +283,18 @@ fun ChatScreen(
         }
         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
+    // Search mode is toggled by the Search icon in the top bar. When active
+    // the user stays on this screen; a system-prompt segment tells the
+    // Central Agent to use its search tools. The agent autonomously decides
+    // depth, providers, and whether clarification is needed.
+    var searchModeActive by remember { mutableStateOf(workspaceMode == ChatWorkspaceMode.SEARCH) }
+
+    // Keep search mode in sync when the host changes workspaceMode externally
+    // (e.g. navigator.switchWorkspaceMode).
+    LaunchedEffect(workspaceMode) {
+        if (workspaceMode == ChatWorkspaceMode.SEARCH) searchModeActive = true
+    }
+
     // Structured questions are a Planner-only channel: in normal chat the
     // model must never ask personal habit/lifestyle questions, so the
     // question contract is only taught to the Planner workspace.
@@ -290,6 +302,11 @@ fun ChatScreen(
         listOfNotNull(
             systemPrompt,
             StructuredQuestionParser.SYSTEM_PROMPT_FRAGMENT,
+        ).joinToString("\n\n")
+    } else if (searchModeActive) {
+        listOfNotNull(
+            systemPrompt,
+            "حالت جستجو فعال است. کاربر می‌خواهد اطلاعات را از منابع خارجی جستجو کنی. از ابزارهای جستجوی خود استفاده کن. عمق جستجو، منابع و تعداد مراحل را خودت تعیین کن. اگر به اطلاعات بیشتری نیاز داشتی، مستقیم در همین گفتگو بپرس. نتیجه را با ذکر منابع و ارجاعات ارائه بده. سؤال تعاملی (بلوک hamsafar-question) نفرست.",
         ).joinToString("\n\n")
     } else {
         listOfNotNull(
@@ -943,14 +960,24 @@ fun ChatScreen(
         ) {
             // Top bar
             ChatTopBar(
-                workspaceMode = workspaceMode,
+                workspaceMode = if (searchModeActive) ChatWorkspaceMode.SEARCH else workspaceMode,
                 onWorkspaceModeChange = { mode ->
-                    if (mode == ChatWorkspaceMode.SEARCH) {
-                        onOpenSearch?.invoke() ?: scope.launch {
-                            snackbarState.showSnackbar("جستجو در دسترس نیست.")
+                    when (mode) {
+                        ChatWorkspaceMode.SEARCH -> {
+                            // Toggle search mode in place; never navigate away.
+                            searchModeActive = !searchModeActive
+                            if (searchModeActive) {
+                                // Notify host so the drawer/indicator stays in sync,
+                                // but fall back gracefully if no callback is wired.
+                                onWorkspaceModeChange?.invoke(ChatWorkspaceMode.SEARCH)
+                            } else {
+                                onWorkspaceModeChange?.invoke(ChatWorkspaceMode.CHAT)
+                            }
                         }
-                    } else {
-                        onWorkspaceModeChange?.invoke(mode)
+                        else -> {
+                            searchModeActive = false
+                            onWorkspaceModeChange?.invoke(mode)
+                        }
                     }
                 },
                 chatStarted = chatStarted,
@@ -959,6 +986,18 @@ fun ChatScreen(
                 onMenuAnchor = { chatMenuAnchor = it },
                 onOpenHistory = onOpenHistory,
             )
+
+            // Search-mode indicator strip — shown only when search is active.
+            AnimatedVisibility(
+                visible = searchModeActive,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { -it },
+                exit = fadeOut(tween(180)),
+            ) {
+                SearchModeBar(onDismiss = {
+                    searchModeActive = false
+                    onWorkspaceModeChange?.invoke(ChatWorkspaceMode.CHAT)
+                })
+            }
 
             // Empty state or message list
             when {
@@ -1183,6 +1222,52 @@ fun ChatScreen(
     }
 }
 
+// ─── Search mode indicator bar ───────────────────────────────────────────────
+
+/**
+ * Compact strip shown below the top bar when search mode is active.
+ * Tells the user their next message will trigger the Central Agent's search
+ * tools. The ✕ button deactivates search mode without leaving the screen.
+ */
+@Composable
+private fun SearchModeBar(onDismiss: () -> Unit) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .clip(HamsafarShape.lg)
+            .background(colors.accent1.copy(alpha = 0.12f))
+            .border(1.dp, colors.accent1.copy(alpha = 0.30f), HamsafarShape.lg)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(
+                Icons.Default.Search,
+                contentDescription = null,
+                tint = colors.accent1,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                "جست‌وجو فعال است",
+                color = colors.accent1,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+            Icon(
+                Icons.Default.Close,
+                contentDescription = "غیرفعال کردن جستجو",
+                tint = colors.muted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
 // ─── Top bar ─────────────────────────────────────────────────────────────────
 
 @Composable
@@ -1234,8 +1319,8 @@ private fun ChatTopBar(
 
 /**
  * Compact three-icon mode selector shared by every conversation context:
- * Planner, reserved Search, and General Chat. Exactly one mode is active;
- * Search stays visibly reserved until it is implemented.
+ * Planner, Search, and General Chat. Exactly one mode is active at a time.
+ * Tapping Search toggles in-chat search mode without navigating away.
  */
 @Composable
 private fun WorkspaceModeSelector(

@@ -21,6 +21,7 @@ from app.agent.planner_read_tools import (
     register_calendar_read_tools,
     register_planner_read_tools,
 )
+from app.agent.calendar_tools import register_calendar_tools, make_calendar_executors
 from app.agent.scanner_tools import register_scanner_tools
 from app.agent.tools.sms_tools import (
     register_sms_tools,
@@ -69,6 +70,7 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
     register_planner_tools(registry, planner_executor)
     register_planner_read_tools(registry)
     register_calendar_read_tools(registry)
+    register_calendar_tools(registry)
     register_scanner_tools(registry)
     register_sms_tools(registry)
 
@@ -77,7 +79,9 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
         backend_executors[(name, READ_TOOL_VERSION)] = executor
     for name, executor in make_calendar_tool_executors(calendar_service).items():
         backend_executors[(name, READ_TOOL_VERSION)] = executor
-    
+    for (name, version), executor in make_calendar_executors(calendar_service, planner_service).items():
+        backend_executors[(name, version)] = executor
+
     sms_executors = make_sms_executors(sms_service, planner_service, memory_service)
     for (name, version), executor in sms_executors.items():
         backend_executors[(name, version)] = executor

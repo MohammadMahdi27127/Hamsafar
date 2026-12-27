@@ -681,7 +681,7 @@ private fun WorkspaceRouteHost(
             onOpenHistory        = { navigator.navigateTo(AppRoutes.HISTORY) },
             onOpenTasks          = { navigator.navigateTo(AppRoutes.TASKS) },
             onOpenImportantMessages = { navigator.navigateTo(AppRoutes.MESSAGES) },
-            onOpenSearch         = { navigator.navigateTo(AppRoutes.SEARCH) },
+            onOpenSearch         = null, // Search is now an in-chat mode; the icon is handled by ChatScreen directly.
             workspaceMode        = mode,
             onWorkspaceModeChange = { navigator.switchWorkspaceMode(it) },
             // پایپ‌لاین استخراج پیام‌های مهم هنوز ساخته نشده است؛ مقدار واقعی فعلی صفر است.

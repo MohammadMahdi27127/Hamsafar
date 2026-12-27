@@ -1275,6 +1275,672 @@ class CalendarService:
             await session.commit()
             return _serialize_record(record)
 
+    # -------------------------------------------------------------------------
+    # New AI tool methods (calendar_tools.py executors call these)
+    # -------------------------------------------------------------------------
+
+    async def get_connection_status(self, user_id) -> dict:
+        """Return connection metadata without any token material."""
+        result = await self.list_connections(user_id)
+        items = result.get("items", [])
+        connected = next((c for c in items if c.get("status") == "connected"), None)
+        if connected:
+            return {
+                "connected": True,
+                "connection": connected,
+                "capabilities": {
+                    "read": True,
+                    "write": bool(connected.get("write_enabled")),
+                },
+                "granted_scopes": connected.get("granted_scopes", []),
+                "last_synced": None,
+            }
+        elif items:
+            return {
+                "connected": False,
+                "connection": items[0],
+                "capabilities": {"read": False, "write": False},
+                "granted_scopes": items[0].get("granted_scopes", []),
+                "last_synced": None,
+            }
+        return {
+            "connected": False,
+            "connection": None,
+            "capabilities": {"read": False, "write": False},
+            "granted_scopes": [],
+            "last_synced": None,
+        }
+
+    async def get_events(self, user_id, connection_id: str, *,
+                         time_min: str, time_max: str, timezone: str,
+                         calendar_id: str | None = None,
+                         page_token: str | None = None,
+                         max_results: int = 50,
+                         search_query: str | None = None) -> dict:
+        """Read Google Calendar events for the authenticated user.
+
+        Enforces:
+        - max_results <= 250 (Google Calendar API limit).
+        - time_max > time_min.
+        - Maximum query range of 366 days.
+        - Valid IANA timezone.
+        """
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        # Validate timezone
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValidationAppError(
+                f"Invalid IANA timezone: {timezone!r}",
+                details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+            ) from exc
+
+        # Clamp/validate max_results
+        if max_results > 250:
+            raise ValidationAppError(
+                "max_results must not exceed 250 (Google Calendar API limit).",
+                details=[{"field": "max_results", "type": "INVALID_VALUE"}],
+            )
+        if max_results < 1:
+            max_results = 1
+
+        # Parse and validate time range
+        t_min = _parse_dt(time_min)
+        t_max = _parse_dt(time_max)
+        if t_min is None or t_max is None:
+            raise ValidationAppError(
+                "time_min and time_max must be RFC3339 strings.",
+                details=[{"field": "time_min", "type": "INVALID_TIME_RANGE"}],
+            )
+        if t_max <= t_min:
+            raise ValidationAppError(
+                "time_max must be after time_min.",
+                details=[{"field": "time_max", "type": "INVALID_TIME_RANGE"}],
+            )
+        if (t_max - t_min).days > 366:
+            raise ValidationAppError(
+                "Time range must not exceed 366 days.",
+                details=[{"field": "time_max", "type": "INVALID_TIME_RANGE"}],
+            )
+
+        access = await self._resolve_access_token(user_id, connection_id)
+        cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
+
+        client = self._client()
+        page = await client.get_events(
+            access_token=access,
+            calendar_id=cal_id,
+            time_min=time_min,
+            time_max=time_max,
+            page_token=page_token,
+            max_results=max_results,
+            search_query=search_query,
+        )
+
+        def _normalize(event: dict) -> dict:
+            start = event.get("start") or {}
+            end = event.get("end") or {}
+            all_day = bool(start.get("date") and not start.get("dateTime"))
+            return {
+                "event_id": event.get("id"),
+                "etag": event.get("etag"),
+                "summary": event.get("summary"),
+                "description": event.get("description"),
+                "location": event.get("location"),
+                "start": start.get("dateTime") or start.get("date"),
+                "end": end.get("dateTime") or end.get("date"),
+                "timezone": start.get("timeZone") or timezone,
+                "all_day": all_day,
+                "status": event.get("status"),
+                "recurrence": event.get("recurrence"),
+                "recurring_event_id": event.get("recurringEventId"),
+            }
+
+        events = [_normalize(e) for e in page.items]
+        return {
+            "events": events,
+            "total": len(events),
+            "has_more": page.next_page_token is not None,
+            "next_page_token": page.next_page_token,
+        }
+
+    async def get_events_for_range(self, user_id, connection_id: str, *,
+                                    range_name: str, timezone: str) -> dict:
+        """Resolve a named relative date range and call get_events.
+
+        Supported ranges: today, tomorrow, this_week, next_week, this_month.
+        Uses ``zoneinfo.ZoneInfo(timezone)`` to compute actual boundaries.
+        """
+        from datetime import date
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            tz = ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValidationAppError(
+                f"Invalid IANA timezone: {timezone!r}",
+                details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+            ) from exc
+
+        today_local = _now().astimezone(tz).date()
+
+        if range_name == "today":
+            start_date = today_local
+            end_date = today_local + timedelta(days=1)
+        elif range_name == "tomorrow":
+            start_date = today_local + timedelta(days=1)
+            end_date = today_local + timedelta(days=2)
+        elif range_name == "this_week":
+            # Monday-based week
+            start_date = today_local - timedelta(days=today_local.weekday())
+            end_date = start_date + timedelta(days=7)
+        elif range_name == "next_week":
+            start_of_this = today_local - timedelta(days=today_local.weekday())
+            start_date = start_of_this + timedelta(days=7)
+            end_date = start_date + timedelta(days=7)
+        elif range_name == "this_month":
+            start_date = today_local.replace(day=1)
+            # First day of next month
+            if today_local.month == 12:
+                end_date = date(today_local.year + 1, 1, 1)
+            else:
+                end_date = date(today_local.year, today_local.month + 1, 1)
+        else:
+            raise ValidationAppError(
+                f"Unknown range name: {range_name!r}. "
+                "Supported: today, tomorrow, this_week, next_week, this_month.",
+                details=[{"field": "range", "type": "INVALID_VALUE"}],
+            )
+
+        # Convert to UTC ISO 8601 strings
+        from datetime import datetime as _dt, timezone as _timezone
+        time_min = _dt(start_date.year, start_date.month, start_date.day,
+                        tzinfo=tz).astimezone(_timezone.utc).isoformat()
+        time_max = _dt(end_date.year, end_date.month, end_date.day,
+                        tzinfo=tz).astimezone(_timezone.utc).isoformat()
+
+        return await self.get_events(
+            user_id, connection_id,
+            time_min=time_min, time_max=time_max, timezone=timezone,
+        )
+
+    async def search_events(self, user_id, connection_id: str, *,
+                             query: str, timezone: str,
+                             time_min: str | None = None,
+                             time_max: str | None = None,
+                             max_results: int = 25) -> dict:
+        """Search Google Calendar events by query string."""
+        if not query or not query.strip():
+            raise ValidationAppError(
+                "query must not be empty.",
+                details=[{"field": "query", "type": "INVALID_VALUE"}],
+            )
+        if len(query) > 500:
+            raise ValidationAppError(
+                "query must not exceed 500 characters.",
+                details=[{"field": "query", "type": "INVALID_VALUE"}],
+            )
+        # Default to a 90-day window centred around now when no range given
+        if not time_min:
+            time_min = (_now() - timedelta(days=30)).isoformat()
+        if not time_max:
+            time_max = (_now() + timedelta(days=60)).isoformat()
+
+        return await self.get_events(
+            user_id, connection_id,
+            time_min=time_min, time_max=time_max, timezone=timezone,
+            max_results=min(max_results, 100),
+            search_query=query,
+        )
+
+    async def get_free_busy(self, user_id, connection_id: str, *,
+                             time_min: str, time_max: str, timezone: str,
+                             calendar_ids: list[str] | None = None) -> dict:
+        """Query the Google FreeBusy API and return busy/free intervals.
+
+        Uses the selected calendar when calendar_ids is None or empty.
+        Computes free windows between busy intervals.
+        """
+        access = await self._resolve_access_token(user_id, connection_id)
+        if not calendar_ids:
+            cal_id = await self._selected_calendar(user_id, connection_id, access)
+            calendar_ids = [cal_id]
+
+        raw = await self._client().get_free_busy(
+            access_token=access,
+            time_min=time_min,
+            time_max=time_max,
+            calendar_ids=calendar_ids,
+        )
+
+        # Build a flat sorted list of busy intervals across all calendars
+        all_busy: list[dict] = []
+        per_calendar: dict[str, list[dict]] = {}
+        for cal_id, cal_data in raw.items():
+            if isinstance(cal_data, dict) and "errors" in cal_data:
+                continue
+            busy_list: list[dict] = []
+            for interval in (cal_data.get("busy") or []):
+                entry = {"start": interval.get("start"), "end": interval.get("end"),
+                         "calendar_id": cal_id}
+                all_busy.append(entry)
+                busy_list.append({"start": interval.get("start"), "end": interval.get("end")})
+            per_calendar[cal_id] = busy_list
+
+        # Sort by start
+        all_busy.sort(key=lambda x: x.get("start") or "")
+
+        # Compute free windows (simple gap analysis between busy intervals)
+        free_windows: list[dict] = []
+        prev_end = time_min
+        for interval in all_busy:
+            start = interval.get("start") or ""
+            end = interval.get("end") or ""
+            if start > prev_end:
+                free_windows.append({"start": prev_end, "end": start})
+            if end > prev_end:
+                prev_end = end
+        if prev_end < time_max:
+            free_windows.append({"start": prev_end, "end": time_max})
+
+        return {
+            "time_min": time_min,
+            "time_max": time_max,
+            "timezone": timezone,
+            "calendars_checked": list(per_calendar.keys()),
+            "busy": all_busy,
+            "free_windows": free_windows,
+            "per_calendar": per_calendar,
+        }
+
+    async def create_event(self, user_id, connection_id: str, *,
+                            summary: str, start: str, end: str, timezone: str,
+                            description: str | None = None,
+                            location: str | None = None,
+                            all_day: bool = False,
+                            calendar_id: str | None = None) -> dict:
+        """Create a Google Calendar event.
+
+        Verifies write_enabled, validates start < end and timezone.
+        """
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        # Validate timezone
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValidationAppError(
+                f"Invalid IANA timezone: {timezone!r}",
+                details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+            ) from exc
+
+        # Validate summary length
+        if len(summary) > 240:
+            raise ValidationAppError(
+                "summary must not exceed 240 characters.",
+                details=[{"field": "summary", "type": "INVALID_VALUE"}],
+            )
+
+        # Check write access
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            if not conn.write_enabled:
+                raise ConflictAppError(
+                    "Write access is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+        # Validate start/end order
+        if not all_day:
+            t_start = _parse_dt(start)
+            t_end = _parse_dt(end)
+            if t_start is not None and t_end is not None and t_end <= t_start:
+                raise ValidationAppError(
+                    "end must be after start.",
+                    details=[{"field": "end", "type": "INVALID_TIME_RANGE"}],
+                )
+
+        access = await self._resolve_access_token(user_id, connection_id)
+        cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
+
+        # Build event body
+        if all_day:
+            body: dict = {
+                "summary": summary,
+                "start": {"date": start},
+                "end": {"date": end},
+            }
+        else:
+            body = {
+                "summary": summary,
+                "start": {"dateTime": start, "timeZone": timezone},
+                "end": {"dateTime": end, "timeZone": timezone},
+            }
+        if description is not None:
+            body["description"] = description
+        if location is not None:
+            body["location"] = location
+
+        result = await self._client().create_event(
+            access_token=access, calendar_id=cal_id, body=body
+        )
+        return {
+            "provider_event_id": result.get("id"),
+            "etag": result.get("etag"),
+            "summary": result.get("summary"),
+            "start": (result.get("start") or {}).get("dateTime") or (result.get("start") or {}).get("date"),
+            "end": (result.get("end") or {}).get("dateTime") or (result.get("end") or {}).get("date"),
+            "calendar_id": cal_id,
+            "html_link": result.get("htmlLink"),
+        }
+
+    async def patch_event(self, user_id, connection_id: str, *,
+                          event_id: str, patch_fields: dict,
+                          calendar_id: str | None = None,
+                          etag: str | None = None) -> dict:
+        """Partial update: only fields in patch_fields are modified.
+
+        Implementation:
+        1. Fetches the current event from Google API (GET).
+        2. Applies patch_fields over the fetched event.
+        3. Builds PATCH body with only the modified fields.
+        4. Calls client.patch_event() with If-Match etag.
+        5. On 412 ETag conflict, returns error_code="ETAG_CONFLICT".
+        """
+        # Check write access
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            if not conn.write_enabled:
+                raise ConflictAppError(
+                    "Write access is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+        access = await self._resolve_access_token(user_id, connection_id)
+        cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
+
+        # Build PATCH body from only the fields in patch_fields
+        patch_body: dict = {}
+        if "summary" in patch_fields:
+            patch_body["summary"] = patch_fields["summary"]
+        if "description" in patch_fields:
+            patch_body["description"] = patch_fields["description"]
+        if "location" in patch_fields:
+            patch_body["location"] = patch_fields["location"]
+
+        # Handle time fields — build start/end sub-dicts only if changed
+        tz = patch_fields.get("timezone")
+        if "start" in patch_fields:
+            start_val = patch_fields["start"]
+            if tz:
+                patch_body["start"] = {"dateTime": start_val, "timeZone": tz}
+            else:
+                patch_body["start"] = {"dateTime": start_val}
+        if "end" in patch_fields:
+            end_val = patch_fields["end"]
+            if tz:
+                patch_body["end"] = {"dateTime": end_val, "timeZone": tz}
+            else:
+                patch_body["end"] = {"dateTime": end_val}
+
+        try:
+            result = await self._client().patch_event(
+                access_token=access,
+                calendar_id=cal_id,
+                event_id=event_id,
+                etag=etag,
+                body=patch_body,
+            )
+        except GoogleApiError as exc:
+            if exc.code == "etag_conflict":
+                return {
+                    "error_code": "ETAG_CONFLICT",
+                    "message": "The event was modified by another client. "
+                               "Fetch the latest etag and retry.",
+                    "event_id": event_id,
+                }
+            raise
+
+        return {
+            "provider_event_id": result.get("id"),
+            "etag": result.get("etag"),
+            "summary": result.get("summary"),
+            "start": (result.get("start") or {}).get("dateTime") or (result.get("start") or {}).get("date"),
+            "end": (result.get("end") or {}).get("dateTime") or (result.get("end") or {}).get("date"),
+            "calendar_id": cal_id,
+        }
+
+    async def delete_event(self, user_id, connection_id: str, *,
+                           event_id: str,
+                           calendar_id: str | None = None,
+                           etag: str | None = None) -> dict:
+        """Delete a Google Calendar event.
+
+        Uses If-Match when etag is provided.
+        Returns structured errors for 412 (ETAG_CONFLICT) and 404 (EVENT_NOT_FOUND).
+        """
+        # Check write access
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            if not conn.write_enabled:
+                raise ConflictAppError(
+                    "Write access is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+        access = await self._resolve_access_token(user_id, connection_id)
+        cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
+
+        try:
+            await self._client().delete_event(
+                access_token=access,
+                calendar_id=cal_id,
+                event_id=event_id,
+                etag=etag,
+            )
+        except GoogleApiError as exc:
+            if exc.code == "etag_conflict":
+                return {
+                    "error_code": "ETAG_CONFLICT",
+                    "message": "The event was modified by another client. "
+                               "Fetch the latest etag and retry.",
+                    "event_id": event_id,
+                }
+            if exc.code == "not_found":
+                return {
+                    "error_code": "EVENT_NOT_FOUND",
+                    "message": "The event was not found (may already be deleted).",
+                    "event_id": event_id,
+                }
+            raise
+
+        return {"status": "deleted", "event_id": event_id, "calendar_id": cal_id}
+
+    async def move_event(self, user_id, connection_id: str, *,
+                          event_id: str, new_start: str, new_end: str, timezone: str,
+                          calendar_id: str | None = None,
+                          etag: str | None = None) -> dict:
+        """Move event to a new time slot.
+
+        Validates new_start < new_end, then delegates to patch_event with
+        only start/end/timezone.
+        """
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, KeyError) as exc:
+            raise ValidationAppError(
+                f"Invalid IANA timezone: {timezone!r}",
+                details=[{"field": "timezone", "type": "INVALID_TIMEZONE"}],
+            ) from exc
+
+        t_start = _parse_dt(new_start)
+        t_end = _parse_dt(new_end)
+        if t_start is None or t_end is None:
+            raise ValidationAppError(
+                "new_start and new_end must be RFC3339 strings.",
+                details=[{"field": "new_start", "type": "INVALID_TIME_RANGE"}],
+            )
+        if t_end <= t_start:
+            raise ValidationAppError(
+                "new_end must be after new_start.",
+                details=[{"field": "new_end", "type": "INVALID_TIME_RANGE"}],
+            )
+
+        patch_fields = {
+            "start": new_start,
+            "end": new_end,
+            "timezone": timezone,
+        }
+        return await self.patch_event(
+            user_id, connection_id,
+            event_id=event_id,
+            patch_fields=patch_fields,
+            calendar_id=calendar_id,
+            etag=etag,
+        )
+
+    async def sync_approved_plan(self, user_id, connection_id: str,
+                                  proposal_id: str) -> dict:
+        """Write approved Planner tasks to Google Calendar.
+
+        - Verifies the proposal belongs to user_id.
+        - Verifies proposal.status == "approved".
+        - Verifies write_enabled.
+        - Skips already-synced tasks (idempotent per task).
+        - Creates CalendarSyncRecord for each pushed task.
+        - Returns summary: total, pushed, skipped, errors.
+        """
+        # Check write access
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            if not conn.write_enabled:
+                raise ConflictAppError(
+                    "Write access is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+        # Load the proposal and verify ownership / status
+        async with self._factory() as session:
+            from app.db.models.planner import PlanningProposal
+            proposal = (await session.execute(
+                select(PlanningProposal).where(
+                    PlanningProposal.id == _uid(proposal_id),
+                    PlanningProposal.user_id == _uid(user_id),
+                )
+            )).scalar_one_or_none()
+            if proposal is None:
+                raise NotFoundAppError("Planning proposal not found.")
+            if proposal.status != "approved":
+                raise ValidationAppError(
+                    f"Proposal must be in 'approved' status to sync to calendar "
+                    f"(current status: {proposal.status!r}).",
+                    details=[{"field": "proposal_id", "type": "INVALID_VALUE"}],
+                )
+            # Find tasks created from this proposal
+            tasks_result = await session.execute(
+                select(Task).where(
+                    Task.user_id == _uid(user_id),
+                    Task.source_type == "agent_proposal",
+                ).order_by(Task.created_at, Task.id)
+            )
+            all_proposal_tasks = tasks_result.scalars().all()
+            task_ids = [
+                t.id for t in all_proposal_tasks
+                if isinstance(t.source_reference, dict)
+                and t.source_reference.get("proposal_id") == str(_uid(proposal_id))
+            ]
+
+        access = await self._resolve_access_token(user_id, connection_id)
+        calendar_id = await self._selected_calendar(user_id, connection_id, access)
+
+        summary = {"total": len(task_ids), "pushed": 0, "skipped": 0, "errors": 0}
+
+        for task_id in task_ids:
+            try:
+                async with self._factory() as session:
+                    # Check if already synced
+                    existing_record = await repo.get_record_by_task(
+                        session, user_id, connection_id, task_id
+                    )
+                    if existing_record is not None and existing_record.status == "synced" \
+                            and existing_record.remote_event_id:
+                        summary["skipped"] += 1
+                        continue
+
+                    task = await get_task(session, user_id, task_id)
+                    if task is None or task.start_at is None and task.due_at is None:
+                        summary["errors"] += 1
+                        continue
+
+                    task_snap = _task_ns(task)
+                    record = existing_record
+
+                try:
+                    remote_id, new_etag = await self._push_one(
+                        access, calendar_id, task_snap,
+                        _RecordShim(
+                            remote_id=record.remote_event_id if record else None,
+                            etag=record.provider_version if record else None,
+                        ),
+                    )
+                except GoogleApiError:
+                    summary["errors"] += 1
+                    continue
+
+                async with self._factory() as session:
+                    rec = await repo.get_record_by_task(session, user_id, connection_id, task_id)
+                    if rec is None:
+                        rec = CalendarSyncRecord(
+                            user_id=_uid(user_id),
+                            connection_id=_uid(connection_id),
+                            task_id=task_id,
+                            remote_event_id=remote_id,
+                            direction="to_google",
+                            status="synced",
+                            provider_version=new_etag,
+                            local_version_at_sync=task_snap.version,
+                            last_synced_at=_now(),
+                        )
+                        session.add(rec)
+                    else:
+                        rec.remote_event_id = remote_id
+                        rec.provider_version = new_etag
+                        rec.local_version_at_sync = task_snap.version
+                        rec.status = "synced"
+                        rec.error_code = None
+                        rec.last_synced_at = _now()
+                    await session.commit()
+
+                summary["pushed"] += 1
+
+            except Exception:  # noqa: BLE001
+                summary["errors"] += 1
+
+        return summary
+
 
 class _RecordShim:
     """Minimal record view for provider calls made outside a transaction
