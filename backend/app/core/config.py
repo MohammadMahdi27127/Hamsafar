@@ -50,6 +50,60 @@ class Settings:
     dev_auth_enabled: bool = field(
         default_factory=lambda: (_env("HAMSAFAR_DEV_AUTH_ENABLED", "false") or "false").lower() in {"1", "true", "yes"}
     )
+    # ── OTP / phone authentication (Phase L-13) ──────────────────────────────
+    # HMAC secret for OTP digest and phone fingerprint; must be a base64-encoded
+    # 32-byte value. Required in production; in non-production environments an
+    # ephemeral key is generated per process (OTP challenges do not survive restart).
+    otp_hmac_secret: str | None = field(default_factory=lambda: _env("HAMSAFAR_OTP_HMAC_SECRET"), repr=False)
+    otp_hmac_secret_ephemeral: bool = False
+    otp_ttl_seconds: int = field(default_factory=lambda: int(_env("OTP_TTL_SECONDS", "120") or "120"))
+    otp_max_attempts: int = field(default_factory=lambda: int(_env("OTP_MAX_ATTEMPTS", "5") or "5"))
+    otp_resend_cooldown_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RESEND_COOLDOWN_SECONDS", "60") or "60")
+    )
+    # ── OTP abuse-protection rate limits (Redis-backed in production) ────────
+    # Keys store only keyed phone fingerprints / SHA-256 IP digests / the
+    # opaque installation UUID — never raw phones or IPs.  Redis failures
+    # fail CLOSED (503) because these are security controls.
+    otp_rate_limit_phone_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_PHONE_MAX", "5") or "5")
+    )
+    otp_rate_limit_phone_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_PHONE_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_ip_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_IP_MAX", "30") or "30")
+    )
+    otp_rate_limit_ip_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_IP_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_install_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_INSTALL_MAX", "10") or "10")
+    )
+    otp_rate_limit_install_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_INSTALL_WINDOW_SECONDS", "600") or "600")
+    )
+    otp_rate_limit_verify_ip_max: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_VERIFY_IP_MAX", "60") or "60")
+    )
+    otp_rate_limit_verify_ip_window_seconds: int = field(
+        default_factory=lambda: int(_env("OTP_RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS", "600") or "600")
+    )
+    # ── Faraz SMS provider ───────────────────────────────────────────────────
+    # All Faraz values are server-side only. Never commit, log, or send to Android.
+    faraz_api_key: str | None = field(default=None, repr=False)
+    faraz_originator: str | None = field(default_factory=lambda: _env("FARAZ_ORIGINATOR"))
+    faraz_pattern_code: str | None = field(default_factory=lambda: _env("FARAZ_PATTERN_CODE"))
+    faraz_base_url: str = field(
+        default_factory=lambda: _env("FARAZ_BASE_URL", "https://api.iranpayamak.com") or "https://api.iranpayamak.com"
+    )
+    faraz_timeout_seconds: float = field(
+        default_factory=lambda: float(_env("FARAZ_TIMEOUT_SECONDS", "15") or "15")
+    )
+    # SMS provider selector: "faraz" for production, "fake" for development/testing.
+    sms_provider: str = field(
+        default_factory=lambda: _env("SMS_PROVIDER", "fake") or "fake"
+    )
     # AI provider (Arvan Cloud AI, OpenAI-compatible Chat Completions).
     # Values come only from the server environment (AI_BASE_URL / AI_API_KEY /
     # AI_MODEL per architecture §6); the key stays server-side only and is
@@ -203,6 +257,8 @@ class Settings:
 
     def __post_init__(self) -> None:
         # frozen dataclass: set via object.__setattr__ during construction only.
+        if self.faraz_api_key is None:
+            object.__setattr__(self, "faraz_api_key", _env("FARAZ_API_KEY"))
         if self.ai_api_key is None:
             object.__setattr__(self, "ai_api_key", _env("AI_API_KEY"))
         if self.google_client_secret is None:
@@ -224,6 +280,30 @@ class Settings:
                 base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
             )
             object.__setattr__(self, "auth_key_ephemeral", True)
+        # Generate ephemeral OTP HMAC secret for non-production environments.
+        if self.otp_hmac_secret is None and self.environment != "production":
+            object.__setattr__(
+                self,
+                "otp_hmac_secret",
+                base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
+            )
+            object.__setattr__(self, "otp_hmac_secret_ephemeral", True)
+
+    @property
+    def otp_hmac_secret_bytes(self) -> bytes:
+        if not self.otp_hmac_secret:
+            raise ConfigurationError("HAMSAFAR_OTP_HMAC_SECRET is not configured.")
+        try:
+            raw = base64.b64decode(self.otp_hmac_secret, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ConfigurationError("HAMSAFAR_OTP_HMAC_SECRET must be base64.") from exc
+        if len(raw) != 32:
+            raise ConfigurationError("HAMSAFAR_OTP_HMAC_SECRET must decode to exactly 32 bytes.")
+        return raw
+
+    @property
+    def faraz_configured(self) -> bool:
+        return bool(self.faraz_api_key and self.faraz_originator and self.faraz_pattern_code)
 
     @property
     def database_configured(self) -> bool:
@@ -359,6 +439,44 @@ class Settings:
                 "HAMSAFAR_AUTH_SIGNING_KEY is required when HAMSAFAR_ENV=production "
                 "(base64 of exactly 32 bytes; see backend/.env.example)."
             )
+        if self.environment == "production" and not self.otp_hmac_secret:
+            raise ConfigurationError(
+                "HAMSAFAR_OTP_HMAC_SECRET is required when HAMSAFAR_ENV=production "
+                "(base64 of exactly 32 bytes; see backend/.env.example)."
+            )
+        if self.environment == "production" and self.sms_provider == "fake":
+            raise ConfigurationError(
+                "SMS_PROVIDER=fake is not allowed in production. "
+                "Set SMS_PROVIDER=faraz and configure FARAZ_* environment variables."
+            )
+        if self.sms_provider == "faraz" and not self.faraz_configured:
+            raise ConfigurationError(
+                "SMS_PROVIDER=faraz requires FARAZ_API_KEY, FARAZ_ORIGINATOR, and FARAZ_PATTERN_CODE."
+            )
+        # OTP rate limits are security controls backed by Redis window
+        # counters; production must fail closed, so REDIS_URL is mandatory.
+        if self.environment == "production" and not self.redis_configured:
+            raise ConfigurationError(
+                "REDIS_URL is required when HAMSAFAR_ENV=production "
+                "(OTP rate limiting fails closed without Redis; see backend/.env.example)."
+            )
+        rate_limit_positive = {
+            "OTP_RATE_LIMIT_PHONE_MAX": self.otp_rate_limit_phone_max,
+            "OTP_RATE_LIMIT_PHONE_WINDOW_SECONDS": self.otp_rate_limit_phone_window_seconds,
+            "OTP_RATE_LIMIT_IP_MAX": self.otp_rate_limit_ip_max,
+            "OTP_RATE_LIMIT_IP_WINDOW_SECONDS": self.otp_rate_limit_ip_window_seconds,
+            "OTP_RATE_LIMIT_INSTALL_MAX": self.otp_rate_limit_install_max,
+            "OTP_RATE_LIMIT_INSTALL_WINDOW_SECONDS": self.otp_rate_limit_install_window_seconds,
+            "OTP_RATE_LIMIT_VERIFY_IP_MAX": self.otp_rate_limit_verify_ip_max,
+            "OTP_RATE_LIMIT_VERIFY_IP_WINDOW_SECONDS": self.otp_rate_limit_verify_ip_window_seconds,
+            "OTP_TTL_SECONDS": self.otp_ttl_seconds,
+            "OTP_MAX_ATTEMPTS": self.otp_max_attempts,
+            "OTP_RESEND_COOLDOWN_SECONDS": self.otp_resend_cooldown_seconds,
+        }
+        for name, value in rate_limit_positive.items():
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be a positive integer.")
+
         if self.auth_signing_key:
             try:
                 auth_raw = base64.b64decode(self.auth_signing_key, validate=True)

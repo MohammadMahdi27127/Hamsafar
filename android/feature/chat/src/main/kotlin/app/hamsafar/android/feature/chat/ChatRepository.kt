@@ -3,6 +3,7 @@ package app.hamsafar.android.feature.chat
 import app.hamsafar.android.core.network.ChatCompletionOutcome
 import app.hamsafar.android.core.network.ChatCompletionProvider
 import app.hamsafar.android.core.network.ChatCompletionRequest
+import app.hamsafar.android.core.network.ChatDiagnostics
 import app.hamsafar.android.core.network.ChatProviderError
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
@@ -38,6 +39,7 @@ class ChatRepository(
         clientMessageId: String? = null,
     ): Flow<Event> = flow {
         if (messages.none { it.role == ChatRole.USER }) {
+            ChatDiagnostics.w("streamConversation rejected: no user message in history")
             emit(Event.Failed("No user message to send.", retryable = false))
             return@flow
         }
@@ -46,6 +48,10 @@ class ChatRepository(
             conversationId = conversationId,
             clientMessageId = clientMessageId ?: UUID.randomUUID().toString(),
         )
+        ChatDiagnostics.d(
+            "streamConversation start: provider=${provider::class.simpleName} " +
+                "messages=${messages.size} conversationId=${conversationId ?: "new"}"
+        )
         var sawDelta = false
         provider.stream(request).collect { event ->
             when (event) {
@@ -53,9 +59,16 @@ class ChatRepository(
                     sawDelta = true
                     emit(Event.Delta(event.text))
                 }
-                ChatStreamEvent.Done -> emit(Event.Done)
+                ChatStreamEvent.Done -> {
+                    ChatDiagnostics.d("streamConversation done")
+                    emit(Event.Done)
+                }
                 is ChatStreamEvent.Failed -> {
                     val error = event.error
+                    ChatDiagnostics.w(
+                        "streamConversation failed event: code=${error.code} " +
+                            "retryable=${error.retryable} sawDelta=$sawDelta"
+                    )
                     // Fall back to one non-streaming call only when nothing
                     // streamed yet. Never re-issue a request after an
                     // auth/config rejection (401/403/not-configured): those

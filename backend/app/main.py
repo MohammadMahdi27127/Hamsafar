@@ -39,44 +39,136 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = settings
         runtime = db_runtime
-        if runtime is None and settings.database_configured:
-            try:
-                runtime = create_database_runtime(settings)
-            except DatabaseNotConfiguredError:
-                runtime = None
-        app.state.db_runtime = runtime
         identity_service = None
         active_agent_components = agent_components
-        if runtime is None:
-            logger.warning("database_not_configured readiness_will_report_503")
-        else:
-            from app.domains.identity.service import IdentityService
-
-            identity_service = IdentityService(runtime.session_factory, settings)
-            if settings.auth_key_ephemeral:
-                logger.warning("auth_signing_key_ephemeral process_local_tokens")
-            if active_agent_components is None and settings.ai_configured:
-                from app.agent.composition import build_agent_components
-
-                active_agent_components = build_agent_components(settings, runtime)
-                logger.info("agent_runtime_configured provider=arvan")
-            elif active_agent_components is None:
-                logger.warning("ai_not_configured agent_endpoints_will_report_503")
-        app.state.identity_service = identity_service
-        app.state.agent_components = active_agent_components
-        research_service = getattr(active_agent_components, "get", lambda _k: None)("research_service")
-        if research_service is None and runtime is not None and settings.research_enabled:
-            from app.feature.research.research_service import ResearchService
-
-            research_service = ResearchService(
-                runtime.session_factory, settings,
-                llm_gateway=(active_agent_components or {}).get("gateway"),
-            )
-        app.state.research_service = research_service
+        otp_rate_limiter = None
+        otp_service = None
+        research_service = None
+        rate_limit_redis_client = None
         try:
+            if runtime is None and settings.database_configured:
+                try:
+                    runtime = create_database_runtime(settings)
+                except DatabaseNotConfiguredError:
+                    runtime = None
+            app.state.db_runtime = runtime
+            if runtime is None:
+                logger.warning("database_not_configured readiness_will_report_503")
+            else:
+                from app.domains.identity.service import IdentityService
+
+                identity_service = IdentityService(runtime.session_factory, settings)
+                if settings.auth_key_ephemeral:
+                    logger.warning("auth_signing_key_ephemeral process_local_tokens")
+                if active_agent_components is None and settings.ai_configured:
+                    from app.agent.composition import build_agent_components
+
+                    active_agent_components = build_agent_components(settings, runtime)
+                    logger.info("agent_runtime_configured provider=arvan")
+                elif active_agent_components is None:
+                    logger.warning("ai_not_configured agent_endpoints_will_report_503")
+            app.state.identity_service = identity_service
+            app.state.agent_components = active_agent_components
+
+            # -------------------------------------------------------------- #
+            # OTP rate-limiter (from main / migration 0013_otp_challenges).   #
+            # Production startup validation already requires REDIS_URL, so    #
+            # production always uses the Redis backend; non-production        #
+            # without Redis uses the per-process in-memory backend (test-only #
+            # semantics).                                                     #
+            # -------------------------------------------------------------- #
+            from app.domains.identity.rate_limit import (
+                InMemoryRateLimitBackend,
+                OtpRateLimiter,
+                OtpRateLimits,
+                RedisRateLimitBackend,
+            )
+            limits = OtpRateLimits(
+                phone_max=settings.otp_rate_limit_phone_max,
+                phone_window_seconds=settings.otp_rate_limit_phone_window_seconds,
+                ip_max=settings.otp_rate_limit_ip_max,
+                ip_window_seconds=settings.otp_rate_limit_ip_window_seconds,
+                install_max=settings.otp_rate_limit_install_max,
+                install_window_seconds=settings.otp_rate_limit_install_window_seconds,
+                verify_ip_max=settings.otp_rate_limit_verify_ip_max,
+                verify_ip_window_seconds=settings.otp_rate_limit_verify_ip_window_seconds,
+            )
+            if settings.redis_configured:
+                import redis.asyncio as redis_asyncio
+                rate_limit_redis_client = redis_asyncio.from_url(
+                    settings.redis_url, decode_responses=True
+                )
+                otp_rate_limiter = OtpRateLimiter(
+                    RedisRateLimitBackend(rate_limit_redis_client), limits
+                )
+                logger.info("otp_rate_limiter=redis")
+            else:
+                otp_rate_limiter = OtpRateLimiter(InMemoryRateLimitBackend(), limits)
+                logger.warning(
+                    "otp_rate_limiter=in_memory (non-production; per-process counters only)"
+                )
+            app.state.otp_rate_limiter = otp_rate_limiter
+
+            # Build and wire the OTP service (uses ephemeral secret in non-production).
+            if runtime is not None:
+                from app.domains.identity.otp_service import OtpService
+                # Select SMS provider from configuration.
+                if settings.sms_provider == "faraz" and settings.faraz_configured:
+                    from app.providers.sms.faraz import FarazSmsProvider
+                    sms_provider = FarazSmsProvider(
+                        api_key=settings.faraz_api_key,
+                        originator=settings.faraz_originator,
+                        pattern_code=settings.faraz_pattern_code,
+                        base_url=settings.faraz_base_url,
+                        timeout_seconds=settings.faraz_timeout_seconds,
+                    )
+                    logger.info("sms_provider=faraz configured")
+                else:
+                    from app.providers.sms.fake import FakeSmsProvider
+                    sms_provider = FakeSmsProvider()
+                    if settings.environment == "production":
+                        logger.error("sms_provider=fake in production — MISCONFIGURATION")
+                    else:
+                        logger.info("sms_provider=fake (development/test mode)")
+                otp_service = OtpService(
+                    sms_provider=sms_provider,
+                    hmac_secret=settings.otp_hmac_secret_bytes,
+                    ttl_seconds=settings.otp_ttl_seconds,
+                    max_attempts=settings.otp_max_attempts,
+                    resend_cooldown_seconds=settings.otp_resend_cooldown_seconds,
+                )
+                if settings.otp_hmac_secret_ephemeral:
+                    logger.warning("otp_hmac_secret_ephemeral process_local_otp_only")
+            app.state.otp_service = otp_service
+
+            # -------------------------------------------------------------- #
+            # Research service (from feature/search-research-engine).         #
+            # Reuses the shared DB runtime and optional LLM gateway; never    #
+            # creates a parallel job engine or a second Redis client.         #
+            # -------------------------------------------------------------- #
+            component_getter = getattr(
+                active_agent_components, "get", lambda _key: None
+            )
+            research_service = component_getter("research_service")
+            if research_service is None and runtime is not None and settings.research_enabled:
+                from app.feature.research.research_service import ResearchService
+
+                research_service = ResearchService(
+                    runtime.session_factory, settings,
+                    llm_gateway=component_getter("gateway"),
+                )
+            app.state.research_service = research_service
+
             yield
         finally:
             app.state.research_service = None
+            app.state.otp_service = None
+            app.state.otp_rate_limiter = None
+            if rate_limit_redis_client is not None:
+                try:
+                    await rate_limit_redis_client.aclose()
+                except Exception:  # noqa: BLE001 - shutdown best effort
+                    pass
             app.state.agent_components = agent_components
             app.state.identity_service = None
             if runtime is not None and db_runtime is None:

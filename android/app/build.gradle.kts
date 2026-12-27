@@ -100,6 +100,7 @@ dependencies {
     implementation(project(":feature:calendar"))
     implementation(project(":feature:sms"))
     implementation(project(":feature:search"))
+    implementation(project(":feature:auth"))
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.work.runtime.ktx)

@@ -73,6 +73,42 @@ paths:
       parameters: [ { $ref: '#/components/parameters/SessionId' } ]
       summary: Revoke another own session
       responses: { '204': { $ref: '#/components/responses/NoContent' }, '404': { $ref: '#/components/responses/NotFound' } }
+  /auth/otp/request:
+    post:
+      tags: [Auth]
+      security: []
+      x-idempotency: resend cooldown enforced server-side; repeated calls within the cooldown return 429
+      summary: Request an OTP SMS for phone authentication (public; no access token required)
+      description: |
+        Public endpoint. Response is intentionally uniform so it never reveals
+        whether the phone number is already registered (anti-enumeration).
+        The raw OTP is never returned. ``delivery_status`` distinguishes a
+        provider-confirmed dispatch (``delivered``) from an ambiguous one
+        (``unknown``); an explicit provider rejection returns 503 with code
+        ``SMS_PROVIDER_REJECTED`` (the OTP was not sent, retry is safe).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequest' } } } }
+      responses:
+        '200': { description: OTP challenge accepted (generic), content: { application/json: { schema: { $ref: '#/components/schemas/OtpRequestResponse' } } } }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { description: Provider rejected the dispatch (code SMS_PROVIDER_REJECTED) or a dependency is unavailable, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+  /auth/otp/verify:
+    post:
+      tags: [Auth]
+      security: []
+      x-idempotency: single-use challenge; a consumed challenge cannot be replayed
+      summary: Verify an OTP code and issue a session (public; no access token required)
+      description: |
+        Public endpoint. On success returns the standard session token pair.
+        Failures are generic and do not reveal account existence. OTP
+        consumption and account/session creation are atomic.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OtpVerify' } } } }
+      responses:
+        '200': { description: Verified; returns the session token pair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenPair' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
   /devices/register:
     post:
       tags: [Devices]
@@ -907,16 +943,42 @@ components:
     IanaTimezone: { type: string, example: Europe/Zurich }
     OtpRequest:
       type: object
-      required: [phone_e164]
-      properties: { phone_e164: { type: string, example: '+989120000000' } }
-      x-blocker: B-07 SMS provider/cooldown values TBD
+      required: [phone_number, installation_id]
+      properties:
+        phone_number: { type: string, description: Iranian mobile number; canonicalised server-side, example: '09121234567' }
+        installation_id: { $ref: '#/components/schemas/Uuid' }
+        platform: { type: string, default: android, maxLength: 20 }
+        app_version: { type: ["string", "null"], maxLength: 40 }
+        os_version: { type: ["string", "null"], maxLength: 40 }
+        device_label: { type: ["string", "null"], maxLength: 120 }
+    OtpRequestResponse:
+      type: object
+      required: [correlation_id, resend_after, expires_at, delivery_status]
+      properties:
+        correlation_id: { $ref: '#/components/schemas/Uuid' }
+        resend_after: { $ref: '#/components/schemas/Timestamp' }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+        delivery_status:
+          type: string
+          enum: [delivered, unknown]
+          description: |
+            Delivery classification. ``delivered`` — the SMS provider returned
+            its documented success response. ``unknown`` — the dispatch outcome
+            is ambiguous (timeout/5xx/malformed response); the challenge remains
+            valid and the client must show a neutral, retry-safe state, never a
+            hard failure. The client may still verify a code that arrives.
     OtpVerify:
       type: object
-      required: [phone_e164, code, installation_id]
+      required: [correlation_id, otp_code, installation_id, phone_number]
       properties:
-        phone_e164: { type: string }
-        code: { type: string, description: OTP value; never logged }
+        correlation_id: { $ref: '#/components/schemas/Uuid' }
+        otp_code: { type: string, minLength: 6, maxLength: 6, description: OTP value; never logged }
         installation_id: { $ref: '#/components/schemas/Uuid' }
+        phone_number: { type: string, description: Iranian mobile number; must match the challenge, example: '09121234567' }
+        platform: { type: string, default: android, maxLength: 20 }
+        app_version: { type: ["string", "null"], maxLength: 40 }
+        os_version: { type: ["string", "null"], maxLength: 40 }
+        device_label: { type: ["string", "null"], maxLength: 120 }
     RefreshRequest:
       type: object
       required: [refresh_token]
@@ -930,6 +992,8 @@ components:
         token_type: { type: string, example: Bearer }
         expires_in: { type: integer, description: access TTL seconds; final value TBD-B12 }
         session_id: { $ref: '#/components/schemas/Uuid' }
+        user_id: { $ref: '#/components/schemas/Uuid' }
+        device_id: { type: ["string", "null"], format: uuid }
     SessionPage:
       type: object
       properties:

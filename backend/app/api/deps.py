@@ -21,6 +21,40 @@ async def get_db_session(request: Request) -> AsyncIterator:
         yield session
 
 
+def get_otp_service(request: Request):
+    """Return the application-scoped OtpService (built once at startup)."""
+    service = getattr(request.app.state, "otp_service", None)
+    if service is not None:
+        return service
+    # Lazy construction for tests that don't go through full startup.
+    settings: Settings = request.app.state.settings
+    from app.domains.identity.otp_service import OtpService
+    from app.providers.sms.fake import FakeSmsProvider
+
+    sms_provider = FakeSmsProvider()
+    service = OtpService(
+        sms_provider=sms_provider,
+        hmac_secret=settings.otp_hmac_secret_bytes,
+        ttl_seconds=settings.otp_ttl_seconds,
+        max_attempts=settings.otp_max_attempts,
+        resend_cooldown_seconds=settings.otp_resend_cooldown_seconds,
+    )
+    request.app.state.otp_service = service
+    return service
+
+
+def get_otp_rate_limiter(request: Request):
+    """Return the application-scoped OTP rate limiter.
+
+    Fails CLOSED with 503 when the limiter is absent: abuse protection is a
+    security control and must never be silently bypassed.
+    """
+    limiter = getattr(request.app.state, "otp_rate_limiter", None)
+    if limiter is None:
+        raise DependencyUnavailableError("OTP rate limiting is not available.")
+    return limiter
+
+
 def get_job_service(request: Request):
     """Phase 5 JobService; built from settings + DB runtime; tests override
     the dependency (or app.state.job_service) with a fake JobService.

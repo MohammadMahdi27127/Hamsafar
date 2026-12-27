@@ -147,3 +147,13 @@ Summary Statistics (updated):
 | PROVISIONAL decisions | 6 | +2 (P-07, P-08) | 8 |
 | BLOCKED decisions | 12 | +0 | 12 |
 | **Total unique decisions** | **35** | **+2** | **37** |
+
+## Post-Merge Addendum - OTP/Faraz Decisions (2026-12-26)
+
+Post-merge decisions recorded outside the Phase Zero decision table above; they do not alter the statistics block.
+
+| Decision | Resolution | Status |
+|---|---|---|
+| L-13a (OTP abuse protection) | Public OTP endpoints enforce independent window counters: per-phone (keyed HMAC fingerprint), per-peer-address (SHA-256 digest of the socket-level peer only — forwarded headers are untrusted), per-installation UUID, and a verify-side per-address limit. Counters run on the existing Redis infrastructure (`INCR`/`EXPIRE`); any backend failure fails CLOSED with a generic 503 rather than bypassing the control, and production startup therefore requires `REDIS_URL`. Non-production environments use a documented per-process backend. Limits are environment-configurable (`OTP_RATE_LIMIT_*`). Keys never contain raw phone numbers or raw IPs. | IMPLEMENTED + UNIT-TESTED |
+| L-13b (OTP challenge phone binding) | Verification recomputes the keyed fingerprint of the canonical submitted phone and compares it in constant time with the challenge fingerprint; purpose is validated; the challenge is consumed only after every check succeeds. A valid OTP for phone A can never authenticate phone B. | IMPLEMENTED + UNIT-TESTED |
+| L-13c (Faraz adapter boundary) | Faraz is an integration-boundary SMS adapter with a hostname-parsed allowlist (`api.iranpayamak.com`, HTTPS, no port/user-info/path overrides), strict `201 + status=success` acceptance, masked-only logging, and fail-safe configuration errors. Production cannot silently select the fake provider. | IMPLEMENTED + UNIT-TESTED; live delivery pending controlled production verification |
