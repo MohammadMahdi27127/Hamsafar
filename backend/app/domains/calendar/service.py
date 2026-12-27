@@ -319,7 +319,9 @@ class CalendarService:
             raise ValidationAppError("Invalid OAuth state.") from exc
         if int(payload.get("exp", 0)) < int(_now().timestamp()):
             raise ValidationAppError("Expired OAuth state; restart the connection flow.")
-        if payload.get("provider") not in (None, _STATE_PROVIDER):
+        # Provider is MANDATORY and must match exactly: rejects missing,
+        # null, empty, and the other Google integration's provider.
+        if str(payload.get("provider") or "") != _STATE_PROVIDER:
             raise ValidationAppError("OAuth state does not belong to this provider.")
         if not payload.get("verifier") or not payload.get("nonce") or not payload.get("uid"):
             raise ValidationAppError("Invalid OAuth state.")
