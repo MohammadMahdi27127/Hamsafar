@@ -20,6 +20,7 @@ import app.hamsafar.android.core.network.BackendChatCompletionProvider
 import app.hamsafar.android.core.network.ChatCompletionOutcome
 import app.hamsafar.android.core.network.ChatDiagnostics
 import app.hamsafar.android.core.network.ChatProviderMessage
+import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -147,6 +148,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import java.time.LocalDateTime
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -158,6 +162,14 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+// ─── Chat lifecycle recovery policy ──────────────────────────────────────────
+
+/** Spacing of the bounded reconciliation re-check while a run is still in progress. */
+private const val RECOVERY_POLL_MS = 1_500L
+
+/** Upper bound on reconciliation attempts per recovery pass (controlled polling). */
+private const val RECOVERY_MAX_ATTEMPTS = 30
 
 // ─── Message model ────────────────────────────────────────────────────────────
 
@@ -342,6 +354,120 @@ fun ChatScreen(
             )
         )
     }
+    // Guards against duplicate approve/reject submissions for the same card.
+    var confirmationInFlight by remember { mutableStateOf(false) }
+    // Guards against overlapping recovery passes (restore + ON_RESUME).
+    var recoveryRunning by remember { mutableStateOf(false) }
+
+    // ── Process-death / reconnect recovery ─────────────────────────────────────
+    // Reconciles any outstanding backend run for the active conversation with
+    // the server. Never creates a run: it only reads the persisted reference.
+    fun restoreRecoveredReply(cid: String, text: String) {
+        if (text.isBlank()) return
+        val alreadyPresent = state.messages.any {
+            (it as? ChatMessage.Assistant)?.text == text
+        }
+        if (alreadyPresent) {
+            state = state.copy(isSending = false)
+            return
+        }
+        val id = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        state = state.copy(
+            messages = state.messages + ChatMessage.Assistant(
+                id = id,
+                text = text,
+                timestamp = now,
+                isStreaming = false,
+            ),
+            isSending = false,
+            errorMessage = null,
+        )
+        scrollSignal++
+        conversationRepository?.let { store ->
+            scope.launch { runCatching { store.recordAssistantMessage(cid, id, text, now, null) } }
+        }
+    }
+
+    fun recoverOutstanding() {
+        val repo = chatRepository ?: return
+        val cid = conversationId ?: return
+        if (recoveryRunning) return
+        recoveryRunning = true
+        scope.launch {
+            try {
+                var attempts = 0
+                while (isActive && attempts < RECOVERY_MAX_ATTEMPTS) {
+                    attempts++
+                    val result = runCatching { repo.recoverOutstandingRun(cid) }.getOrNull()
+                    when (result) {
+                        null, ChatRecoveryResult.None -> return@launch
+                        is ChatRecoveryResult.Completed -> {
+                            restoreRecoveredReply(cid, result.text)
+                            return@launch
+                        }
+                        is ChatRecoveryResult.WaitingForUser -> {
+                            state = state.copy(
+                                isSending = false,
+                                pendingConfirmation = result.toPendingConfirmation(),
+                            )
+                            return@launch
+                        }
+                        is ChatRecoveryResult.InProgress -> {
+                            // Bounded re-check while the server-side run settles.
+                            delay(RECOVERY_POLL_MS)
+                        }
+                        is ChatRecoveryResult.Failed -> {
+                            state = state.copy(isSending = false, errorMessage = result.error.safeMessage)
+                            return@launch
+                        }
+                        is ChatRecoveryResult.Unreachable -> {
+                            // Keep the reference; surface a non-destructive notice
+                            // and let the next resume/retry reconcile it.
+                            state = state.copy(isSending = false, errorMessage = result.error.safeMessage)
+                            return@launch
+                        }
+                    }
+                }
+            } finally {
+                recoveryRunning = false
+            }
+        }
+    }
+
+    fun resolvePendingConfirmation(approve: Boolean) {
+        val confirmation = state.pendingConfirmation ?: return
+        if (confirmationInFlight || !confirmation.canResolve) return
+        val repo = chatRepository ?: return
+        confirmationInFlight = true
+        scope.launch {
+            val ok = runCatching { repo.resolveConfirmation(confirmation, approve) }
+                .getOrDefault(false)
+            confirmationInFlight = false
+            if (ok) {
+                state = state.copy(pendingConfirmation = null)
+                snackbarState.showSnackbar(if (approve) "تأیید شد" else "رد شد")
+                // The run resumes server-side; reconcile the eventual reply.
+                recoverOutstanding()
+            } else {
+                snackbarState.showSnackbar("ثبت نشد؛ دوباره تلاش کنید.")
+            }
+        }
+    }
+
+    // Recovery also runs every time the screen returns to the foreground so a
+    // run that settled while the app was backgrounded is reconciled promptly.
+    val recoveryLifecycleOwner = LocalContext.current as? LifecycleOwner
+    DisposableEffect(recoveryLifecycleOwner) {
+        if (recoveryLifecycleOwner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            // The first ON_RESUME arrives before the initial history load; the
+            // load effect performs that first reconciliation once Room is read.
+            if (event == Lifecycle.Event.ON_RESUME && !isLoadingHistory) recoverOutstanding()
+        }
+        recoveryLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { recoveryLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Restore an existing conversation from durable storage (restart,
     // activity recreation, or opening from History). Runs once for the
@@ -367,6 +493,8 @@ fun ChatScreen(
             }
         )
         isLoadingHistory = false
+        // Reconcile any outstanding run for the restored conversation.
+        recoverOutstanding()
     }
 
     // Bookmark (نشان) flag of the active conversation, kept in sync from Room.
@@ -447,8 +575,18 @@ fun ChatScreen(
                                 // Run is alive but blocked on user action.
                                 // Surface the confirmation card; do not mark as failure.
                                 flush()
-                                state = ChatStateLogic.succeed(state, assistantId)
-                                    .copy(pendingConfirmation = event.confirmation)
+                                var next = ChatStateLogic.succeed(state, assistantId)
+                                val placeholder = next.messages.firstOrNull {
+                                    (it as? ChatMessage.Assistant)?.id == assistantId
+                                } as? ChatMessage.Assistant
+                                if (placeholder != null && placeholder.text.isBlank()) {
+                                    next = next.copy(
+                                        messages = next.messages.filterNot {
+                                            (it as? ChatMessage.Assistant)?.id == assistantId
+                                        },
+                                    )
+                                }
+                                state = next.copy(pendingConfirmation = event.confirmation)
                                 persistAssistant(conversationId, assistantId)
                                 return@collect
                             }
@@ -1060,6 +1198,16 @@ fun ChatScreen(
                 }
             }
 
+            // Pending user action (confirmation / device / clarification)
+            state.pendingConfirmation?.let { confirmation ->
+                PendingActionCard(
+                    confirmation = confirmation,
+                    inFlight = confirmationInFlight,
+                    onApprove = { resolvePendingConfirmation(true) },
+                    onReject = { resolvePendingConfirmation(false) },
+                )
+            }
+
             // Error banner
             if (state.errorMessage != null) {
                 Surface(
@@ -1283,6 +1431,95 @@ private fun SearchModeBar(onDismiss: () -> Unit) {
                 tint = colors.muted,
                 modifier = Modifier.size(16.dp),
             )
+        }
+    }
+}
+
+// ─── Pending user action card ────────────────────────────────────────────────
+
+/**
+ * Inline card shown while the backend run is blocked on the user. It renders
+ * only the details the backend actually supplied: the approve/reject actions
+ * appear only when every field the confirm/reject endpoint needs is present;
+ * otherwise it shows a truthful waiting state (never a disabled fake action).
+ */
+@Composable
+private fun PendingActionCard(
+    confirmation: PendingConfirmation,
+    inFlight: Boolean,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    val title: String
+    val fallbackBody: String
+    when (confirmation.kind) {
+        PendingActionKind.CONFIRMATION -> {
+            title = "نیاز به تأیید شما"
+            fallbackBody = "هم‌سفر می‌خواهد یک اقدام انجام دهد و منتظر تأیید شماست."
+        }
+        PendingActionKind.DEVICE_ACTION -> {
+            title = "اقدام روی دستگاه"
+            fallbackBody = "این درخواست برای ادامه به اجرای یک عملیات روی دستگاه نیاز دارد."
+        }
+        PendingActionKind.USER_INPUT -> {
+            title = "نیاز به اطلاعات بیشتر"
+            fallbackBody = "هم‌سفر برای ادامه به اطلاعات بیشتری از شما نیاز دارد."
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        GlassCard(modifier = Modifier.fillMaxWidth(), glowColor = colors.accent1) {
+            Column(Modifier.padding(16.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = colors.accent1,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(title, color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    confirmation.summary?.takeIf { it.isNotBlank() } ?: fallbackBody,
+                    color = colors.muted,
+                    fontSize = 13.sp,
+                    lineHeight = 21.sp,
+                )
+                if (confirmation.kind == PendingActionKind.USER_INPUT) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "پاسخ خود را در کادر پیام بنویسید.",
+                        color = colors.muted,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (confirmation.canResolve) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TextButton(onClick = onReject, enabled = !inFlight, modifier = Modifier.weight(1f)) {
+                            Text("رد")
+                        }
+                        GradientButton(
+                            onClick = onApprove,
+                            enabled = !inFlight,
+                            modifier = Modifier.weight(1f),
+                            height = 44.dp,
+                        ) {
+                            Text(
+                                if (inFlight) "در حال ارسال…" else "تأیید",
+                                color = colors.buttonText,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2437,3 +2674,14 @@ private fun BoxScope.FeedbackSheet(
 private class ScrollGate {
     var depth: Int = 0
 }
+
+private fun ChatRecoveryResult.WaitingForUser.toPendingConfirmation() = PendingConfirmation(
+    runId = runId,
+    conversationId = conversationId,
+    invocationId = invocationId,
+    status = status,
+    confirmationId = confirmationId,
+    boundInputHash = boundInputHash,
+    token = token,
+    summary = summary,
+)

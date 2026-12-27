@@ -179,11 +179,15 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     // Chat goes through the authenticated backend Central Agent only. No AI
     // provider credentials or direct provider endpoint ever enter Android.
+    // The run store is shared so sign-out/account-switch can wipe it.
+    val agentRunStore: SharedPreferencesAgentRunStore =
+        SharedPreferencesAgentRunStore(appContext) { sessionManager?.currentAccountOwnerKey }
+
     override val chatCompletionProvider: ChatCompletionProvider =
         apiTransport?.let {
             BackendChatCompletionProvider(
                 transport = it,
-                runStore = SharedPreferencesAgentRunStore(appContext),
+                runStore = agentRunStore,
             )
         } ?: UnavailableChatCompletionProvider
 
@@ -250,6 +254,19 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
                 .reconcilePreAuthData(transition.previousOwnerKey)
         }
         transition.enqueueRecoveryFor?.let { SmsScheduler.enqueueRecovery(appContext, it) }
+    }
+
+    /**
+     * Account-boundary reaction for outstanding Agent runs. A cold-start
+     * rebind (null → account) keeps this account's runs recoverable; a real
+     * account switch or sign-out clears the store so one account's pending
+     * run is never surfaced to another.
+     */
+    suspend fun onAgentRunAccountScopeChanged(previousOwnerKey: String?, currentOwnerKey: String?) {
+        val switchedOrSignedOut = previousOwnerKey != null && previousOwnerKey != currentOwnerKey
+        if (switchedOrSignedOut) {
+            agentRunStore.clearAll()
+        }
     }
 
     companion object {

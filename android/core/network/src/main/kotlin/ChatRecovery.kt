@@ -20,7 +20,17 @@ sealed interface ChatRecoveryResult {
     data class InProgress(val phase: AgentRunPhase, val status: String) : ChatRecoveryResult
 
     /** The run is blocked on the user (confirmation/device/input). */
-    data class WaitingForUser(val phase: AgentRunPhase, val status: String) : ChatRecoveryResult
+    data class WaitingForUser(
+        val phase: AgentRunPhase,
+        val status: String,
+        val runId: String,
+        val conversationId: String,
+        val invocationId: String? = null,
+        val confirmationId: String? = null,
+        val boundInputHash: String? = null,
+        val token: String? = null,
+        val summary: String? = null,
+    ) : ChatRecoveryResult
 
     /** The run reached a terminal failure state. */
     data class Failed(val error: ChatProviderError) : ChatRecoveryResult
@@ -40,4 +50,25 @@ interface ResumableChatCompletionProvider : ChatCompletionProvider {
 
     /** Reconcile the outstanding run for [conversationId] with the backend. */
     suspend fun recoverPending(conversationId: String): ChatRecoveryResult
+}
+
+/**
+ * Implemented by providers backed by the Central Agent confirmation contract.
+ * The chat feature depends on this narrow boundary instead of the concrete
+ * [BackendChatCompletionProvider] so it can submit approve/reject decisions.
+ */
+interface ConfirmationHandler {
+    suspend fun confirmInvocation(
+        invocationId: String,
+        confirmationId: String,
+        inputHash: String,
+        token: String? = null,
+    ): Boolean
+
+    suspend fun rejectInvocation(
+        invocationId: String,
+        confirmationId: String,
+        inputHash: String,
+        token: String? = null,
+    ): Boolean
 }

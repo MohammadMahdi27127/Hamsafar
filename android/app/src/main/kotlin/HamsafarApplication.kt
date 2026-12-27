@@ -48,6 +48,9 @@ class HamsafarApplication : Application(), Configuration.Provider {
                     runCatching {
                         container.onSmsAccountScopeChanged(previousOwnerKey, currentOwnerKey)
                     }
+                    runCatching {
+                        container.onAgentRunAccountScopeChanged(previousOwnerKey, currentOwnerKey)
+                    }
                 }
             }
             applicationScope.launch {

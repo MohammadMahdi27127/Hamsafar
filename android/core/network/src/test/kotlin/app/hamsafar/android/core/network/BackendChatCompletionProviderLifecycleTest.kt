@@ -1,5 +1,6 @@
 package app.hamsafar.android.core.network
 
+import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -243,6 +244,7 @@ class BackendChatCompletionProviderLifecycleTest {
             invocationId = "inv-1",
             confirmationId = "conf-1",
             inputHash = "hash-abc",
+            token = null,
         )
         assertTrue(result)
         val req = transport.requests.single()
@@ -262,6 +264,7 @@ class BackendChatCompletionProviderLifecycleTest {
             invocationId = "inv-2",
             confirmationId = "conf-2",
             inputHash = "hash-xyz",
+            token = null,
         )
         assertTrue(result)
         val req = transport.requests.single()
@@ -275,7 +278,7 @@ class BackendChatCompletionProviderLifecycleTest {
             AppResult.Success(ApiResponse(500, """{"error":"server error"}"""))
         }
         val provider = BackendChatCompletionProvider(transport, sleeper = {})
-        val result = provider.confirmInvocation("inv-fail", "conf-fail", "hash-fail")
+        val result = provider.confirmInvocation("inv-fail", "conf-fail", "hash-fail", null)
         assertTrue(!result)
     }
 
@@ -309,10 +312,10 @@ class BackendChatCompletionProviderLifecycleTest {
         assertEquals("fixed-key", createReq.headers["Idempotency-Key"])
     }
 
-    // ── Stream wraps WaitingForUser as Failed (for stream callers) ────────────
+    // ── Stream surfaces waiting-for-user distinctly (never a failure) ─────────
 
     @Test
-    fun `stream emits Failed when run is awaiting_confirmation`() = runBlocking {
+    fun `stream emits WaitingForUser when run is awaiting_confirmation`() = runBlocking {
         val transport = LifecycleFakeTransport { request ->
             when {
                 request.method == "POST" ->
@@ -328,6 +331,113 @@ class BackendChatCompletionProviderLifecycleTest {
             messages = listOf(ChatProviderMessage(ChatRole.USER, "stream test")),
             conversationId = "conv-s",
         )).toList()
-        assertTrue("expected Failed event", events.any { it is ChatStreamEvent.Failed })
+        assertTrue("expected WaitingForUser event", events.any { it is ChatStreamEvent.WaitingForUser })
+        assertTrue("no Failed event for a waiting run", events.none { it is ChatStreamEvent.Failed })
+    }
+
+    // ── Pre-POST idempotency key durability ───────────────────────────────────
+
+    @Test
+    fun `pending submission ref is persisted before the POST survives a network failure`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val transport = LifecycleFakeTransport {
+            AppResult.Failure(AppError("network", "offline", retryable = true))
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "do it")),
+            conversationId = "conv-pending",
+            clientMessageId = "key-pending",
+        ))
+        assertTrue(outcome is ChatCompletionOutcome.Failure)
+        val saved = store.load("conv-pending")
+        assertNotNull("pre-POST ref must be retained", saved)
+        assertNull("runId is unknown until the response arrives", saved?.runId)
+        assertEquals("key-pending", saved?.clientMessageId)
+        assertEquals("do it", saved?.messageText)
+    }
+
+    @Test
+    fun `recoverPending re-submits an unsent run with the same idempotency key`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        store.save(AgentRunRef(
+            runId = null,
+            conversationId = "conv-x",
+            clientMessageId = "key-x",
+            messageText = "hello",
+            lastKnownStatus = "submitting",
+        ))
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-x","conversation_id":"conv-x","status":"queued"}"""))
+                request.path == "/api/v1/agent/runs/run-x" ->
+                    AppResult.Success(ApiResponse(200, """{"status":"completed"}"""))
+                else -> AppResult.Success(ApiResponse(200,
+                    """{"items":[{"role":"assistant","content":"recovered"}]}"""))
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val result = provider.recoverPending("conv-x")
+        assertEquals(ChatRecoveryResult.Completed("recovered"), result)
+        val post = transport.requests.first { it.method == "POST" }
+        assertEquals("key-x", post.headers["Idempotency-Key"])
+    }
+
+    // ── Completed run is not cleared until the reply is fetched ───────────────
+
+    @Test
+    fun `completed run keeps its ref when the reply fetch fails`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-r","conversation_id":"conv-r","status":"queued"}"""))
+                request.path == "/api/v1/agent/runs/run-r" ->
+                    AppResult.Success(ApiResponse(200, """{"status":"completed"}"""))
+                else -> AppResult.Success(ApiResponse(500, """{"error":"boom"}"""))
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "hi")),
+            conversationId = "conv-r",
+            clientMessageId = "key-r",
+        ))
+        assertTrue(outcome is ChatCompletionOutcome.Failure)
+        assertNotNull("ref must survive a failed reply fetch", store.load("conv-r"))
+    }
+
+    // ── Confirmation details are surfaced only when supplied ─────────────────
+
+    @Test
+    fun `waiting outcome carries nested confirmation fields from the backend`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-c","conversation_id":"conv-c","status":"queued"}"""))
+                else -> AppResult.Success(ApiResponse(200,
+                    """{"status":"awaiting_confirmation","pending_confirmation":{
+                        "invocation_id":"inv-1","confirmation_id":"conf-1",
+                        "bound_input_hash":"hash-1","token":"tok-1","summary":"Send the message"}}"""))
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "send it")),
+            conversationId = "conv-c",
+            clientMessageId = "key-c",
+        ))
+        assertTrue(outcome is ChatCompletionOutcome.WaitingForUser)
+        val waiting = outcome as ChatCompletionOutcome.WaitingForUser
+        assertEquals("inv-1", waiting.invocationId)
+        assertEquals("conf-1", waiting.confirmationId)
+        assertEquals("hash-1", waiting.boundInputHash)
+        assertEquals("tok-1", waiting.token)
+        assertEquals("Send the message", waiting.summary)
     }
 }

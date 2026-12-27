@@ -9,6 +9,7 @@ import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
+import app.hamsafar.android.core.network.ConfirmationHandler
 import app.hamsafar.android.core.network.ResumableChatCompletionProvider
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
@@ -21,13 +22,14 @@ import kotlinx.coroutines.flow.flow
  * applies the chat streaming policy: prefer streaming, and fall
  * back to one non-streaming completion only when streaming failed
  * before any delta was received (never after auth/config rejections
- * such as 401/403/not-configured). Once partial text exists, a stream
- * failure is surfaced instead of silently restarting (no duplicates,
- * no fabricated success).
+ * such as 401/403/not-configured, and never for a waiting-for-user run).
+ * Once partial text exists, a stream failure is surfaced instead of
+ * silently restarting (no duplicates, no fabricated success).
  *
- * When the provider implements [ResumableChatCompletionProvider], this
- * repository also exposes recovery helpers for process-death restart and
- * confirmation lifecycle.
+ * When the provider implements [ResumableChatCompletionProvider] this
+ * repository also exposes recovery helpers for process-death restart, and
+ * when it implements [ConfirmationHandler] it exposes approve/reject for a
+ * pending confirmation.
  */
 class ChatRepository(
     private val provider: ChatCompletionProvider,
@@ -76,6 +78,12 @@ class ChatRepository(
                     ChatDiagnostics.d("streamConversation done")
                     emit(Event.Done)
                 }
+                is ChatStreamEvent.WaitingForUser -> {
+                    // The run is alive and blocked on the user. Surface the
+                    // confirmation card directly — never fall back to a second
+                    // request and never surface it as a retryable failure.
+                    emit(Event.WaitingForUser(event.toPendingConfirmation()))
+                }
                 is ChatStreamEvent.Failed -> {
                     val error = event.error
                     ChatDiagnostics.w(
@@ -85,7 +93,9 @@ class ChatRepository(
                     // Fall back to one non-streaming call only when nothing
                     // streamed yet. Never re-issue a request after an
                     // auth/config rejection (401/403/not-configured): those
-                    // are not retryable and must not be replayed.
+                    // are not retryable and must not be replayed. The retry
+                    // reuses the same clientMessageId, so the backend cannot
+                    // create a second run.
                     val canFallback = !sawDelta &&
                         error != ChatProviderError.NotConfigured &&
                         error != ChatProviderError.Unauthorized &&
@@ -104,16 +114,7 @@ class ChatRepository(
                             }
                         }
                     } else {
-                        // Check whether this RunFailed maps to a waiting-for-user
-                        // state from the stream wrapper in BackendChatCompletionProvider.
-                        // The stream() impl emits Failed for WaitingForUser; check if
-                        // the provider has a pending run we can surface instead.
-                        val pending = recoverPendingConfirmation(conversationId)
-                        if (pending != null) {
-                            emit(Event.WaitingForUser(pending))
-                        } else {
-                            emit(Event.Failed(error.safeMessage, error.retryable))
-                        }
+                        emit(Event.Failed(error.safeMessage, error.retryable))
                     }
                 }
             }
@@ -135,27 +136,20 @@ class ChatRepository(
     }
 
     /**
-     * Returns a [PendingConfirmation] if the provider has a run for
-     * [conversationId] that is currently blocked on user action. Returns
-     * null otherwise (run complete, running, or no store support).
+     * Submit an approve/reject decision for [confirmation] against the correct
+     * backend invocation. Returns false (without sending) when the provider
+     * does not support confirmations or the required fields are absent.
      */
-    suspend fun recoverPendingConfirmation(conversationId: String?): PendingConfirmation? {
-        conversationId ?: return null
-        val resumable = provider as? ResumableChatCompletionProvider ?: return null
-        val ref = resumable.pendingRun(conversationId) ?: return null
-        // Only surface as a pending confirmation when the last known status
-        // indicates waiting. If the status is unknown, do a live check.
-        return if (ref.lastKnownStatus != null &&
-            app.hamsafar.android.core.network.AgentRunLifecycle.isWaitingForUser(ref.lastKnownStatus!!)
-        ) {
-            PendingConfirmation(
-                runId = ref.runId,
-                conversationId = ref.conversationId,
-                invocationId = ref.pendingInvocationId,
-                status = ref.lastKnownStatus!!,
-            )
+    suspend fun resolveConfirmation(confirmation: PendingConfirmation, approve: Boolean): Boolean {
+        val handler = provider as? ConfirmationHandler ?: return false
+        if (!confirmation.canResolve) return false
+        val invocationId = confirmation.invocationId ?: return false
+        val confirmationId = confirmation.confirmationId ?: return false
+        val inputHash = confirmation.boundInputHash ?: return false
+        return if (approve) {
+            handler.confirmInvocation(invocationId, confirmationId, inputHash, confirmation.token)
         } else {
-            null
+            handler.rejectInvocation(invocationId, confirmationId, inputHash, confirmation.token)
         }
     }
 
@@ -183,4 +177,19 @@ private fun ChatCompletionOutcome.WaitingForUser.toPendingConfirmation() = Pendi
     conversationId = conversationId,
     invocationId = invocationId,
     status = status,
+    confirmationId = confirmationId,
+    boundInputHash = boundInputHash,
+    token = token,
+    summary = summary,
+)
+
+private fun ChatStreamEvent.WaitingForUser.toPendingConfirmation() = PendingConfirmation(
+    runId = runId,
+    conversationId = conversationId,
+    invocationId = invocationId,
+    status = status,
+    confirmationId = confirmationId,
+    boundInputHash = boundInputHash,
+    token = token,
+    summary = summary,
 )

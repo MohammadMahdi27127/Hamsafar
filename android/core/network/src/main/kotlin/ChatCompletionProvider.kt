@@ -50,6 +50,14 @@ sealed interface ChatCompletionOutcome {
         val invocationId: String?,
         val runId: String,
         val conversationId: String,
+        /** Confirmation id bound to the pending invocation, when supplied. */
+        val confirmationId: String? = null,
+        /** Input hash the client must echo to confirm/reject, when supplied. */
+        val boundInputHash: String? = null,
+        /** One-time confirmation token, when supplied. */
+        val token: String? = null,
+        /** Human-readable summary of the pending action, when supplied. */
+        val summary: String? = null,
     ) : ChatCompletionOutcome
 }
 
@@ -57,6 +65,21 @@ sealed interface ChatStreamEvent {
     data class Delta(val text: String) : ChatStreamEvent
     data object Done : ChatStreamEvent
     data class Failed(val error: ChatProviderError) : ChatStreamEvent
+
+    /**
+     * The run is blocked on user action. Distinct from [Failed] so callers
+     * never fall back to a second request or treat it as a retryable error.
+     */
+    data class WaitingForUser(
+        val status: String,
+        val invocationId: String?,
+        val runId: String,
+        val conversationId: String,
+        val confirmationId: String? = null,
+        val boundInputHash: String? = null,
+        val token: String? = null,
+        val summary: String? = null,
+    ) : ChatStreamEvent
 }
 
 /**

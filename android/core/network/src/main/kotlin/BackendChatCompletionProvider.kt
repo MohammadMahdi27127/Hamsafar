@@ -14,17 +14,23 @@ import org.json.JSONObject
  * authenticated agent run, polls its snapshot until the run settles, and
  * reads the completed assistant message from the conversation history.
  *
- * **Process-death recovery:** when [runStore] is supplied (non-null) every
- * accepted run is persisted as an [AgentRunRef] before polling begins. If
- * the process is killed mid-poll, [recoverPending] reads the stored ref and
- * reconciles with the backend. A restart never creates a duplicate run
- * because the same `clientMessageId` is used as the idempotency key.
+ * **Process-death recovery:** when [runStore] is supplied (non-null) the run
+ * is persisted as an [AgentRunRef] *before* the create request is sent, and
+ * updated once the backend accepts it. If the process is killed mid-poll,
+ * [recoverPending] reads the stored ref and reconciles with the backend. A
+ * restart never creates a duplicate run because the same `clientMessageId` is
+ * used as the idempotency key — even when the crash happened before the create
+ * response arrived (the ref's `runId` is null and the request is replayed).
  *
  * **Waiting-for-user states:** `awaiting_confirmation`, `awaiting_device`,
  * and `needs_user_input` are **not** terminal failures. The run is preserved
- * in [runStore] with the pending invocation id so the UI can render a
- * confirmation card and the user can approve or reject via
+ * in [runStore] with the pending invocation/confirmation data so the UI can
+ * render a confirmation card and the user can approve or reject via
  * [confirmInvocation] / [rejectInvocation].
+ *
+ * **Durable results:** a completed run's ref is cleared only *after* the
+ * assistant reply has been fetched successfully, so a transient failure while
+ * reading the reply never discards the run reference.
  */
 class BackendChatCompletionProvider(
     private val transport: HamsafarApiTransport,
@@ -33,70 +39,40 @@ class BackendChatCompletionProvider(
     private val maxPolls: Int = 240,
     private val maxTransientFailures: Int = 3,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
-) : ResumableChatCompletionProvider {
+) : ResumableChatCompletionProvider, ConfirmationHandler {
 
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome {
         val userText = request.messages
             .lastOrNull { it.role == ChatRole.USER }
             ?.content
             ?.takeIf { it.isNotBlank() }
-            ?: return ChatCompletionOutcome.Failure(ChatProviderError.InvalidRequest)
+            ?: return failure(ChatProviderError.InvalidRequest)
 
         val clientMessageId = request.clientMessageId ?: UUID.randomUUID().toString()
-        val payload = JSONObject()
-            .put("message", JSONObject().put("type", "text").put("text", userText))
-            .put("client_message_id", clientMessageId)
-        request.conversationId?.takeIf { it.isNotBlank() }?.let {
-            payload.put("conversation_id", it)
-        }
-        ChatDiagnostics.d(
-            "complete start: POST /api/v1/agent/runs conversationId=${request.conversationId ?: "new"}"
-        )
+        val conversationId = request.conversationId?.takeIf { it.isNotBlank() }
 
-        val created = when (val result = transport.execute(
-            ApiRequest(
-                method = "POST",
-                path = "/api/v1/agent/runs",
-                headers = JSON_HEADERS + ("Idempotency-Key" to clientMessageId),
-                bodyJson = payload.toString(),
-            ),
-        )) {
-            is AppResult.Failure -> {
-                ChatDiagnostics.w(
-                    "run create transport failure: code=${result.error.code} retryable=${result.error.retryable}"
-                )
-                return failure(mapTransportFailure(result.error))
-            }
-            is AppResult.Success -> result.value
+        // Persist the idempotency key + message durably BEFORE the POST so a
+        // crash before the response can be replayed idempotently (runId null).
+        if (conversationId != null) {
+            runStore?.save(
+                AgentRunRef(
+                    runId = null,
+                    conversationId = conversationId,
+                    clientMessageId = clientMessageId,
+                    messageText = userText,
+                    lastKnownStatus = "submitting",
+                ),
+            )
         }
-        ChatDiagnostics.d("run create response: status=${created.statusCode}")
-        if (created.statusCode !in 200..299) {
-            ChatDiagnostics.w("run create rejected: status=${created.statusCode}")
-            return failure(mapHttpError(created.statusCode))
-        }
-        val accepted = parseObject(created.bodyJson)
-            ?: return failure(ChatProviderError.MalformedResponse)
-        val runId = accepted.optString("run_id")
-            .ifBlank { accepted.optString("id") }
-            .takeIf { it.isNotBlank() }
-            ?: return failure(ChatProviderError.MalformedResponse)
-        val conversationId = accepted.optString("conversation_id")
-            .ifBlank { request.conversationId.orEmpty() }
-            .takeIf { it.isNotBlank() }
-            ?: return failure(ChatProviderError.MalformedResponse)
-        val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
-        // Persist the run ref before polling so process death can't lose it.
-        val ref = AgentRunRef(
-            runId = runId,
-            conversationId = conversationId,
+        val seeded = AgentRunRef(
+            runId = null,
+            conversationId = conversationId ?: "",
             clientMessageId = clientMessageId,
-            userMessageId = userMessageId,
-            lastKnownStatus = accepted.optString("status").takeIf { it.isNotBlank() },
+            messageText = userText,
+            lastKnownStatus = "submitting",
         )
-        runStore?.save(ref)
-
-        return pollUntilSettled(ref)
+        return submitAndPoll(seeded, userText)
     }
 
     override fun stream(request: ChatCompletionRequest): Flow<ChatStreamEvent> = flow {
@@ -106,11 +82,7 @@ class BackendChatCompletionProvider(
                 emit(ChatStreamEvent.Done)
             }
             is ChatCompletionOutcome.Failure -> emit(ChatStreamEvent.Failed(outcome.error))
-            is ChatCompletionOutcome.WaitingForUser -> {
-                // Surface waiting-for-user as a stream failure so the UI can
-                // render a confirmation card; the run is NOT lost (ref is in store).
-                emit(ChatStreamEvent.Failed(ChatProviderError.RunFailed(outcome.status)))
-            }
+            is ChatCompletionOutcome.WaitingForUser -> emit(outcome.toStreamEvent())
         }
     }
 
@@ -121,19 +93,39 @@ class BackendChatCompletionProvider(
 
     override suspend fun recoverPending(conversationId: String): ChatRecoveryResult {
         val ref = runStore?.load(conversationId) ?: return ChatRecoveryResult.None
+
+        // Crash in the window between POST submission and its response: the ref
+        // has no run id yet but the request may already have been accepted.
+        // Re-submit with the SAME idempotency key so the backend replays the
+        // original run instead of creating a new operation.
+        if (ref.runId == null) {
+            val text = ref.messageText
+            if (text.isNullOrBlank()) {
+                ChatDiagnostics.w("recoverPending: pending ref without message text, cannot replay")
+                return ChatRecoveryResult.Unreachable(ChatProviderError.MalformedResponse)
+            }
+            return when (val outcome = submitAndPoll(ref, text)) {
+                is ChatCompletionOutcome.Success -> ChatRecoveryResult.Completed(outcome.text)
+                is ChatCompletionOutcome.WaitingForUser -> outcome.toRecoveryResult()
+                is ChatCompletionOutcome.Failure -> outcome.error.toRecoveryResult()
+            }
+        }
+
+        val runId = ref.runId
+            ?: return ChatRecoveryResult.Unreachable(ChatProviderError.MalformedResponse)
         val runResult = transport.execute(
-            ApiRequest(method = "GET", path = "/api/v1/agent/runs/${ref.runId}"),
+            ApiRequest(method = "GET", path = "/api/v1/agent/runs/$runId"),
         )
         val response = when (runResult) {
             is AppResult.Failure -> {
-                ChatDiagnostics.w("recoverPending transport failure: conversationId=$conversationId runId=${ref.runId}")
+                ChatDiagnostics.w("recoverPending transport failure: conversationId=$conversationId")
                 return ChatRecoveryResult.Unreachable(mapTransportFailure(runResult.error))
             }
             is AppResult.Success -> runResult.value
         }
         if (response.statusCode == 404) {
             // Run no longer exists on the server; clear the stale ref.
-            runStore?.clear(conversationId, ref.runId)
+            runStore?.clear(conversationId, runId)
             return ChatRecoveryResult.None
         }
         if (response.statusCode !in 200..299) {
@@ -146,43 +138,35 @@ class BackendChatCompletionProvider(
 
         return when (phase) {
             AgentRunPhase.COMPLETED -> {
-                val updated = ref.copy(lastKnownStatus = status)
-                runStore?.save(updated)
+                // Fetch the reply BEFORE clearing so a transient read failure
+                // never discards the run reference.
                 when (val reply = fetchAssistantReply(ref.conversationId, ref.userMessageId)) {
                     is ChatCompletionOutcome.Success -> {
-                        runStore?.clear(conversationId, ref.runId)
+                        runStore?.clear(conversationId, runId)
                         ChatRecoveryResult.Completed(reply.text)
                     }
-                    is ChatCompletionOutcome.Failure ->
-                        ChatRecoveryResult.Failed(reply.error)
-                    is ChatCompletionOutcome.WaitingForUser ->
-                        // Should not happen on a completed run; treat as error.
-                        ChatRecoveryResult.Failed(ChatProviderError.MalformedResponse)
+                    is ChatCompletionOutcome.Failure -> reply.error.toRecoveryResult()
+                    is ChatCompletionOutcome.WaitingForUser -> reply.toRecoveryResult()
                 }
             }
             AgentRunPhase.WAITING_USER_ACTION -> {
-                val invocationId = body.optString("invocation_id").takeIf { it.isNotBlank() }
-                val updated = ref.copy(
-                    lastKnownStatus = status,
-                    pendingInvocationId = invocationId,
-                )
-                runStore?.save(updated)
-                ChatRecoveryResult.WaitingForUser(phase, status ?: "awaiting_confirmation")
+                val effectiveStatus = status ?: "awaiting_confirmation"
+                val info = waitingInfoFrom(body, runId, ref.conversationId, effectiveStatus)
+                runStore?.save(ref.mergedWith(effectiveStatus, info))
+                info.toRecoveryResult(phase)
             }
             AgentRunPhase.FAILED, AgentRunPhase.CANCELLED -> {
-                runStore?.clear(conversationId, ref.runId)
+                runStore?.clear(conversationId, runId)
                 ChatRecoveryResult.Failed(ChatProviderError.RunFailed(status ?: "failed"))
             }
             AgentRunPhase.RETRYABLE -> {
-                // Keep the ref so the caller can decide to retry with the same
+                // Keep the ref so the caller can retry with the same
                 // clientMessageId (idempotent re-submit).
-                val updated = ref.copy(lastKnownStatus = status)
-                runStore?.save(updated)
+                runStore?.save(ref.copy(lastKnownStatus = status))
                 ChatRecoveryResult.Failed(ChatProviderError.RunFailed(status ?: "failed"))
             }
             AgentRunPhase.QUEUED, AgentRunPhase.RUNNING -> {
-                val updated = ref.copy(lastKnownStatus = status)
-                runStore?.save(updated)
+                runStore?.save(ref.copy(lastKnownStatus = status))
                 ChatRecoveryResult.InProgress(phase, status ?: "queued")
             }
         }
@@ -198,35 +182,14 @@ class BackendChatCompletionProvider(
      * - [inputHash]: from the backend confirmation payload (binds approval to exact tool call content).
      * - [token]: from the backend confirmation payload (may be null for older backend versions).
      *
-     * On success the run resumes on the backend; the caller should poll
-     * [recoverPending] or restart polling the run.
      * Returns `true` on HTTP 200/202; `false` on failure (caller may retry).
      */
-    suspend fun confirmInvocation(
+    override suspend fun confirmInvocation(
         invocationId: String,
         confirmationId: String,
         inputHash: String,
-        token: String? = null,
-    ): Boolean {
-        val body = JSONObject()
-            .put("confirmation_id", confirmationId)
-            .put("input_hash", inputHash)
-        if (token != null) body.put("token", token)
-        val headers = JSON_HEADERS +
-            (if (token != null) mapOf("X-Confirmation-Token" to token) else emptyMap())
-        val result = transport.execute(
-            ApiRequest(
-                method = "POST",
-                path = "/api/v1/agent/invocations/$invocationId/confirm",
-                headers = headers,
-                bodyJson = body.toString(),
-            ),
-        )
-        return when (result) {
-            is AppResult.Success -> result.value.statusCode in 200..299
-            is AppResult.Failure -> false
-        }
-    }
+        token: String?,
+    ): Boolean = postConfirmationDecision(invocationId, confirmationId, inputHash, token, confirm = true)
 
     /**
      * Reject a pending tool invocation.
@@ -234,11 +197,18 @@ class BackendChatCompletionProvider(
      * Parameters mirror [confirmInvocation]. The run will transition to a
      * failed or cancelled state on the backend.
      */
-    suspend fun rejectInvocation(
+    override suspend fun rejectInvocation(
         invocationId: String,
         confirmationId: String,
         inputHash: String,
-        token: String? = null,
+        token: String?,
+    ): Boolean = postConfirmationDecision(invocationId, confirmationId, inputHash, token, confirm = false)
+    private suspend fun postConfirmationDecision(
+        invocationId: String,
+        confirmationId: String,
+        inputHash: String,
+        token: String?,
+        confirm: Boolean,
     ): Boolean {
         val body = JSONObject()
             .put("confirmation_id", confirmationId)
@@ -246,10 +216,11 @@ class BackendChatCompletionProvider(
         if (token != null) body.put("token", token)
         val headers = JSON_HEADERS +
             (if (token != null) mapOf("X-Confirmation-Token" to token) else emptyMap())
+        val action = if (confirm) "confirm" else "reject"
         val result = transport.execute(
             ApiRequest(
                 method = "POST",
-                path = "/api/v1/agent/invocations/$invocationId/reject",
+                path = "/api/v1/agent/invocations/$invocationId/$action",
                 headers = headers,
                 bodyJson = body.toString(),
             ),
@@ -305,20 +276,73 @@ class BackendChatCompletionProvider(
     // ── Internals ──────────────────────────────────────────────────────────────
 
     /**
+     * Create (or idempotently replay) the run described by [ref], persist the
+     * accepted run id, then poll until it settles.
+     */
+    private suspend fun submitAndPoll(ref: AgentRunRef, userText: String): ChatCompletionOutcome {
+        val payload = JSONObject()
+            .put("message", JSONObject().put("type", "text").put("text", userText))
+            .put("client_message_id", ref.clientMessageId)
+        ref.conversationId.takeIf { it.isNotBlank() }?.let { payload.put("conversation_id", it) }
+        ChatDiagnostics.d("complete start: POST /api/v1/agent/runs conversationId=${ref.conversationId.ifBlank { "new" }}")
+
+        val created = when (val result = transport.execute(
+            ApiRequest(
+                method = "POST",
+                path = "/api/v1/agent/runs",
+                headers = JSON_HEADERS + ("Idempotency-Key" to ref.clientMessageId),
+                bodyJson = payload.toString(),
+            ),
+        )) {
+            is AppResult.Failure -> {
+                ChatDiagnostics.w(
+                    "run create transport failure: code=${result.error.code} retryable=${result.error.retryable}"
+                )
+                return failure(mapTransportFailure(result.error))
+            }
+            is AppResult.Success -> result.value
+        }
+        ChatDiagnostics.d("run create response: status=${created.statusCode}")
+        if (created.statusCode !in 200..299) {
+            ChatDiagnostics.w("run create rejected: status=${created.statusCode}")
+            return failure(mapHttpError(created.statusCode))
+        }
+        val accepted = parseObject(created.bodyJson)
+            ?: return failure(ChatProviderError.MalformedResponse)
+        val runId = accepted.optString("run_id")
+            .ifBlank { accepted.optString("id") }
+            .takeIf { it.isNotBlank() }
+            ?: return failure(ChatProviderError.MalformedResponse)
+        val conversationId = accepted.optString("conversation_id")
+            .ifBlank { ref.conversationId }
+            .takeIf { it.isNotBlank() }
+            ?: return failure(ChatProviderError.MalformedResponse)
+        val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
+
+        // Persist the accepted run id before polling so process death can't lose it.
+        val accepted_ref = ref.copy(
+            runId = runId,
+            conversationId = conversationId,
+            userMessageId = userMessageId ?: ref.userMessageId,
+            lastKnownStatus = accepted.optString("status").takeIf { it.isNotBlank() } ?: ref.lastKnownStatus,
+        )
+        runStore?.save(accepted_ref)
+
+        return pollUntilSettled(accepted_ref)
+    }
+
+    /**
      * Poll `GET /api/v1/agent/runs/{runId}` until the run reaches a terminal
      * or waiting-for-user state, or the poll budget is exhausted.
-     *
-     * Waiting-for-user states ([AgentRunPhase.WAITING_USER_ACTION]) are
-     * returned as [ChatCompletionOutcome.WaitingForUser] — not failures — so
-     * the UI can surface a confirmation card while the run stays alive.
      */
     private suspend fun pollUntilSettled(ref: AgentRunRef): ChatCompletionOutcome {
         var transientFailures = 0
-        val mutableRef = ref.toMutable()
+        val runId = ref.runId ?: return failure(ChatProviderError.MalformedResponse)
+        var latest = ref
 
         repeat(maxPolls.coerceAtLeast(1)) {
             val runResult = transport.execute(
-                ApiRequest(method = "GET", path = "/api/v1/agent/runs/${mutableRef.runId}"),
+                ApiRequest(method = "GET", path = "/api/v1/agent/runs/$runId"),
             )
             val response = when (runResult) {
                 is AppResult.Failure -> {
@@ -351,39 +375,41 @@ class BackendChatCompletionProvider(
                 ?: return failure(ChatProviderError.MalformedResponse)
             val phase = AgentRunLifecycle.phaseFor(status)
 
-            // Update the persisted ref with latest status every poll tick so
-            // recovery after process death has the freshest known state.
-            mutableRef.lastKnownStatus = status
-            runStore?.save(mutableRef.toRef())
+            // Persist the latest status every tick so recovery always has the
+            // freshest known state after process death.
+            latest = latest.copy(lastKnownStatus = status)
 
             when (phase) {
                 AgentRunPhase.COMPLETED -> {
-                    runStore?.clear(mutableRef.conversationId, mutableRef.runId)
-                    return fetchAssistantReply(mutableRef.conversationId, mutableRef.userMessageId)
+                    // Fetch the reply BEFORE clearing: a transient failure here
+                    // must not discard the run reference.
+                    val reply = fetchAssistantReply(latest.conversationId, latest.userMessageId)
+                    if (reply is ChatCompletionOutcome.Success) {
+                        runStore?.clear(latest.conversationId, runId)
+                    } else {
+                        runStore?.save(latest)
+                    }
+                    return reply
                 }
                 AgentRunPhase.WAITING_USER_ACTION -> {
-                    // Persist the invocation id if the backend supplied one so
-                    // the confirmation UI can retrieve it after process death.
-                    val invocationId = body.optString("invocation_id").takeIf { it.isNotBlank() }
-                    mutableRef.pendingInvocationId = invocationId
-                    runStore?.save(mutableRef.toRef())
-                    return ChatCompletionOutcome.WaitingForUser(
-                        status = status,
-                        invocationId = invocationId,
-                        runId = mutableRef.runId,
-                        conversationId = mutableRef.conversationId,
-                    )
+                    val info = waitingInfoFrom(body, runId, latest.conversationId, status)
+                    latest = latest.mergedWith(status, info)
+                    runStore?.save(latest)
+                    return info.toOutcome(status)
                 }
                 AgentRunPhase.FAILED, AgentRunPhase.CANCELLED -> {
-                    runStore?.clear(mutableRef.conversationId, mutableRef.runId)
+                    runStore?.clear(latest.conversationId, runId)
                     return failure(ChatProviderError.RunFailed(status))
                 }
                 AgentRunPhase.RETRYABLE -> {
                     // Keep the ref so the caller can retry with the same
                     // idempotency key (the backend will accept it once).
+                    runStore?.save(latest)
                     return failure(ChatProviderError.RunFailed(status))
                 }
-                AgentRunPhase.QUEUED, AgentRunPhase.RUNNING -> Unit // keep polling
+                AgentRunPhase.QUEUED, AgentRunPhase.RUNNING -> {
+                    runStore?.save(latest)
+                }
             }
             sleeper(pollIntervalMs)
         }
@@ -463,35 +489,110 @@ class BackendChatCompletionProvider(
         else -> ChatProviderError.ClientError(statusCode)
     }
 
-    // Mutable holder used only within pollUntilSettled to avoid copying the
-    // data class on every status update (data class copy is correct but
-    // verbose for a tight poll loop).
-    private class MutableRunRef(
-        val runId: String,
-        val conversationId: String,
-        val clientMessageId: String,
-        val userMessageId: String?,
-        var lastKnownStatus: String?,
-        var pendingInvocationId: String?,
-    ) {
-        fun toRef() = AgentRunRef(
+    /**
+     * Extract the pending-action data the backend supplied for a
+     * waiting-for-user status. Only fields actually present in the response
+     * are surfaced — nothing is invented. A backend that also nests them under
+     * `pending_confirmation` is supported as well.
+     */
+    private fun waitingInfoFrom(
+        body: JSONObject,
+        runId: String,
+        conversationId: String,
+        status: String,
+    ): WaitingInfo {
+        val nested = body.optJSONObject("pending_confirmation")
+        fun pick(key: String): String? =
+            nested?.optString(key)?.takeIf { it.isNotBlank() }
+                ?: body.optString(key).takeIf { it.isNotBlank() }
+        return WaitingInfo(
             runId = runId,
             conversationId = conversationId,
-            clientMessageId = clientMessageId,
-            userMessageId = userMessageId,
-            lastKnownStatus = lastKnownStatus,
-            pendingInvocationId = pendingInvocationId,
+            status = status,
+            invocationId = pick("invocation_id"),
+            confirmationId = pick("confirmation_id"),
+            boundInputHash = pick("bound_input_hash"),
+            token = pick("token"),
+            summary = pick("summary") ?: pick("display_summary"),
         )
     }
 
-    private fun AgentRunRef.toMutable() = MutableRunRef(
-        runId = runId,
-        conversationId = conversationId,
-        clientMessageId = clientMessageId,
-        userMessageId = userMessageId,
-        lastKnownStatus = lastKnownStatus,
-        pendingInvocationId = pendingInvocationId,
+    private fun AgentRunRef.mergedWith(status: String, info: WaitingInfo): AgentRunRef = copy(
+        lastKnownStatus = status,
+        pendingInvocationId = info.invocationId ?: pendingInvocationId,
+        confirmationId = info.confirmationId ?: confirmationId,
+        boundInputHash = info.boundInputHash ?: boundInputHash,
+        confirmationSummary = info.summary ?: confirmationSummary,
     )
+
+    private data class WaitingInfo(
+        val runId: String,
+        val conversationId: String,
+        val status: String,
+        val invocationId: String?,
+        val confirmationId: String?,
+        val boundInputHash: String?,
+        val token: String?,
+        val summary: String?,
+    ) {
+        fun toOutcome(status: String): ChatCompletionOutcome.WaitingForUser =
+            ChatCompletionOutcome.WaitingForUser(
+                status = status,
+                invocationId = invocationId,
+                runId = runId,
+                conversationId = conversationId,
+                confirmationId = confirmationId,
+                boundInputHash = boundInputHash,
+                token = token,
+                summary = summary,
+            )
+
+        fun toRecoveryResult(phase: AgentRunPhase): ChatRecoveryResult.WaitingForUser =
+            ChatRecoveryResult.WaitingForUser(
+                phase = phase,
+                status = status,
+                runId = runId,
+                conversationId = conversationId,
+                invocationId = invocationId,
+                confirmationId = confirmationId,
+                boundInputHash = boundInputHash,
+                token = token,
+                summary = summary,
+            )
+    }
+
+    private fun ChatCompletionOutcome.WaitingForUser.toStreamEvent(): ChatStreamEvent.WaitingForUser =
+        ChatStreamEvent.WaitingForUser(
+            status = status,
+            invocationId = invocationId,
+            runId = runId,
+            conversationId = conversationId,
+            confirmationId = confirmationId,
+            boundInputHash = boundInputHash,
+            token = token,
+            summary = summary,
+        )
+
+    private fun ChatCompletionOutcome.WaitingForUser.toRecoveryResult(): ChatRecoveryResult.WaitingForUser =
+        ChatRecoveryResult.WaitingForUser(
+            phase = AgentRunPhase.WAITING_USER_ACTION,
+            status = status,
+            runId = runId,
+            conversationId = conversationId,
+            invocationId = invocationId,
+            confirmationId = confirmationId,
+            boundInputHash = boundInputHash,
+            token = token,
+            summary = summary,
+        )
+
+    private fun ChatProviderError.toRecoveryResult(): ChatRecoveryResult = when (this) {
+        ChatProviderError.NetworkError,
+        is ChatProviderError.ServerError,
+        is ChatProviderError.RateLimited,
+        -> ChatRecoveryResult.Unreachable(this)
+        else -> ChatRecoveryResult.Failed(this)
+    }
 
     private companion object {
         val JSON_HEADERS = mapOf("Content-Type" to "application/json")
