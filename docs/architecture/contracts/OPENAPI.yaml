@@ -190,6 +190,24 @@ paths:
         '200': { description: text/event-stream, content: { text/event-stream: { schema: { $ref: '#/components/schemas/SseEvent' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/RunNotResumable' }
+  /agent/runs/{run_id}/pending-confirmation:
+    get:
+      tags: [Agent]
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      summary: Recover the caller's current pending confirmation for a run
+      description: >
+        Ownership of the run, invocation and confirmation is verified (all
+        lookups are user-scoped). While the confirmation is pending the stored
+        token hash is rotated and a freshly issued one-time token is returned
+        once; the previous token is invalidated. Non-pending statuses are
+        returned without a token. A confirmation belonging to another user is
+        never exposed (404).
+      x-authorization: owning user only; another user's confirmation yields 404
+      x-idempotency: read-only for terminal states; each pending read rotates the one-time token
+      responses:
+        '200': { description: Pending confirmation (token present only when status=pending), content: { application/json: { schema: { $ref: '#/components/schemas/PendingConfirmationRecovery' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /agent/runs/{run_id}/messages:
     post:
       tags: [Agent]
@@ -1148,6 +1166,19 @@ components:
       properties:
         confirmation_id: { $ref: '#/components/schemas/Uuid', description: canonical binding is by invocation path; if supplied must match the pending confirmation }
         bound_input_hash: { type: string, pattern: '^[0-9a-f]{64}$', description: client-echoed hash; server compares with stored input_hash }
+    PendingConfirmationRecovery:
+      type: object
+      description: Recovered pending confirmation; token is present only when status=pending and is a freshly rotated one-time secret
+      required: [run_id, invocation_id, confirmation_id, status, bound_input_hash, requested_action_summary, expires_at]
+      properties:
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        invocation_id: { $ref: '#/components/schemas/Uuid' }
+        confirmation_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [pending, expired, approved, rejected, cancelled] }
+        bound_input_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        requested_action_summary: { type: string }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+        token: { type: ["string", "null"], description: one-time confirmation token; null for non-pending statuses; never logged or persisted server-side }
     ToolInvocation:
       type: object
       properties:

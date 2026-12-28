@@ -53,6 +53,35 @@ class IssuedConfirmation:
     bound_input_hash: str
 
 
+@dataclass(frozen=True)
+class RecoveredConfirmation:
+    """Result of recovering a pending confirmation after process death.
+
+    ``token`` is a freshly rotated one-time token and is non-null only while
+    ``status == "pending"``; the previous token's hash was replaced by this
+    rotation. For any non-pending status (expired/approved/rejected/cancelled)
+    the client receives the status and no token, so it can render the true
+    state without ever being handed a usable secret.
+    """
+    confirmation_id: str
+    invocation_id: str
+    status: str
+    bound_input_hash: str
+    requested_action_summary: str
+    expires_at: datetime
+    token: str | None
+
+
+def _as_datetime(value) -> datetime:
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+    else:
+        parsed = value
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 class ConfirmationManager:
     def __init__(self, repository, *, ttl_seconds: int = DEFAULT_TTL_SECONDS):
         self._repo = repository
@@ -70,6 +99,60 @@ class ConfirmationManager:
         return IssuedConfirmation(
             confirmation_id=row["id"], invocation_id=invocation_id, token=token,
             expires_at=expires_at, bound_input_hash=input_hash,
+        )
+
+    async def recover_pending(self, *, user_id: str, confirmation_id: str,
+                              invocation_id: str) -> RecoveredConfirmation:
+        """Recover a user's own pending confirmation and rotate its token.
+
+        The raw token is never stored, so recovery cannot return the original
+        secret. Instead it atomically rotates the stored hash to a fresh
+        one-time token (invalidating the previous one) and returns the new
+        token exactly once. Ownership (via the user-scoped lookup), invocation
+        binding, pending status and expiry are all enforced here; a rotation
+        that races an expiry/consumption fails closed and reports the real
+        status. This is the only sanctioned way to obtain a usable token after
+        process death — it deliberately reuses the same guards as approve/reject.
+        """
+        row = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
+        if row is None:
+            # Missing vs another user's confirmation are indistinguishable.
+            raise NotFoundAppError("Confirmation not found.")
+        await self._repo.expire_confirmation_if_due(confirmation_id, now=_now())
+        row = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
+        if row is None:
+            raise NotFoundAppError("Confirmation not found.")
+        if str(row["invocation_id"]) != str(invocation_id):
+            raise ConfirmationError(
+                "CONFIRMATION_INVOCATION_MISMATCH",
+                "Confirmation belongs to a different invocation and cannot be recovered here.")
+
+        status = str(row["status"])
+        expires_at = _as_datetime(row["expires_at"])
+        summary = row["requested_action_summary"]
+        bound_hash = row["bound_input_hash"]
+        if status != "pending":
+            return RecoveredConfirmation(
+                confirmation_id=row["id"], invocation_id=str(row["invocation_id"]),
+                status=status, bound_input_hash=bound_hash,
+                requested_action_summary=summary, expires_at=expires_at, token=None)
+
+        token = secrets.token_urlsafe(32)
+        moved = await self._repo.cas_rotate_confirmation_token(
+            confirmation_id, new_token_hash=_hash_token(token), now=_now())
+        if not moved:
+            # Lost the race to an expiry/consumption: report the real state.
+            latest = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
+            latest_status = str(latest["status"]) if latest is not None else "expired"
+            return RecoveredConfirmation(
+                confirmation_id=row["id"], invocation_id=str(row["invocation_id"]),
+                status=latest_status, bound_input_hash=bound_hash,
+                requested_action_summary=summary, expires_at=expires_at, token=None)
+
+        return RecoveredConfirmation(
+            confirmation_id=row["id"], invocation_id=str(row["invocation_id"]),
+            status="pending", bound_input_hash=bound_hash,
+            requested_action_summary=summary, expires_at=expires_at, token=token,
         )
 
     async def _load_for_decision(self, *, user_id: str, confirmation_id: str,

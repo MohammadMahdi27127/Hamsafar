@@ -269,6 +269,17 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         }
     }
 
+    /**
+     * Returns the conversation IDs that have a persisted outstanding run ref.
+     * The UI (e.g. conversation History) can use this to surface a visual
+     * indicator on conversations with an in-progress or pending-confirmation
+     * Agent run, so the user can open one and trigger the lifecycle recovery.
+     *
+     * This never starts a run — it only reads the local store.
+     */
+    suspend fun outstandingRunConversationIds(): List<String> =
+        agentRunStore.listConversationIds()
+
     companion object {
         const val DATABASE_NAME = "hamsafar.db"
 

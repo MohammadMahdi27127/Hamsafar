@@ -14,7 +14,7 @@ sealed interface ChatRecoveryResult {
     data object None : ChatRecoveryResult
 
     /** The run finished successfully; [text] is the assistant reply. */
-    data class Completed(val text: String) : ChatRecoveryResult
+    data class Completed(val text: String, val runId: String? = null) : ChatRecoveryResult
 
     /** The run is still progressing on the server; keep polling. */
     data class InProgress(val phase: AgentRunPhase, val status: String) : ChatRecoveryResult
@@ -30,6 +30,7 @@ sealed interface ChatRecoveryResult {
         val boundInputHash: String? = null,
         val token: String? = null,
         val summary: String? = null,
+        val confirmationStatus: String? = null,
     ) : ChatRecoveryResult
 
     /** The run reached a terminal failure state. */

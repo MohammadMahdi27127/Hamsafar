@@ -58,6 +58,13 @@ sealed interface ChatCompletionOutcome {
         val token: String? = null,
         /** Human-readable summary of the pending action, when supplied. */
         val summary: String? = null,
+        /**
+         * Lifecycle status of the confirmation itself
+         * (`pending`/`expired`/`approved`/`rejected`/`cancelled`), when the
+         * backend reports it. Null means the run is blocked but the
+         * confirmation state is unknown.
+         */
+        val confirmationStatus: String? = null,
     ) : ChatCompletionOutcome
 }
 
@@ -79,6 +86,7 @@ sealed interface ChatStreamEvent {
         val boundInputHash: String? = null,
         val token: String? = null,
         val summary: String? = null,
+        val confirmationStatus: String? = null,
     ) : ChatStreamEvent
 }
 

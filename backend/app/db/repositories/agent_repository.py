@@ -614,12 +614,15 @@ class SqlAlchemyAgentRepository:
                 return None
             return _dict(row)
 
-    async def get_confirmation_by_invocation(self, invocation_id: str) -> dict | None:
+    async def get_confirmation_by_invocation(self, invocation_id: str, *,
+                                             user_id: str | None = None) -> dict | None:
         async with self._factory() as session:
             row = (await session.execute(
                 select(PendingConfirmation).where(PendingConfirmation.invocation_id == _uid(invocation_id))
             )).scalars().first()
-            return _dict(row) if row else None
+            if row is None or (user_id is not None and str(row.user_id) != str(_uid(user_id))):
+                return None
+            return _dict(row)
 
     async def cas_confirmation_status(self, confirmation_id: str, *, expected: set[str], new_status: str,
                                       responded_at: datetime | None = None) -> bool:
@@ -644,6 +647,26 @@ class SqlAlchemyAgentRepository:
                     PendingConfirmation.status == "pending",
                     PendingConfirmation.expires_at <= now,
                 ).values(status="expired")
+            )
+            await session.commit()
+            return result.rowcount == 1
+
+    async def cas_rotate_confirmation_token(self, confirmation_id: str, *, new_token_hash: str,
+                                            now: datetime) -> bool:
+        """Atomically replace a still-pending, unexpired confirmation's token hash.
+
+        The ``status = pending`` and ``expires_at > now`` guards make rotation
+        race-safe: an expired or already-consumed confirmation can never be
+        re-armed, and concurrent rotations serialize on the single-row UPDATE
+        (the last committed hash wins; earlier returned tokens fail closed).
+        """
+        async with self._factory() as session:
+            result = await session.execute(
+                update(PendingConfirmation).where(
+                    PendingConfirmation.id == _uid(confirmation_id),
+                    PendingConfirmation.status == "pending",
+                    PendingConfirmation.expires_at > now,
+                ).values(confirmation_token_hash=new_token_hash)
             )
             await session.commit()
             return result.rowcount == 1

@@ -143,7 +143,7 @@ class BackendChatCompletionProvider(
                 when (val reply = fetchAssistantReply(ref.conversationId, ref.userMessageId)) {
                     is ChatCompletionOutcome.Success -> {
                         runStore?.clear(conversationId, runId)
-                        ChatRecoveryResult.Completed(reply.text)
+                        ChatRecoveryResult.Completed(reply.text, runId)
                     }
                     is ChatCompletionOutcome.Failure -> reply.error.toRecoveryResult()
                     is ChatCompletionOutcome.WaitingForUser -> reply.toRecoveryResult()
@@ -151,7 +151,7 @@ class BackendChatCompletionProvider(
             }
             AgentRunPhase.WAITING_USER_ACTION -> {
                 val effectiveStatus = status ?: "awaiting_confirmation"
-                val info = waitingInfoFrom(body, runId, ref.conversationId, effectiveStatus)
+                val info = resolveWaitingInfo(body, runId, ref.conversationId, effectiveStatus)
                 runStore?.save(ref.mergedWith(effectiveStatus, info))
                 info.toRecoveryResult(phase)
             }
@@ -320,10 +320,14 @@ class BackendChatCompletionProvider(
         val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
         // Persist the accepted run id before polling so process death can't lose it.
+        // The user message text is no longer needed once the run is accepted
+        // (replay only applies before the run id is known), so drop it now to
+        // avoid keeping sensitive content in local storage any longer than needed.
         val accepted_ref = ref.copy(
             runId = runId,
             conversationId = conversationId,
             userMessageId = userMessageId ?: ref.userMessageId,
+            messageText = null,
             lastKnownStatus = accepted.optString("status").takeIf { it.isNotBlank() } ?: ref.lastKnownStatus,
         )
         runStore?.save(accepted_ref)
@@ -392,7 +396,7 @@ class BackendChatCompletionProvider(
                     return reply
                 }
                 AgentRunPhase.WAITING_USER_ACTION -> {
-                    val info = waitingInfoFrom(body, runId, latest.conversationId, status)
+                    val info = resolveWaitingInfo(body, runId, latest.conversationId, status)
                     latest = latest.mergedWith(status, info)
                     runStore?.save(latest)
                     return info.toOutcome(status)
@@ -490,12 +494,88 @@ class BackendChatCompletionProvider(
     }
 
     /**
-     * Extract the pending-action data the backend supplied for a
-     * waiting-for-user status. Only fields actually present in the response
-     * are surfaced — nothing is invented. A backend that also nests them under
-     * `pending_confirmation` is supported as well.
+     * Fetch pending-confirmation details from the dedicated backend endpoint:
+     * `GET /api/v1/agent/runs/{runId}/pending-confirmation`
+     *
+     * This endpoint rotates the one-time token on every call (the previous
+     * token is invalidated), so it is the only sanctioned way to obtain a
+     * usable confirmation token after process death. It also returns
+     * `confirmation_id`, `bound_input_hash`, and `requested_action_summary`
+     * — none of which appear in the run snapshot.
+     *
+     * Returns null when:
+     * - the run has no pending confirmation (404 → non-awaiting state),
+     * - the caller is not the owner (403),
+     * - the network is unavailable (transport failure).
+     * In all those cases the caller continues with whatever partial data it
+     * already has from the run snapshot; the confirmation card stays visible
+     * but [PendingConfirmation.canResolve] will be false.
      */
-    private fun waitingInfoFrom(
+    private suspend fun fetchPendingConfirmation(runId: String): JSONObject? {
+        val result = transport.execute(
+            ApiRequest(method = "GET", path = "/api/v1/agent/runs/$runId/pending-confirmation"),
+        )
+        return when (result) {
+            is AppResult.Failure -> null
+            is AppResult.Success -> if (result.value.statusCode in 200..299)
+                parseObject(result.value.bodyJson)
+            else null
+        }
+    }
+
+    /**
+     * Extract the pending-action data for a waiting-for-user status.
+     *
+     * For `awaiting_confirmation` this calls the dedicated
+     * `/pending-confirmation` endpoint (which rotates the token) so the
+     * client can confirm/reject after process death.  For other wait states
+     * (`awaiting_device`, `needs_user_input`) only the run snapshot is used
+     * since there is no confirmation token to rotate.
+     *
+     * Fields actually returned by the backend: `invocation_id`,
+     * `confirmation_id`, `bound_input_hash`, `requested_action_summary`,
+     * `token` (pending only), `status`, `expires_at`.
+     * Any field absent in the response stays null — nothing is invented.
+     */
+    private suspend fun resolveWaitingInfo(
+        runSnapshot: JSONObject,
+        runId: String,
+        conversationId: String,
+        status: String,
+    ): WaitingInfo {
+        // For non-confirmation waits the run snapshot is sufficient.
+        if (AgentRunLifecycle.phaseFor(status) != AgentRunPhase.WAITING_USER_ACTION ||
+            status != "awaiting_confirmation"
+        ) {
+            return waitingInfoFromSnapshot(runSnapshot, runId, conversationId, status)
+        }
+
+        // For awaiting_confirmation fetch the token-bearing endpoint.
+        val confirmationBody = fetchPendingConfirmation(runId)
+        return if (confirmationBody != null) {
+            fun pick(key: String): String? =
+                confirmationBody.optString(key).takeIf { it.isNotBlank() }
+            WaitingInfo(
+                runId = runId,
+                conversationId = conversationId,
+                status = confirmationBody.optString("status").takeIf { it.isNotBlank() } ?: status,
+                invocationId = pick("invocation_id"),
+                confirmationId = pick("confirmation_id"),
+                boundInputHash = pick("bound_input_hash"),
+                token = pick("token"),
+                summary = pick("requested_action_summary"),
+            )
+        } else {
+            // Endpoint unavailable; use whatever partial data the run snapshot has.
+            waitingInfoFromSnapshot(runSnapshot, runId, conversationId, status)
+        }
+    }
+
+    /**
+     * Extract waiting-info from the run snapshot only (no extra round-trip).
+     * Used for non-confirmation wait states and as a fallback.
+     */
+    private fun waitingInfoFromSnapshot(
         body: JSONObject,
         runId: String,
         conversationId: String,
@@ -513,7 +593,9 @@ class BackendChatCompletionProvider(
             confirmationId = pick("confirmation_id"),
             boundInputHash = pick("bound_input_hash"),
             token = pick("token"),
-            summary = pick("summary") ?: pick("display_summary"),
+            summary = pick("requested_action_summary")
+                ?: pick("summary")
+                ?: pick("display_summary"),
         )
     }
 

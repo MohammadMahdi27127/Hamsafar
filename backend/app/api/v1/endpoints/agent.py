@@ -35,7 +35,6 @@ from app.agent.tool_registry import ToolResultEnvelope
 from app.api.v1.deps import get_agent_components
 from app.core.errors import AppError, NotFoundAppError, ValidationAppError
 from app.core.security import require_authenticated_identity
-
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agent", tags=["agent"])
 
@@ -195,6 +194,48 @@ async def get_run(run_id: str, identity=Depends(require_authenticated_identity),
     if run is None:
         raise NotFoundAppError("Run not found.")
     return {k: _jsonable(v) for k, v in run.items()}
+
+
+@router.get("/runs/{run_id}/pending-confirmation")
+async def get_pending_confirmation(run_id: str, identity=Depends(require_authenticated_identity),
+                                   components=Depends(get_agent_components)):
+    """Recover the owning user's current pending confirmation for a run.
+
+    Ownership of the run, the invocation and the confirmation is verified
+    (all lookups are user-scoped). While the confirmation is still pending a
+    freshly rotated one-time token is returned so the client can confirm or
+    reject after process death; the previous token is invalidated by the
+    rotation. For any non-pending status the true status is returned with no
+    token. Never exposes another user's confirmation and never returns a token
+    for an expired/consumed confirmation.
+    """
+    user_id = _user_id(identity)
+    repository = components["repository"]
+    run = await repository.get_run(run_id, user_id=user_id)
+    if run is None:
+        raise NotFoundAppError("Run not found.")
+    invocations = await repository.list_invocations_for_run(user_id=user_id, run_id=run_id)
+    awaiting = [inv for inv in invocations if inv["status"] == "awaiting_confirmation"]
+    if not awaiting:
+        raise NotFoundAppError("No pending confirmation for this run.")
+    invocation = awaiting[-1]
+    confirmation = await repository.get_confirmation_by_invocation(
+        invocation["id"], user_id=user_id)
+    if confirmation is None:
+        raise NotFoundAppError("No pending confirmation for this run.")
+
+    recovered = await components["confirmations"].recover_pending(
+        user_id=user_id, confirmation_id=confirmation["id"], invocation_id=invocation["id"])
+    return {
+        "run_id": run_id,
+        "invocation_id": recovered.invocation_id,
+        "confirmation_id": recovered.confirmation_id,
+        "status": recovered.status,
+        "bound_input_hash": recovered.bound_input_hash,
+        "requested_action_summary": recovered.requested_action_summary,
+        "expires_at": _jsonable(recovered.expires_at),
+        "token": recovered.token,
+    }
 
 
 @router.get("/runs/{run_id}/events")

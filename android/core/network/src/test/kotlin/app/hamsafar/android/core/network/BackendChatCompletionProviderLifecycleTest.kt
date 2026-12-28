@@ -80,7 +80,7 @@ class BackendChatCompletionProviderLifecycleTest {
         }
         val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
         val result = provider.recoverPending("conv-recover")
-        assertEquals(ChatRecoveryResult.Completed("recovered reply"), result)
+        assertEquals(ChatRecoveryResult.Completed("recovered reply", "run-saved"), result)
     }
 
     // ── recoverPending returns None when no run is stored ─────────────────────
@@ -129,10 +129,13 @@ class BackendChatCompletionProviderLifecycleTest {
                 request.method == "POST" ->
                     AppResult.Success(ApiResponse(202,
                         """{"run_id":"run-w","conversation_id":"conv-w","status":"queued"}"""))
-                request.path == "/api/v1/agent/runs/run-w" ->
+                request.path == "/api/v1/agent/runs/run-w" && request.method == "GET" ->
                     AppResult.Success(ApiResponse(200,
                         """{"status":"awaiting_confirmation","invocation_id":"inv-42"}"""))
-                else -> error("unexpected: ${request.path}")
+                request.path == "/api/v1/agent/runs/run-w/pending-confirmation" ->
+                    AppResult.Success(ApiResponse(200,
+                        """{"invocation_id":"inv-42","confirmation_id":"conf-42","status":"pending","bound_input_hash":"hash-42","token":"tok-42","requested_action_summary":"Do action"}"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
             }
         }
         val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
@@ -156,9 +159,13 @@ class BackendChatCompletionProviderLifecycleTest {
                 request.method == "POST" ->
                     AppResult.Success(ApiResponse(202,
                         """{"run_id":"run-w","conversation_id":"conv-w","status":"queued"}"""))
-                else ->
+                request.path == "/api/v1/agent/runs/run-w" && request.method == "GET" ->
                     AppResult.Success(ApiResponse(200,
                         """{"status":"awaiting_confirmation","invocation_id":"inv-42"}"""))
+                request.path == "/api/v1/agent/runs/run-w/pending-confirmation" ->
+                    AppResult.Success(ApiResponse(200,
+                        """{"invocation_id":"inv-42","confirmation_id":"conf-42","status":"pending","bound_input_hash":"hash-42","token":"tok-42","requested_action_summary":"Do action"}"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
             }
         }
         val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
@@ -206,10 +213,13 @@ class BackendChatCompletionProviderLifecycleTest {
         ))
         val transport = LifecycleFakeTransport { request ->
             when {
-                request.path == "/api/v1/agent/runs/run-awaiting" ->
+                request.path == "/api/v1/agent/runs/run-awaiting" && request.method == "GET" ->
                     AppResult.Success(ApiResponse(200,
                         """{"status":"awaiting_confirmation","invocation_id":"inv-99"}"""))
-                else -> error("unexpected: ${request.path}")
+                request.path == "/api/v1/agent/runs/run-awaiting/pending-confirmation" ->
+                    AppResult.Success(ApiResponse(200,
+                        """{"invocation_id":"inv-99","confirmation_id":"conf-99","status":"pending","bound_input_hash":"hash-99","token":"tok-99","requested_action_summary":"Confirm op"}"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
             }
         }
         val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
@@ -413,17 +423,19 @@ class BackendChatCompletionProviderLifecycleTest {
     // ── Confirmation details are surfaced only when supplied ─────────────────
 
     @Test
-    fun `waiting outcome carries nested confirmation fields from the backend`() = runBlocking {
+    fun `waiting outcome carries confirmation fields from the pending-confirmation endpoint`() = runBlocking {
         val store = InMemoryAgentRunStore()
         val transport = LifecycleFakeTransport { request ->
             when {
                 request.method == "POST" ->
                     AppResult.Success(ApiResponse(202,
                         """{"run_id":"run-c","conversation_id":"conv-c","status":"queued"}"""))
-                else -> AppResult.Success(ApiResponse(200,
-                    """{"status":"awaiting_confirmation","pending_confirmation":{
-                        "invocation_id":"inv-1","confirmation_id":"conf-1",
-                        "bound_input_hash":"hash-1","token":"tok-1","summary":"Send the message"}}"""))
+                request.path == "/api/v1/agent/runs/run-c" && request.method == "GET" ->
+                    AppResult.Success(ApiResponse(200, """{"status":"awaiting_confirmation"}"""))
+                request.path == "/api/v1/agent/runs/run-c/pending-confirmation" ->
+                    AppResult.Success(ApiResponse(200,
+                        """{"invocation_id":"inv-1","confirmation_id":"conf-1","status":"pending","bound_input_hash":"hash-1","token":"tok-1","requested_action_summary":"Send the message"}"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
             }
         }
         val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
@@ -439,5 +451,110 @@ class BackendChatCompletionProviderLifecycleTest {
         assertEquals("hash-1", waiting.boundInputHash)
         assertEquals("tok-1", waiting.token)
         assertEquals("Send the message", waiting.summary)
+    }
+
+    // ── pending-confirmation endpoint: requested_action_summary ──────────────
+
+    @Test
+    fun `pending-confirmation endpoint is called for awaiting_confirmation and requested_action_summary is mapped`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-pc","conversation_id":"conv-pc","status":"queued"}"""))
+                request.path == "/api/v1/agent/runs/run-pc" && request.method == "GET" ->
+                    // Run snapshot: has status but NO confirmation details
+                    AppResult.Success(ApiResponse(200, """{"status":"awaiting_confirmation"}"""))
+                request.path == "/api/v1/agent/runs/run-pc/pending-confirmation" ->
+                    // Dedicated endpoint: rotated token + all required fields
+                    AppResult.Success(ApiResponse(200, """{
+                        "run_id":"run-pc",
+                        "invocation_id":"inv-pc",
+                        "confirmation_id":"conf-pc",
+                        "status":"pending",
+                        "bound_input_hash":"hash-pc",
+                        "token":"tok-rotated",
+                        "requested_action_summary":"Delete all files",
+                        "expires_at":"2099-01-01T00:00:00Z"
+                    }"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "action")),
+            conversationId = "conv-pc",
+            clientMessageId = "key-pc",
+        ))
+        assertTrue("expected WaitingForUser outcome", outcome is ChatCompletionOutcome.WaitingForUser)
+        val waiting = outcome as ChatCompletionOutcome.WaitingForUser
+        assertEquals("inv-pc", waiting.invocationId)
+        assertEquals("conf-pc", waiting.confirmationId)
+        assertEquals("hash-pc", waiting.boundInputHash)
+        assertEquals("tok-rotated", waiting.token)
+        assertEquals("Delete all files", waiting.summary)
+        // The dedicated pending-confirmation endpoint must have been called
+        val pcCalls = transport.requests.filter {
+            it.path.endsWith("/pending-confirmation") && it.method == "GET"
+        }
+        assertEquals("pending-confirmation endpoint called exactly once", 1, pcCalls.size)
+    }
+
+    @Test
+    fun `pending-confirmation endpoint is NOT called for awaiting_device`() = runBlocking {
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-dev","conversation_id":"conv-dev","status":"queued"}"""))
+                request.path == "/api/v1/agent/runs/run-dev" ->
+                    AppResult.Success(ApiResponse(200, """{"status":"awaiting_device"}"""))
+                request.path.endsWith("/pending-confirmation") ->
+                    // should NOT be called for awaiting_device
+                    error("pending-confirmation must not be called for awaiting_device")
+                else -> error("unexpected: ${request.method} ${request.path}")
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "device task")),
+            conversationId = "conv-dev",
+        ))
+        assertTrue("expected WaitingForUser", outcome is ChatCompletionOutcome.WaitingForUser)
+        val waiting = outcome as ChatCompletionOutcome.WaitingForUser
+        assertEquals("awaiting_device", waiting.status)
+        // No token for device waits (no confirmation round-trip)
+        assertNull(waiting.token)
+    }
+
+    @Test
+    fun `pending-confirmation fallback to snapshot when endpoint returns 404`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" ->
+                    AppResult.Success(ApiResponse(202,
+                        """{"run_id":"run-fb","conversation_id":"conv-fb","status":"queued"}"""))
+                request.path == "/api/v1/agent/runs/run-fb" && request.method == "GET" ->
+                    AppResult.Success(ApiResponse(200,
+                        """{"status":"awaiting_confirmation","invocation_id":"inv-fb"}"""))
+                request.path.endsWith("/pending-confirmation") ->
+                    // Backend returns 404 (no pending confirmation row)
+                    AppResult.Success(ApiResponse(404, """{"error":"not found"}"""))
+                else -> error("unexpected: ${request.method} ${request.path}")
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+        val outcome = provider.complete(ChatCompletionRequest(
+            messages = listOf(ChatProviderMessage(ChatRole.USER, "action")),
+            conversationId = "conv-fb",
+        ))
+        assertTrue("expected WaitingForUser even with 404 fallback", outcome is ChatCompletionOutcome.WaitingForUser)
+        val waiting = outcome as ChatCompletionOutcome.WaitingForUser
+        // Falls back to snapshot data
+        assertEquals("inv-fb", waiting.invocationId)
+        // No token (endpoint failed)
+        assertNull(waiting.token)
     }
 }
