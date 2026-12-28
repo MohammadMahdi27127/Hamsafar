@@ -352,4 +352,17 @@ class SmsIntelligenceTest {
         assertEquals("conditions_not_met", outcome.evaluations.single().skipReason)
         assertTrue(outcome.matches.isEmpty())
     }
+
+    @Test
+    fun codecAcceptsRuleRevisionGreaterThanOneButRejectsNonPositive() {
+        // The shared wire format uses `version` as a rule revision that the
+        // backend increments on each edit; revisions > 1 must round-trip so
+        // synced rule updates are not silently dropped.
+        val revision2 = spec().copy(version = 2)
+        val decoded = SmsRuleCodec.decode(SmsRuleCodec.encode(revision2))
+        assertEquals(2, decoded.version)
+        assertEquals(revision2, decoded)
+
+        assertTrue(runCatching { SmsRuleCodec.encode(spec().copy(version = 0)) }.isFailure)
+    }
 }

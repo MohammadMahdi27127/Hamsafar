@@ -148,6 +148,10 @@ fun SmsRuleDetailsScreen(
                             }
                             SmsRuleStatus.deleted.name -> Text("این قاعده حذف شده است.", style = MaterialTheme.typography.bodySmall)
                         }
+                        Text(
+                            "تغییرات قاعده بلافاصله با سرور همگام‌سازی می‌شود؛ در صورت نبود اتصال، در اولین فرصت تکمیل می‌گردد.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                     Spacer(Modifier.height(12.dp))
 

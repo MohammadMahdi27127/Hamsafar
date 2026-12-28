@@ -3,6 +3,7 @@ package app.hamsafar.android.core.database
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -128,6 +129,39 @@ class SmsMigrationTest {
     }
 
     @Test
+    fun importantMessagesViewExcludesDismissedScopesOwnerOrdersAndSurvivesRawPurge() {
+        val v10 = readSchema(File(locateSchemaDir(), "10.json"))
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
+            createFromSchema(db, v10)
+            db.exec("INSERT INTO sms_messages VALUES ('m1','u1','fp-1','Snap','body one',1,1,1,1,'processed',NULL,0,1)")
+            db.exec("INSERT INTO sms_messages VALUES ('m2','u1','fp-2','Bank','body two',1,1,1,1,'processed',NULL,0,1)")
+            // Visible, visible-with-higher-score, dismissed, and other-owner rows.
+            db.exec("INSERT INTO sms_analysis VALUES ('a1','u1','m1','delivery',0.80,0.5,'s','{\"expiryEpochMs\":1}','local',1,10,0,0)")
+            db.exec("INSERT INTO sms_analysis VALUES ('a2','u1','m2','banking_transaction',0.95,0.5,'s','{}','local',1,20,0,0)")
+            db.exec("INSERT INTO sms_analysis VALUES ('a3','u1','m3','delivery',0.99,0.5,'s','{}','local',1,30,0,1)")
+            db.exec("INSERT INTO sms_analysis VALUES ('a4','u2','m1','delivery',0.97,0.5,'s','{}','local',1,40,0,0)")
+
+            val rows = queryImportantMessages(db, "u1", 50)
+            // Dismissed (a3) and other-owner (a4) rows are excluded; ordered by score desc.
+            assertEquals(2, rows.size)
+            assertEquals("a2", rows[0].analysisId)
+            assertEquals("a1", rows[1].analysisId)
+            assertEquals("Snap", rows[1].sender)
+            assertEquals("body one", rows[1].body)
+            assertEquals(0, rows[1].isDismissed)
+
+            // Purging the raw body must not drop the sanitized analysis: the
+            // LEFT JOIN yields null content, which the UI renders as the
+            // "no longer available" placeholder instead of crashing.
+            db.exec("DELETE FROM sms_messages WHERE userId='u1'")
+            val afterPurge = queryImportantMessages(db, "u1", 50)
+            assertEquals(2, afterPurge.size)
+            assertNull(afterPurge[0].sender)
+            assertNull(afterPurge[0].body)
+        }
+    }
+
+    @Test
     fun claimSqlIsAtomicUnderConcurrencyAndRecoversOnlyStaleClaims() {
         val dbFile = File.createTempFile("sms-cas-", ".sqlite")
         dbFile.deleteOnExit()
@@ -179,6 +213,38 @@ class SmsMigrationTest {
             assertEquals(0, claim(db, "u2", "d1", "claimed", now = 2_000L, staleBefore = 1_500L))
         }
         dbFile.delete()
+    }
+
+    private data class ImportantRow(
+        val analysisId: String,
+        val sender: String?,
+        val body: String?,
+        val isDismissed: Int,
+    )
+
+    /**
+     * Executes the exact DAO SQL behind the Important Messages screen (the same
+     * constant the Flow/list queries use) against real SQLite, binding the named
+     * parameters positionally.
+     */
+    private fun queryImportantMessages(db: Connection, userId: String, limit: Int): List<ImportantRow> {
+        val sql = SMS_IMPORTANT_MESSAGES_SQL.replace(":userId", "?").replace(":limit", "?")
+        db.prepareStatement(sql).use { ps ->
+            ps.setString(1, userId)
+            ps.setInt(2, limit)
+            ps.executeQuery().use { rs ->
+                val rows = mutableListOf<ImportantRow>()
+                while (rs.next()) {
+                    rows += ImportantRow(
+                        analysisId = rs.getString("analysisId"),
+                        sender = rs.getString("sender"),
+                        body = rs.getString("body"),
+                        isDismissed = rs.getInt("isDismissed"),
+                    )
+                }
+                return rows
+            }
+        }
     }
 
     private fun claim(

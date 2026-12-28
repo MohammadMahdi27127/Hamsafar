@@ -1,5 +1,7 @@
 package app.hamsafar.android.feature.sms
 
+import kotlinx.coroutines.flow.Flow
+
 /**
  * Local-only persistence boundary for the SMS monitoring feature. All
  * implementations are device-local (Room). No implementation of this
@@ -99,6 +101,8 @@ interface SmsLocalStore {
 
     suspend fun upsertAnalysis(analysis: SmsAnalysisRecord, generation: Long): Boolean
     suspend fun importantMessages(limit: Int = 50): List<SmsImportantMessage>
+    /** Reactive variant of [importantMessages] for the Important Messages screen. */
+    fun importantMessagesFlow(limit: Int = 50): Flow<List<SmsImportantMessage>>
     suspend fun markAnalysisRead(analysisId: String, read: Boolean = true)
     suspend fun dismissAnalysis(analysisId: String)
     suspend fun importantCount(): Int

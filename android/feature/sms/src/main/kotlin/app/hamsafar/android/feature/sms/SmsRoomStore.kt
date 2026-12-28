@@ -5,6 +5,7 @@ import app.hamsafar.android.core.database.HamsafarDatabase
 import app.hamsafar.android.core.database.SmsDao
 import app.hamsafar.android.core.database.SmsFeedbackEntity
 import app.hamsafar.android.core.database.SmsAnalysisEntity
+import app.hamsafar.android.core.database.SmsImportantMessageRow
 import app.hamsafar.android.core.database.SmsMatchEntity
 import app.hamsafar.android.core.database.SmsMessageEntity
 import app.hamsafar.android.core.database.SmsNotificationDeliveryEntity
@@ -12,6 +13,8 @@ import app.hamsafar.android.core.database.SmsPendingProposalEntity
 import app.hamsafar.android.core.database.SmsRuleEntity
 import app.hamsafar.android.core.database.SmsRuleExecutionEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 /**
@@ -278,14 +281,11 @@ class SmsRoomStore(
     }
 
     override suspend fun importantMessages(limit: Int): List<SmsImportantMessage> = io {
-        dao.importantMessages(userId, limit).map { SmsImportantMessage(
-            analysisId = it.analysisId, recordId = it.recordId, sender = it.sender, body = it.body,
-            receivedAtEpochMs = it.receivedAtEpochMs, category = it.category,
-            importanceScore = it.importanceScore, confidence = it.confidence, summary = it.summary,
-            extractionJson = it.extractionJson, reason = it.reason, analyzedAtEpochMs = it.analyzedAtEpochMs,
-            isRead = it.isRead, isDismissed = it.isDismissed,
-        ) }
+        dao.importantMessages(userId, limit).map { it.toDomain() }
     }
+
+    override fun importantMessagesFlow(limit: Int): Flow<List<SmsImportantMessage>> =
+        dao.importantMessagesFlow(userId, limit).map { rows -> rows.map { it.toDomain() } }
 
     override suspend fun markAnalysisRead(analysisId: String, read: Boolean) = io { dao.setAnalysisRead(userId, analysisId, read) }
     override suspend fun dismissAnalysis(analysisId: String) = io { dao.dismissAnalysis(userId, analysisId) }
@@ -553,6 +553,23 @@ class SmsRoomStore(
         feedbackType = feedbackType,
         feedbackNote = feedbackNote,
         createdAtEpochMs = createdAtEpochMs,
+    )
+
+    private fun SmsImportantMessageRow.toDomain(): SmsImportantMessage = SmsImportantMessage(
+        analysisId = analysisId,
+        recordId = recordId,
+        sender = sender,
+        body = body,
+        receivedAtEpochMs = receivedAtEpochMs,
+        category = category,
+        importanceScore = importanceScore,
+        confidence = confidence,
+        summary = summary,
+        extractionJson = extractionJson,
+        reason = reason,
+        analyzedAtEpochMs = analyzedAtEpochMs,
+        isRead = isRead,
+        isDismissed = isDismissed,
     )
 
     companion object {

@@ -10,6 +10,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
 
 /**
  * Phase 8 (SMS Intelligence): SMS intelligence schema.
@@ -296,8 +297,12 @@ interface SmsDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun upsertAnalysis(analysis: SmsAnalysisEntity)
 
-    @Query("SELECT a.analysisId, a.recordId, m.sender, m.body, m.receivedAtEpochMs, a.category, a.importanceScore, a.confidence, a.summary, a.extractionJson, a.reason, a.analyzedAtEpochMs, a.isRead, a.isDismissed FROM sms_analysis a LEFT JOIN sms_messages m ON m.userId = a.userId AND m.id = a.recordId WHERE a.userId = :userId AND a.isDismissed = 0 ORDER BY a.importanceScore DESC, a.analyzedAtEpochMs DESC LIMIT :limit")
+    @Query(SMS_IMPORTANT_MESSAGES_SQL)
     fun importantMessages(userId: String, limit: Int): List<SmsImportantMessageRow>
+
+    /** Reactive variant of [importantMessages]; re-emits whenever the result set changes. */
+    @Query(SMS_IMPORTANT_MESSAGES_SQL)
+    fun importantMessagesFlow(userId: String, limit: Int): Flow<List<SmsImportantMessageRow>>
 
     @Query("UPDATE sms_analysis SET isRead = :read WHERE userId = :userId AND analysisId = :analysisId")
     fun setAnalysisRead(userId: String, analysisId: String, read: Boolean)
@@ -537,6 +542,22 @@ interface SmsDao {
     @Query("UPDATE OR IGNORE sms_feedback SET userId = :toUserId WHERE userId = :fromUserId")
     fun reassignFeedback(fromUserId: String, toUserId: String): Int
 }
+
+/**
+ * Active (non-dismissed) important-message view: joins the sanitized analysis
+ * row with its local raw message (when still retained) so the UI can show the
+ * message body. Dismissal only excludes the row here; it never deletes the
+ * underlying raw message. Kept as a single constant so the list query, its
+ * reactive Flow variant, and host-side tests all execute identical SQL.
+ */
+internal const val SMS_IMPORTANT_MESSAGES_SQL =
+    "SELECT a.analysisId, a.recordId, m.sender, m.body, m.receivedAtEpochMs, a.category, " +
+        "a.importanceScore, a.confidence, a.summary, a.extractionJson, a.reason, " +
+        "a.analyzedAtEpochMs, a.isRead, a.isDismissed " +
+        "FROM sms_analysis a LEFT JOIN sms_messages m " +
+        "ON m.userId = a.userId AND m.id = a.recordId " +
+        "WHERE a.userId = :userId AND a.isDismissed = 0 " +
+        "ORDER BY a.importanceScore DESC, a.analyzedAtEpochMs DESC LIMIT :limit"
 
 /**
  * Atomic CAS claim for notification delivery. A claim succeeds only from a

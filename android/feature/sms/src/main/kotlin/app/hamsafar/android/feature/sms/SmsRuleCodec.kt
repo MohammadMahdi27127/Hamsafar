@@ -15,7 +15,9 @@ import kotlinx.serialization.json.jsonObject
  *
  * Validation:
  *   - required fields (ruleId, name, senderCondition.value) are non-blank
- *   - version must equal 1
+ *   - version must be a positive integer (the shared wire format uses it as the
+ *     rule revision; the backend increments it on each edit, so revisions > 1
+ *     must round-trip instead of being rejected)
  *   - status must be a known SmsRuleStatus (lifecycle transitions enforced by SmsTools)
  *   - conditions/actions must contain no raw body fields (raw SMS never enters a rule spec)
  */
@@ -47,7 +49,7 @@ object SmsRuleCodec {
     fun validate(rule: SmsRuleSpec): SmsRuleSpec {
         if (rule.ruleId.isBlank()) throw InvalidSpecException("ruleId is required")
         if (rule.name.isBlank()) throw InvalidSpecException("name is required")
-        if (rule.version != CURRENT_VERSION) throw InvalidSpecException("unsupported version ${rule.version}")
+        if (rule.version < CURRENT_VERSION) throw InvalidSpecException("unsupported version ${rule.version}")
         if (rule.senderCondition.value.isBlank()) throw InvalidSpecException("senderCondition.value is required")
         rule.contentConditions.forEach { validateCondition(it) }
         rule.actions.forEach { validateAction(it) }

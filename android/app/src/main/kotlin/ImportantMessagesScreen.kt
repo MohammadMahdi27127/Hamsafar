@@ -4,6 +4,8 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,14 +26,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.MarkEmailRead
+import androidx.compose.material.icons.outlined.MarkEmailUnread
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,8 +58,9 @@ import app.hamsafar.android.core.designsystem.MessageAccentColors
 import app.hamsafar.android.core.designsystem.MessageTypeChip
 import app.hamsafar.android.feature.sms.SmsMonitoringController
 import app.hamsafar.android.feature.sms.SmsImportantMessage
-import kotlinx.coroutines.Dispatchers
-import androidx.compose.runtime.produceState
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 // ─── Model (mirrors important_messages table, Section 7) ─────────────────────
 
@@ -88,18 +95,43 @@ fun ImportantMessagesScreen(
     onDismiss: (ImportantMessage) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
-    val localSms by produceState<List<ImportantMessage>>(emptyList(), smsController) {
-        value = smsController?.let { controller ->
-            runCatching { controller.importantMessages(100).map { it.toImportantMessage() } }.getOrDefault(emptyList())
-        } ?: messages
+    val scope = rememberCoroutineScope()
+
+    // Reactive source of truth: observe Room through the controller Flow so new
+    // analysis results, read-state and dismissal changes appear immediately.
+    // Falls back to the static list when no controller is supplied.
+    val source = remember(smsController) {
+        smsController?.importantMessagesFlow(100)?.map { list -> list.map { it.toImportantMessage() } }
     }
-    val actualMessages = if (smsController != null) localSms else messages
+    val actualMessages by remember(source, messages) {
+        source ?: flowOf(messages)
+    }.collectAsState(initial = messages)
+
     var selectedFilter by remember { mutableStateOf<ImportantMessageType?>(null) }
-    var dismissed by remember { mutableStateOf(setOf<String>()) }
+    var unreadOnly by remember { mutableStateOf(false) }
 
     val visible = actualMessages
-        .filter { it.id !in dismissed }
+        .filter { !unreadOnly || !it.isRead }
         .filter { selectedFilter == null || it.type == selectedFilter }
+
+    // Read state and dismissal are persisted through the controller into Room;
+    // the reactive query above reflects the result (no separate UI-only state).
+    val markRead: (ImportantMessage) -> Unit = { message ->
+        if (!message.isRead) smsController?.let { c -> scope.launch { c.markImportantRead(message.id) } }
+    }
+    val toggleRead: (ImportantMessage) -> Unit = { message ->
+        smsController?.let { c ->
+            scope.launch {
+                if (message.isRead) c.markImportantUnread(message.id) else c.markImportantRead(message.id)
+            }
+        }
+    }
+    val dismiss: (ImportantMessage) -> Unit = { message ->
+        // Dismiss the analysis card only; the underlying raw SMS record is left
+        // to its own retention policy and is never deleted here.
+        smsController?.let { c -> scope.launch { c.dismissImportant(message.id) } }
+        onDismiss(message)
+    }
 
     val filters = listOf(
         MessageFilter("همه", null),
@@ -134,9 +166,11 @@ fun ImportantMessagesScreen(
                 }
             }
 
-            // Filter chips
+            // Filter chips (by type + unread-only). Horizontally scrollable so
+            // narrow screens never clip the filters.
             Row(
                 modifier = Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -148,6 +182,12 @@ fun ImportantMessagesScreen(
                         onClick = { selectedFilter = filter.type },
                     )
                 }
+                AppChip(
+                    text = "خوانده‌نشده",
+                    selected = unreadOnly,
+                    color = colors.accent2,
+                    onClick = { unreadOnly = !unreadOnly },
+                )
             }
 
             Spacer(Modifier.height(8.dp))
@@ -172,11 +212,10 @@ fun ImportantMessagesScreen(
                     items(visible, key = { it.id }) { message ->
                         ImportantMessageCard(
                             message = message,
+                            onOpen = { markRead(message) },
                             onConvertToTask = { onConvertToTask(message) },
-                            onDismiss = {
-                                dismissed = dismissed + message.id
-                                onDismiss(message)
-                            },
+                            onToggleRead = { toggleRead(message) },
+                            onDismiss = { dismiss(message) },
                         )
                     }
                 }
@@ -188,7 +227,9 @@ fun ImportantMessagesScreen(
 @Composable
 private fun ImportantMessageCard(
     message: ImportantMessage,
+    onOpen: () -> Unit,
     onConvertToTask: () -> Unit,
+    onToggleRead: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAppColors.current
@@ -204,7 +245,7 @@ private fun ImportantMessageCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
+                .clickable { if (!expanded) onOpen(); expanded = !expanded }
                 .animateContentSize(tween(220))
                 .padding(16.dp),
         ) {
@@ -219,7 +260,15 @@ private fun ImportantMessageCard(
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(message.sender, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(message.sender, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        if (!message.isRead) {
+                            Spacer(Modifier.width(6.dp))
+                            Box(
+                                Modifier.size(8.dp).clip(HamsafarShape.full).background(accent),
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(message.platform, color = colors.muted, fontSize = 11.sp)
                         Text("  •  ", color = colors.muted, fontSize = 11.sp)
@@ -277,7 +326,24 @@ private fun ImportantMessageCard(
                     Text("تبدیل به کار", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
 
-                // Dismiss
+                // Toggle read / unread (persisted)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(HamsafarShape.full)
+                        .background(colors.card)
+                        .clickable(onClick = onToggleRead),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (message.isRead) Icons.Outlined.MarkEmailUnread else Icons.Outlined.MarkEmailRead,
+                        contentDescription = if (message.isRead) "خوانده‌نشده" else "خوانده‌شده",
+                        tint = colors.muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                // Dismiss the analysis card (not a raw-message delete)
                 Box(
                     modifier = Modifier
                         .size(40.dp)
@@ -286,7 +352,7 @@ private fun ImportantMessageCard(
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Outlined.Delete, contentDescription = "حذف پیام", tint = colors.muted, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Outlined.Close, contentDescription = "نادیده گرفتن پیام", tint = colors.muted, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -341,10 +407,19 @@ private fun SmsImportantMessage.toImportantMessage(): ImportantMessage {
         "delivery" -> ImportantMessageType.REQUEST
         else -> ImportantMessageType.URGENT
     }
+    // Expiry is read from the sanitized extraction JSON; never render the raw
+    // JSON blob in the UI.
+    val deadline = Regex("\"expiryEpochMs\"\\s*:\\s*(\\d+)")
+        .find(extractionJson)?.groupValues?.get(1)?.toLongOrNull()
+        ?.let { java.text.DateFormat.getDateInstance().format(java.util.Date(it)) }
     return ImportantMessage(
-        id = analysisId, platform = "SMS", sender = sender?.ifBlank { "??????? ??????" } ?: "??????? ??????",
+        id = analysisId,
+        platform = "SMS",
+        sender = sender?.takeIf { it.isNotBlank() } ?: "فرستنده ناشناس",
         receivedAt = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(receivedAtEpochMs)),
-        type = type, text = body ?: "??? ???? ?? ?? ????? ??????? ??? ??? ???.",
-        deadline = extractionJson.takeIf { it.contains("expiryEpochMs") }, isRead = isRead,
+        type = type,
+        text = body?.takeIf { it.isNotBlank() } ?: "متن اصلی پس از پایان دورهٔ نگهداری در دسترس نیست.",
+        deadline = deadline,
+        isRead = isRead,
     )
 }

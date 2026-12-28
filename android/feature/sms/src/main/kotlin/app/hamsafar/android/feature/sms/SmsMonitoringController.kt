@@ -2,6 +2,7 @@ package app.hamsafar.android.feature.sms
 
 import android.content.Context
 import java.util.UUID
+import kotlinx.coroutines.flow.Flow
 
 /**
  * Local orchestration behind the SMS UI. It is deliberately thin: it reads
@@ -35,8 +36,12 @@ class SmsMonitoringController(
 
     suspend fun recentMatches(limit: Int = 50): List<SmsMatchRecord> = store.recentMatches(limit)
     suspend fun importantMessages(limit: Int = 50): List<SmsImportantMessage> = store.importantMessages(limit)
+    /** Reactive important-message stream; the UI collects it lifecycle-safely. */
+    fun importantMessagesFlow(limit: Int = 50): Flow<List<SmsImportantMessage>> =
+        store.importantMessagesFlow(limit)
     suspend fun importantCount(): Int = store.importantCount()
     suspend fun markImportantRead(id: String) = store.markAnalysisRead(id)
+    suspend fun markImportantUnread(id: String) = store.markAnalysisRead(id, false)
     suspend fun dismissImportant(id: String) = store.dismissAnalysis(id)
 
     suspend fun matchesForRule(ruleId: String, limit: Int = 50): List<SmsMatchRecord> =
@@ -146,7 +151,24 @@ class SmsMonitoringController(
                 specJson = reencodeSpec(updated.specJson, rule.ruleId, target) ?: updated.specJson,
             ),
         )
+        // A rule lifecycle change (approve / activate / pause / resume / delete)
+        // is the moment backend-issued rule changes must reach the device. Pull
+        // immediately through the existing recovery worker rather than waiting
+        // for the next periodic recovery. Offline is safe: the worker retries,
+        // so the change stays eventually consistent instead of being dropped.
+        requestRuleSync()
         return true
+    }
+
+    /**
+     * Best-effort, prompt SMS-rule synchronization using the existing recovery
+     * mechanism (no new worker/queue). Runs only when a [Context] is available;
+     * a transient failure leaves the approved rule intact on the backend and is
+     * retried by the worker's backoff.
+     */
+    private fun requestRuleSync() {
+        val ctx = context ?: return
+        SmsScheduler.enqueueRecovery(ctx, dependencies.currentOwnerKey())
     }
 
     /** Keep the embedded spec status consistent with the row status when parseable. */
