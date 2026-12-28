@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import app.hamsafar.android.core.database.HamsafarDatabase
 import app.hamsafar.android.core.database.SmsDao
 import app.hamsafar.android.core.database.SmsFeedbackEntity
+import app.hamsafar.android.core.database.SmsAnalysisEntity
 import app.hamsafar.android.core.database.SmsMatchEntity
 import app.hamsafar.android.core.database.SmsMessageEntity
 import app.hamsafar.android.core.database.SmsNotificationDeliveryEntity
@@ -116,6 +117,7 @@ class SmsRoomStore(
             dao.bumpPurgeGeneration(fromOwnerKey, System.currentTimeMillis())
             var moved = 0
             moved += dao.reassignMessages(fromOwnerKey, userId)
+            moved += dao.reassignAnalysis(fromOwnerKey, userId)
             moved += dao.reassignRules(fromOwnerKey, userId)
             moved += dao.reassignExecutions(fromOwnerKey, userId)
             moved += dao.reassignMatches(fromOwnerKey, userId)
@@ -261,6 +263,33 @@ class SmsRoomStore(
     override suspend fun recentMatches(limit: Int): List<SmsMatchRecord> = io {
         dao.recentMatches(userId, limit).map { it.toDomain() }
     }
+
+    override suspend fun upsertAnalysis(analysis: SmsAnalysisRecord, generation: Long): Boolean = io {
+        if (dao.currentGeneration(userId) != generation) return@io false
+        dao.upsertAnalysis(SmsAnalysisEntity(
+            analysisId = analysis.analysisId, userId = userId, recordId = analysis.recordId,
+            category = analysis.category, importanceScore = analysis.importanceScore,
+            confidence = analysis.confidence, summary = analysis.summary,
+            extractionJson = analysis.extractionJson, reason = analysis.reason,
+            analysisVersion = analysis.analysisVersion, analyzedAtEpochMs = analysis.analyzedAtEpochMs,
+            isRead = analysis.isRead, isDismissed = analysis.isDismissed,
+        ))
+        true
+    }
+
+    override suspend fun importantMessages(limit: Int): List<SmsImportantMessage> = io {
+        dao.importantMessages(userId, limit).map { SmsImportantMessage(
+            analysisId = it.analysisId, recordId = it.recordId, sender = it.sender, body = it.body,
+            receivedAtEpochMs = it.receivedAtEpochMs, category = it.category,
+            importanceScore = it.importanceScore, confidence = it.confidence, summary = it.summary,
+            extractionJson = it.extractionJson, reason = it.reason, analyzedAtEpochMs = it.analyzedAtEpochMs,
+            isRead = it.isRead, isDismissed = it.isDismissed,
+        ) }
+    }
+
+    override suspend fun markAnalysisRead(analysisId: String, read: Boolean) = io { dao.setAnalysisRead(userId, analysisId, read) }
+    override suspend fun dismissAnalysis(analysisId: String) = io { dao.dismissAnalysis(userId, analysisId) }
+    override suspend fun importantCount(): Int = io { dao.countImportantMessages(userId, SmsLocalIntelligence.IMPORTANT_THRESHOLD) }
 
     override suspend fun updateMatchFeedback(matchId: String, useful: Boolean?, feedbackNote: String?) = io {
         dao.updateMatchFeedback(userId, matchId, useful, feedbackNote)
@@ -432,6 +461,7 @@ class SmsRoomStore(
         dao.bumpPurgeGeneration(userId, now)
         var count = 0
         count += dao.deleteAllMessages(userId)
+        count += dao.deleteAllAnalysisRows(userId)
         count += dao.deleteAllRules(userId)
         count += dao.deleteAllMatches(userId)
         count += dao.deleteAllProposals(userId)

@@ -257,8 +257,9 @@ interface SyncOutboxDao {
             SmsPendingProposalEntity::class,
             SmsFeedbackEntity::class,
             SmsAccountStateEntity::class,
+            SmsAnalysisEntity::class,
         ],
-        version = 9,
+        version = 10,
         exportSchema = true,
     )
 abstract class HamsafarDatabase : RoomDatabase() {

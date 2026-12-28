@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import app.hamsafar.android.core.database.HamsafarDatabase
+import app.hamsafar.android.core.network.HamsafarApiTransport
 import java.util.concurrent.TimeUnit
 
 /**
@@ -23,6 +26,7 @@ class SmsDependencies(
     val database: HamsafarDatabase,
     private val ownerKeyProvider: () -> String,
     val clockMs: () -> Long = { System.currentTimeMillis() },
+    val remoteTransport: HamsafarApiTransport? = null,
 ) {
     /** Convenience constructor for tests/local wiring with a fixed owner. */
     constructor(
@@ -149,6 +153,16 @@ object SmsScheduler {
             )
     }
 
+    /** Periodic local maintenance: recovery plus raw-body retention purge. */
+    fun enqueuePeriodicRecovery(context: Context, ownerKey: String) {
+        val input = Data.Builder().putString(KEY_OWNER_KEY, ownerKey).build()
+        val request = PeriodicWorkRequestBuilder<SmsRecoveryWorker>(7, TimeUnit.DAYS)
+            .setInputData(input).addTag(TAG_RECOVERY).addTag(SmsIdentity.ownerTag(ownerKey)).build()
+        WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+            "sms-periodic-recovery-${SmsIdentity.ownerTag(ownerKey)}", ExistingPeriodicWorkPolicy.KEEP, request,
+        )
+    }
+
     /** Enqueues the recovery coordinator to run once for [ownerKey]. */
     fun enqueueRecovery(context: Context, ownerKey: String) {
         val input = Data.Builder()
@@ -172,5 +186,16 @@ object SmsScheduler {
     fun cancelOwnerWork(context: Context, ownerKey: String) {
         WorkManager.getInstance(context.applicationContext)
             .cancelAllWorkByTag(SmsIdentity.ownerTag(ownerKey))
+    }
+}
+
+
+/** Explicit opt-in state, scoped by the same owner key used by Room/work. */
+object SmsMonitoringPreferences {
+    private const val PREFS = "sms_monitoring"
+    fun isEnabled(context: Context, ownerKey: String): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("enabled:$ownerKey", false)
+    fun setEnabled(context: Context, ownerKey: String, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("enabled:$ownerKey", enabled).apply()
     }
 }

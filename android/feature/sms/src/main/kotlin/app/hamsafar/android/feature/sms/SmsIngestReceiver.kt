@@ -37,6 +37,8 @@ class SmsIngestReceiver : BroadcastReceiver() {
         if (messages.isEmpty()) return
         val dependencies = SmsRuntime.dependencies ?: return
         val ownerKey = dependencies.currentOwnerKey()
+        if (!SmsPermissions.hasMonitoringPermission(context) ||
+            !SmsMonitoringPreferences.isEnabled(context, ownerKey)) return
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
@@ -48,6 +50,18 @@ class SmsIngestReceiver : BroadcastReceiver() {
                 val body = messages.joinToString("") { it.messageBody ?: "" }
                 val receivedAt = messages.firstOrNull()?.timestampMillis ?: System.currentTimeMillis()
                 val sensitive = SmsSensitiveFilter.isSensitiveAuto(body)
+                val spamDecision = SmsSpamFilter.classify(body, sender)
+                if (spamDecision == SmsSpamFilter.Decision.HighConfidenceSpam) {
+                    val skipId = UUID.randomUUID().toString()
+                    if (dependencies.currentOwnerKey() != ownerKey) return@launch
+                    store.insertIngestRecord(SmsIngestRecord(
+                        id = skipId, fingerprint = skipId, senderAddress = "", body = "",
+                        receivedAtEpochMs = receivedAt, partsTotal = messages.size, partsReceived = messages.size,
+                        processingStatus = SmsRoomStore.STATUS_SKIPPED, skipReason = "spam_high_confidence",
+                        attemptCount = 0, updatedAtEpochMs = System.currentTimeMillis(),
+                    ))
+                    return@launch
+                }
 
                 if (sensitive) {
                     // Sensitive/OTP messages never enter raw-body storage. Keep

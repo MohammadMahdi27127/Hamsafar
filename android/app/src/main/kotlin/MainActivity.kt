@@ -689,6 +689,7 @@ private fun HamsafarAppHost(
                     )
                     AppRoutes.SCANNER  -> ScannerRouteHost(container, onBack = { navigator.goHome() })
                     AppRoutes.MESSAGES -> ImportantMessagesScreen(
+                        smsController = container.smsController,
                         onBack = { navigator.goHome() },
                         onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
                     )

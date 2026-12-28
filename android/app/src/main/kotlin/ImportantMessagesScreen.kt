@@ -50,6 +50,10 @@ import app.hamsafar.android.core.designsystem.IconTile
 import app.hamsafar.android.core.designsystem.LocalAppColors
 import app.hamsafar.android.core.designsystem.MessageAccentColors
 import app.hamsafar.android.core.designsystem.MessageTypeChip
+import app.hamsafar.android.feature.sms.SmsMonitoringController
+import app.hamsafar.android.feature.sms.SmsImportantMessage
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.runtime.produceState
 
 // ─── Model (mirrors important_messages table, Section 7) ─────────────────────
 
@@ -78,15 +82,22 @@ private data class MessageFilter(val label: String, val type: ImportantMessageTy
 @Composable
 fun ImportantMessagesScreen(
     messages: List<ImportantMessage> = emptyList(),
+    smsController: SmsMonitoringController? = null,
     onBack: () -> Unit = {},
     onConvertToTask: (ImportantMessage) -> Unit = {},
     onDismiss: (ImportantMessage) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
+    val localSms by produceState<List<ImportantMessage>>(emptyList(), smsController) {
+        value = smsController?.let { controller ->
+            runCatching { controller.importantMessages(100).map { it.toImportantMessage() } }.getOrDefault(emptyList())
+        } ?: messages
+    }
+    val actualMessages = if (smsController != null) localSms else messages
     var selectedFilter by remember { mutableStateOf<ImportantMessageType?>(null) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
 
-    val visible = messages
+    val visible = actualMessages
         .filter { it.id !in dismissed }
         .filter { selectedFilter == null || it.type == selectedFilter }
 
@@ -320,4 +331,20 @@ internal fun toPersianDigits(input: String): String {
         )
     }
     return sb.toString()
+}
+
+
+private fun SmsImportantMessage.toImportantMessage(): ImportantMessage {
+    val type = when (category) {
+        "deadline", "appointment" -> ImportantMessageType.COMMITMENT
+        "payment", "banking_transaction" -> ImportantMessageType.DECISION
+        "delivery" -> ImportantMessageType.REQUEST
+        else -> ImportantMessageType.URGENT
+    }
+    return ImportantMessage(
+        id = analysisId, platform = "SMS", sender = sender?.ifBlank { "??????? ??????" } ?: "??????? ??????",
+        receivedAt = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(receivedAtEpochMs)),
+        type = type, text = body ?: "??? ???? ?? ?? ????? ??????? ??? ??? ???.",
+        deadline = extractionJson.takeIf { it.contains("expiryEpochMs") }, isRead = isRead,
+    )
 }

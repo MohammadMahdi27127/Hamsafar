@@ -66,7 +66,7 @@ class SmsRuleEngine(
             val matchedConditions = mutableListOf<String>()
             var allMatch = true
             for (condition in spec.contentConditions) {
-                val conditionMatches = conditionMatches(condition, record.body, extraction, now)
+                val conditionMatches = conditionMatches(condition, record.body, extraction, now, record.receivedAtEpochMs)
                 if (conditionMatches) {
                     matchedConditions += conditionLabel(condition)
                 } else {
@@ -143,6 +143,7 @@ class SmsRuleEngine(
         body: String,
         extraction: SmsExtraction,
         nowEpochMs: Long,
+        recordReceiptEpochMs: Long,
     ): Boolean = when (condition) {
         is SmsContentCondition.Keyword ->
             condition.value.isNotBlank() && body.contains(condition.value, ignoreCase = true)
@@ -155,7 +156,8 @@ class SmsRuleEngine(
         is SmsContentCondition.ExpirationWindow -> {
             val expiry = extraction.expiryEpochMs
             if (expiry != null) {
-                val remaining = expiry - (if (condition.fromReceipt) nowEpochMs else nowEpochMs)
+                val reference = if (condition.fromReceipt) recordReceiptEpochMs else nowEpochMs
+                val remaining = expiry - reference
                 remaining in 0..(condition.days.toLong() * 24L * 60L * 60L * 1000L)
             } else {
                 extraction.dateMentions.any { it in nowEpochMs..(nowEpochMs + condition.days.toLong() * 24L * 60L * 60L * 1000L) }

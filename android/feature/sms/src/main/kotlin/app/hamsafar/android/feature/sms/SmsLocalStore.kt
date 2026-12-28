@@ -97,6 +97,12 @@ interface SmsLocalStore {
 
     suspend fun recentMatches(limit: Int): List<SmsMatchRecord>
 
+    suspend fun upsertAnalysis(analysis: SmsAnalysisRecord, generation: Long): Boolean
+    suspend fun importantMessages(limit: Int = 50): List<SmsImportantMessage>
+    suspend fun markAnalysisRead(analysisId: String, read: Boolean = true)
+    suspend fun dismissAnalysis(analysisId: String)
+    suspend fun importantCount(): Int
+
     /** Update user feedback on a match (learning-memory input). */
     suspend fun updateMatchFeedback(matchId: String, useful: Boolean?, feedbackNote: String?)
 
@@ -257,4 +263,19 @@ data class SmsFeedbackRecord(
     val feedbackType: String, // useful | not_relevant | wrong_sender | wrong_classification | threshold_correction
     val feedbackNote: String?,
     val createdAtEpochMs: Long
+)
+
+
+data class SmsAnalysisRecord(
+    val analysisId: String, val recordId: String, val category: String,
+    val importanceScore: Float, val confidence: Float, val summary: String,
+    val extractionJson: String, val reason: String, val analysisVersion: Int,
+    val analyzedAtEpochMs: Long, val isRead: Boolean = false, val isDismissed: Boolean = false,
+)
+
+data class SmsImportantMessage(
+    val analysisId: String, val recordId: String, val sender: String?, val body: String?,
+    val receivedAtEpochMs: Long, val category: String, val importanceScore: Float,
+    val confidence: Float, val summary: String, val extractionJson: String, val reason: String,
+    val analyzedAtEpochMs: Long, val isRead: Boolean, val isDismissed: Boolean,
 )

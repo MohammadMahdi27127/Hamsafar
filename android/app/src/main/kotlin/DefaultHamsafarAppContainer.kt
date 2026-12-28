@@ -12,6 +12,7 @@ import app.hamsafar.android.core.database.MIGRATION_5_6_BOOKMARKED_CONVERSATIONS
 import app.hamsafar.android.core.database.MIGRATION_6_7_CALENDAR_EVENTS
 import app.hamsafar.android.core.database.MIGRATION_7_8_SMS
 import app.hamsafar.android.core.database.MIGRATION_8_9_SMS
+import app.hamsafar.android.core.database.MIGRATION_9_10_SMS
 import app.hamsafar.android.core.model.DeviceId
 import app.hamsafar.android.core.network.AuthenticatedApiTransport
 import app.hamsafar.android.core.network.BackendChatCompletionProvider
@@ -123,6 +124,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             .addMigrations(MIGRATION_6_7_CALENDAR_EVENTS)
             .addMigrations(MIGRATION_7_8_SMS)
             .addMigrations(MIGRATION_8_9_SMS)
+            .addMigrations(MIGRATION_9_10_SMS)
             .build()
     }
 
@@ -248,6 +250,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             sessionManager?.currentAccountOwnerKey ?: SmsDependencies.PREAUTH_OWNER_KEY
         },
         clockMs = { clock.nowEpochMs() },
+        remoteTransport = apiTransport,
     )
 
     /** Local orchestration behind the SMS monitoring UI. */

@@ -40,6 +40,10 @@ class HamsafarApplication : Application(), Configuration.Provider {
             this,
             container.smsDependencies.currentOwnerKey(),
         )
+        app.hamsafar.android.feature.sms.SmsScheduler.enqueuePeriodicRecovery(
+            this,
+            container.smsDependencies.currentOwnerKey(),
+        )
 
         val sessionManager = container.sessionManager
         if (sessionManager != null) {

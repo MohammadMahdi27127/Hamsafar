@@ -18,6 +18,15 @@ class SmsMonitoringController(
 ) {
     private val store: SmsLocalStore get() = dependencies.store()
 
+    fun isMonitoringEnabled(): Boolean = context?.let { SmsMonitoringPreferences.isEnabled(it, dependencies.currentOwnerKey()) } ?: false
+
+    fun setMonitoringEnabled(enabled: Boolean) {
+        context?.let {
+            SmsMonitoringPreferences.setEnabled(it, dependencies.currentOwnerKey(), enabled)
+            if (enabled) scheduleRecovery() else SmsScheduler.cancelOwnerWork(it, dependencies.currentOwnerKey())
+        }
+    }
+
     /** Rules for the management screen (newest first), optionally filtered. */
     suspend fun rules(status: SmsRuleStatus? = null): List<SmsRuleRecord> =
         store.allRules()
@@ -25,6 +34,10 @@ class SmsMonitoringController(
             .sortedByDescending { it.updatedAtEpochMs }
 
     suspend fun recentMatches(limit: Int = 50): List<SmsMatchRecord> = store.recentMatches(limit)
+    suspend fun importantMessages(limit: Int = 50): List<SmsImportantMessage> = store.importantMessages(limit)
+    suspend fun importantCount(): Int = store.importantCount()
+    suspend fun markImportantRead(id: String) = store.markAnalysisRead(id)
+    suspend fun dismissImportant(id: String) = store.dismissAnalysis(id)
 
     suspend fun matchesForRule(ruleId: String, limit: Int = 50): List<SmsMatchRecord> =
         store.matchesForRule(ruleId, limit)

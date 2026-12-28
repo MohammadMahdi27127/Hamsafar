@@ -63,6 +63,35 @@ data class SmsMessageEntity(
     val updatedAtEpochMs: Long
 )
 
+
+/** Sanitized local intelligence result. Raw body is never copied here. */
+@Entity(
+    tableName = "sms_analysis",
+    indices = [Index(value = ["userId", "importanceScore"]), Index(value = ["userId", "recordId"], unique = true)]
+)
+data class SmsAnalysisEntity(
+    @PrimaryKey val analysisId: String,
+    val userId: String,
+    val recordId: String,
+    val category: String,
+    val importanceScore: Float,
+    val confidence: Float,
+    val summary: String,
+    val extractionJson: String,
+    val reason: String,
+    val analysisVersion: Int,
+    val analyzedAtEpochMs: Long,
+    val isRead: Boolean,
+    val isDismissed: Boolean,
+)
+
+data class SmsImportantMessageRow(
+    val analysisId: String, val recordId: String, val sender: String?, val body: String?,
+    val receivedAtEpochMs: Long, val category: String, val importanceScore: Float,
+    val confidence: Float, val summary: String, val extractionJson: String, val reason: String,
+    val analyzedAtEpochMs: Long, val isRead: Boolean, val isDismissed: Boolean,
+)
+
 /** Persisted monitoring rule definition. Versioned spec JSON for forward compat. */
 @Entity(
     tableName = "sms_rules",
@@ -258,8 +287,29 @@ interface SmsDao {
     @Query("DELETE FROM sms_messages WHERE userId = :userId")
     fun deleteAllMessages(userId: String): Int
 
+    @Query("DELETE FROM sms_analysis WHERE userId = :userId")
+    fun deleteAllAnalysisRows(userId: String): Int
+
     @Query("SELECT COUNT(*) FROM sms_messages WHERE userId = :userId")
     fun countMessages(userId: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun upsertAnalysis(analysis: SmsAnalysisEntity)
+
+    @Query("SELECT a.analysisId, a.recordId, m.sender, m.body, m.receivedAtEpochMs, a.category, a.importanceScore, a.confidence, a.summary, a.extractionJson, a.reason, a.analyzedAtEpochMs, a.isRead, a.isDismissed FROM sms_analysis a LEFT JOIN sms_messages m ON m.userId = a.userId AND m.id = a.recordId WHERE a.userId = :userId AND a.isDismissed = 0 ORDER BY a.importanceScore DESC, a.analyzedAtEpochMs DESC LIMIT :limit")
+    fun importantMessages(userId: String, limit: Int): List<SmsImportantMessageRow>
+
+    @Query("UPDATE sms_analysis SET isRead = :read WHERE userId = :userId AND analysisId = :analysisId")
+    fun setAnalysisRead(userId: String, analysisId: String, read: Boolean)
+
+    @Query("UPDATE sms_analysis SET isDismissed = 1 WHERE userId = :userId AND analysisId = :analysisId")
+    fun dismissAnalysis(userId: String, analysisId: String)
+
+    @Query("DELETE FROM sms_analysis WHERE userId = :userId")
+    fun deleteAllAnalysis(userId: String): Int
+
+    @Query("SELECT COUNT(*) FROM sms_analysis WHERE userId = :userId AND isDismissed = 0 AND importanceScore >= :minimum")
+    fun countImportantMessages(userId: String, minimum: Float): Int
 
     // -- rules --------------------------------------------------------------
 
@@ -466,6 +516,9 @@ interface SmsDao {
     @Query("UPDATE OR IGNORE sms_messages SET userId = :toUserId WHERE userId = :fromUserId")
     fun reassignMessages(fromUserId: String, toUserId: String): Int
 
+    @Query("UPDATE OR IGNORE sms_analysis SET userId = :toUserId WHERE userId = :fromUserId")
+    fun reassignAnalysis(fromUserId: String, toUserId: String): Int
+
     @Query("UPDATE OR IGNORE sms_rules SET userId = :toUserId WHERE userId = :fromUserId")
     fun reassignRules(fromUserId: String, toUserId: String): Int
 
@@ -632,4 +685,16 @@ val MIGRATION_8_9_SMS: Migration = object : Migration(8, 9) {
     override fun migrate(db: SupportSQLiteDatabase) {
         SMS_MIGRATION_8_9_SQL.forEach(db::execSQL)
     }
+}
+
+
+/** v9 -> v10: sanitized general SMS intelligence results. */
+internal val SMS_MIGRATION_9_10_SQL: List<String> = listOf(
+    "CREATE TABLE IF NOT EXISTS `sms_analysis` (`analysisId` TEXT NOT NULL, `userId` TEXT NOT NULL, `recordId` TEXT NOT NULL, `category` TEXT NOT NULL, `importanceScore` REAL NOT NULL, `confidence` REAL NOT NULL, `summary` TEXT NOT NULL, `extractionJson` TEXT NOT NULL, `reason` TEXT NOT NULL, `analysisVersion` INTEGER NOT NULL, `analyzedAtEpochMs` INTEGER NOT NULL, `isRead` INTEGER NOT NULL, `isDismissed` INTEGER NOT NULL, PRIMARY KEY(`analysisId`))",
+    "CREATE INDEX IF NOT EXISTS `index_sms_analysis_userId_importanceScore` ON `sms_analysis` (`userId`, `importanceScore`)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sms_analysis_userId_recordId` ON `sms_analysis` (`userId`, `recordId`)"
+)
+
+val MIGRATION_9_10_SMS: Migration = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) { SMS_MIGRATION_9_10_SQL.forEach(db::execSQL) }
 }

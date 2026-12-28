@@ -1,4 +1,4 @@
-﻿package app.hamsafar.android.feature.sms
+package app.hamsafar.android.feature.sms
 
 import java.security.MessageDigest
 
@@ -17,6 +17,8 @@ object SmsIdentity {
     private const val DELIVERY_NAMESPACE = "hamsafar.sms.delivery.v1"
     private const val SENSITIVE_NAMESPACE = "hamsafar.sms.sensitive.v1"
     private const val OWNER_TAG_NAMESPACE = "hamsafar.sms.owner-tag.v1"
+
+    fun analysisId(recordId: String): String = digest("hamsafar.sms.analysis.v1", recordId)
 
     fun matchId(ownerKey: String, recordId: String, ruleId: String): String =
         digest(MATCH_NAMESPACE, ownerKey, recordId, ruleId)

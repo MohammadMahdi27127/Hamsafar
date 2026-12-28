@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.SmsFailed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -104,6 +105,8 @@ fun SmsDashboardScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    var monitoringEnabled by remember { mutableStateOf(controller.isMonitoringEnabled()) }
+
     val state by produceState<SmsDashboardState>(SmsDashboardState.Loading, refreshKey, smsGranted) {
         value = if (!smsGranted) {
             SmsDashboardState.PermissionRequired
@@ -157,6 +160,8 @@ fun SmsDashboardScreen(
                     proposals = s.proposals,
                     notificationsGranted = notificationsGranted,
                     calendarConnected = calendarConnected,
+                    monitoringEnabled = monitoringEnabled,
+                    onMonitoringChanged = { monitoringEnabled = it; controller.setMonitoringEnabled(it) },
                     onOpenRule = onOpenRule,
                     onOpenChat = onOpenChat,
                     onRefresh = { refreshKey++ },
@@ -215,6 +220,8 @@ private fun Content(
     proposals: List<SmsPendingProposalRecord>,
     notificationsGranted: Boolean,
     calendarConnected: Boolean?,
+    monitoringEnabled: Boolean,
+    onMonitoringChanged: (Boolean) -> Unit,
     onOpenRule: (String) -> Unit,
     onOpenChat: () -> Unit,
     onRefresh: () -> Unit,

@@ -53,6 +53,10 @@ class SmsProcessingWorker(
 
     private suspend fun process(recordId: String, store: SmsLocalStore, ownerKey: String) {
         if (!isOwnerActive(ownerKey)) return
+        if (!SmsPermissions.hasMonitoringPermission(applicationContext)) {
+            store.markSkipped(recordId, "permission_revoked")
+            return
+        }
         val generation = store.currentGeneration()
         val startedAt = dependencies.clockMs()
         val record = store.recordById(recordId) ?: return
@@ -68,15 +72,34 @@ class SmsProcessingWorker(
             return
         }
 
-        // 2. Active monitoring rules.
-        val rules = store.activeRules()
-        if (rules.isEmpty()) {
-            store.markProcessed(recordId, dependencies.clockMs())
-            return
+        // 2. General local intelligence always runs, independently of rules.
+        val extraction = SmsExtractor.extract(record.body)
+        val analysis = SmsLocalIntelligence.analyze(record, extraction)
+        if (analysis.importanceScore >= SmsLocalIntelligence.IMPORTANT_THRESHOLD) {
+            store.upsertAnalysis(analysis, generation)
+            val generalMatch = SmsMatchRecord(
+                matchId = analysis.analysisId, ruleId = GENERAL_RULE_ID, recordId = record.id,
+                senderLabel = SmsSenderResolver.masked(record.senderAddress),
+                matchedAtEpochMs = analysis.analyzedAtEpochMs, extractionJson = analysis.extractionJson,
+                confidenceScore = analysis.confidence, confidenceBucket = extraction.bucket.name,
+                feedbackUseful = null, feedbackNote = null,
+            )
+            store.insertMatchFenced(generalMatch, generation)
+            if (store.notificationByMatchId(generalMatch.matchId) == null) {
+                store.insertNotificationDeliveryFenced(
+                    SmsNotificationDeliveryRecord(
+                        id = SmsIdentity.notificationDeliveryId(ownerKey, generalMatch.matchId),
+                        matchId = generalMatch.matchId, notificationId = 0,
+                        channelId = SmsNotifier.CHANNEL_IMPORTANT, status = SmsRoomStore.NOTIFY_PENDING,
+                        postedAtEpochMs = analysis.analyzedAtEpochMs, updatedAtEpochMs = analysis.analyzedAtEpochMs,
+                    ), generation,
+                )
+            }
+            SmsScheduler.enqueueNotificationDelivery(applicationContext, generalMatch.matchId, ownerKey)
         }
 
-        // 3. Deterministic local extraction + evaluation.
-        val extraction = SmsExtractor.extract(record.body)
+        // 3. Deterministic local extraction + user-rule evaluation.
+        val rules = store.activeRules()
         val engine = SmsRuleEngine(dependencies.clockMs)
         val outcome = engine.evaluateAll(record, rules, extraction, ownerKey)
         val now = dependencies.clockMs()
@@ -195,5 +218,6 @@ class SmsProcessingWorker(
     private companion object {
         const val TAG = "SmsProcessingWorker"
         const val MAX_ATTEMPTS = 3
+        const val GENERAL_RULE_ID = "__general_sms_importance__"
     }
 }

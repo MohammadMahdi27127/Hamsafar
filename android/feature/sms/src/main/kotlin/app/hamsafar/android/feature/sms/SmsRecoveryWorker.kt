@@ -22,6 +22,7 @@ class SmsRecoveryWorker(
         val ownerKey = inputOwner ?: currentOwner
         return try {
             if (dependencies.currentOwnerKey() != ownerKey) return Result.success()
+            SmsRuleSync(dependencies, applicationContext).pullAndApply()
             val coordinator = SmsRecoveryCoordinator(dependencies, applicationContext, ownerKey)
             coordinator.recover()
             Result.success()
