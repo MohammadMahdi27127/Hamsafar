@@ -292,6 +292,32 @@ private fun StorageRecoveryScreen(
     onSignInAgain: () -> Unit,
 ) {
     val colors = LocalAppColors.current
+    var confirmClearAndSignIn by remember { mutableStateOf(false) }
+    if (confirmClearAndSignIn) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmClearAndSignIn = false },
+            title = { Text("پاک‌سازی نشست و ورود مجدد؟") },
+            text = {
+                Text(
+                    "فقط در صورتی ادامه دهید که تلاش مجدد جواب نداده باشد. " +
+                        "با تأیید، نشست محلی ناخوانا پاک شده و باید دوباره با شماره موبایل وارد شوید."
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        confirmClearAndSignIn = false
+                        onSignInAgain()
+                    },
+                ) { Text("تأیید و ورود مجدد") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { confirmClearAndSignIn = false }) {
+                    Text("انصراف")
+                }
+            },
+        )
+    }
     AnimatedBackground(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -323,7 +349,7 @@ private fun StorageRecoveryScreen(
                 Text("تلاش مجدد", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(10.dp))
-            androidx.compose.material3.OutlinedButton(onClick = onSignInAgain) {
+            androidx.compose.material3.OutlinedButton(onClick = { confirmClearAndSignIn = true }) {
                 Text("ورود مجدد با شماره موبایل")
             }
         }

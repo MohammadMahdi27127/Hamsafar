@@ -220,9 +220,9 @@ class SessionManagerRemediationTest {
 
         val result = session.awaitSession()
         assertTrue(result is SessionResult.StorageFailure)
-        assertEquals("access_load:keystore_key_invalidated", (result as SessionResult.StorageFailure).stage)
+        assertEquals("init_access_load:keystore_key_invalidated", (result as SessionResult.StorageFailure).stage)
         assertEquals(SessionState.INITIALIZATION_FAILED, session.sessionState.value)
-        assertEquals("access_load:keystore_key_invalidated", session.currentStorageErrorStage)
+        assertEquals("init_access_load:keystore_key_invalidated", session.currentStorageErrorStage)
         assertEquals(0, tokens.clearCalls)
     }
 
@@ -298,5 +298,178 @@ class SessionManagerRemediationTest {
         assertFalse(offlineSession.refreshAccessToken(offlineTokens.access))
         assertEquals("r1", offlineTokens.refresh)
         assertNull(offlineSession.currentStorageErrorStage)
+    }
+
+    @Test
+    fun notifyAuthenticatedAccessReadStorageFailureNeverClearsCredentials() = runBlocking {
+        val tokens = FaultyTokenStore(
+            access = "existing-access",
+            refresh = "existing-refresh",
+            onLoadAccess = {
+                throw SecureStorageException(
+                    SecureStorageErrorReason.DECRYPT_FAILED,
+                    "tag mismatch",
+                )
+            },
+        )
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        val result = session.notifyAuthenticatedResult(serverDeviceId = "dev-1")
+        assertTrue(result is NotifyAuthenticatedResult.StorageFailure)
+        assertEquals("notify_access_load:decrypt_failed", (result as NotifyAuthenticatedResult.StorageFailure).stage)
+        assertEquals(SessionState.INITIALIZATION_FAILED, session.sessionState.value)
+        assertEquals(0, tokens.clearCalls)
+        assertEquals("existing-access", tokens.access)
+        assertEquals("existing-refresh", tokens.refresh)
+        assertFalse(session.notifyAuthenticated(serverDeviceId = "dev-1"))
+        assertEquals(0, tokens.clearCalls)
+    }
+
+    @Test
+    fun notifyAuthenticatedRefreshReadStorageFailureNeverClearsCredentials() = runBlocking {
+        val tokens = FaultyTokenStore(
+            access = "existing-access",
+            refresh = "existing-refresh",
+            onLoadRefresh = {
+                throw SecureStorageException(
+                    SecureStorageErrorReason.KEYSTORE_KEY_INVALIDATED,
+                    "key invalidated",
+                )
+            },
+        )
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        val result = session.notifyAuthenticatedResult()
+        assertTrue(result is NotifyAuthenticatedResult.StorageFailure)
+        assertEquals(
+            "notify_refresh_load:keystore_key_invalidated",
+            (result as NotifyAuthenticatedResult.StorageFailure).stage,
+        )
+        assertEquals(SessionState.INITIALIZATION_FAILED, session.sessionState.value)
+        assertEquals(0, tokens.clearCalls)
+        assertEquals("existing-access", tokens.access)
+        assertEquals("existing-refresh", tokens.refresh)
+    }
+
+    @Test
+    fun notifyAuthenticatedAbsentReturnsCredentialsAbsentWithoutClearing() = runBlocking {
+        val tokens = FaultyTokenStore()
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        val result = session.notifyAuthenticatedResult()
+        assertEquals(NotifyAuthenticatedResult.CredentialsAbsent, result)
+        assertEquals(SessionState.UNAUTHENTICATED, session.sessionState.value)
+        assertEquals(0, tokens.clearCalls)
+    }
+
+    @Test
+    fun notifyAuthenticatedPresentPublishesAuthenticated() = runBlocking {
+        val tokens = FaultyTokenStore(access = makeJwt(System.currentTimeMillis() / 1000 + 900), refresh = "r1")
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        val result = session.notifyAuthenticatedResult(serverDeviceId = "dev-9")
+        assertEquals(NotifyAuthenticatedResult.Published, result)
+        assertEquals(SessionState.AUTHENTICATED, session.sessionState.value)
+        assertEquals("account:user-1", session.currentAccountOwnerKey)
+    }
+
+    @Test
+    fun bootstrapReadbackFailureNeverClearsStoredDataOrPublishesAuthenticated() = runBlocking {
+        val server = ScriptedArvanServer()
+        server.enqueueJson(
+            200,
+            """{"access_token":"new-a","refresh_token":"new-r","user_id":"u1"}""",
+        )
+        var loads = 0
+        val tokens = FaultyTokenStore(
+            onLoadAccess = {
+                loads++
+                // First two reads are readUsableSession() (initial check + performInitialization).
+                // Third read is read-back verification after storeTokenPair().
+                if (loads >= 3) {
+                    throw SecureStorageException(SecureStorageErrorReason.CORRUPT_DATA, "corrupt")
+                }
+            },
+        )
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", server.client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = true,
+        )
+
+        val result = session.awaitSession()
+        assertTrue(result is SessionResult.StorageFailure)
+        assertEquals(SessionState.INITIALIZATION_FAILED, session.sessionState.value)
+        assertEquals(0, tokens.clearCalls)
+    }
+
+    @Test
+    fun refreshReadStorageFailurePublishesInitializationFailedNotStuckRefreshing() = runBlocking {
+        val pastExp = System.currentTimeMillis() / 1000 - 600
+        var accessReads = 0
+        val tokens = FaultyTokenStore(
+            access = makeJwt(pastExp),
+            refresh = "r1",
+            onLoadAccess = {
+                accessReads++
+                if (accessReads >= 2) {
+                    throw SecureStorageException(SecureStorageErrorReason.KEYSTORE_ERROR, "keystore down")
+                }
+            },
+        )
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        val result = session.awaitSession()
+        assertTrue(result is SessionResult.StorageFailure)
+        assertEquals(SessionState.INITIALIZATION_FAILED, session.sessionState.value)
+        assertEquals(0, tokens.clearCalls)
+        assertEquals("r1", tokens.refresh)
+    }
+
+    @Test
+    fun currentAccessTokenStorageFailureRecordsStageWithoutClearing() = runBlocking {
+        val tokens = FaultyTokenStore(
+            access = "keep-access",
+            refresh = "keep-refresh",
+            onLoadAccess = {
+                throw SecureStorageException(SecureStorageErrorReason.READ_FAILED, "io error")
+            },
+        )
+        val session = SessionManager(
+            baseTransport = OkHttpHamsafarApiTransport("http://localhost:8000", ScriptedArvanServer().client()),
+            tokenStore = tokens,
+            deviceIdentityStore = ScriptedDeviceStore(),
+            devAuthEnabled = false,
+        )
+
+        assertNull(session.currentAccessToken())
+        assertEquals("access_load:read_failed", session.currentStorageErrorStage)
+        assertEquals(0, tokens.clearCalls)
     }
 }

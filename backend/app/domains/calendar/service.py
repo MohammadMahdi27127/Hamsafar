@@ -512,7 +512,7 @@ class CalendarService:
             info = await client.get_userinfo(access_token=tokens.access_token)
             account_id = info.get("sub") or info.get("email")
             raw_email = info.get("email")
-            if raw_email and info.get("email_verified") is not False:
+            if raw_email and info.get("email_verified") is True:
                 verified_email = str(raw_email).strip().lower()[:320] or None
         except GoogleApiError:
             account_id = None  # hint only; never required for custody

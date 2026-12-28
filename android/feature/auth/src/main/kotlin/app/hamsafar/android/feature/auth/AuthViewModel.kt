@@ -1,6 +1,7 @@
 package app.hamsafar.android.feature.auth
 
 import app.hamsafar.android.core.common.AppResult
+import app.hamsafar.android.core.network.NotifyAuthenticatedResult
 import app.hamsafar.android.core.network.SessionManager
 import app.hamsafar.android.core.security.SecureStorageException
 import app.hamsafar.android.core.security.SecureTokenStore
@@ -132,18 +133,21 @@ class AuthViewModel(
     private suspend fun persistSessionAndTransition(response: OtpVerifyResponse) {
         // Persist the pair atomically: a single commit prevents a half-written
         // session from ever being treated as authenticated. Any cancellation is
-        // rethrown so we never silently wipe valid credentials.
+        // rethrown immediately, and secure-storage failures NEVER invoke
+        // clearAll() so existing encrypted credentials are preserved.
         try {
             tokenStore.storeTokenPair(response.accessToken, response.refreshToken)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SecureStorageException) {
             _authState.value = AuthState.OtpError(
-                "ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code}). لطفاً دوباره تلاش کنید."
+                "ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code}). هیچ داده‌ای حذف نشد؛ دوباره تلاش کنید."
             )
             return
         } catch (_: Exception) {
-            _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
+            _authState.value = AuthState.OtpError(
+                "ذخیره‌سازی امن نشست ناموفق بود. هیچ داده‌ای حذف نشد؛ دوباره تلاش کنید."
+            )
             return
         }
 
@@ -154,64 +158,62 @@ class AuthViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: SecureStorageException) {
-            clearTokenStateSafely()
             _authState.value = AuthState.OtpError(
-                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code})."
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code}). هیچ داده‌ای حذف نشد."
             )
             return
         } catch (_: Exception) {
-            null
+            _authState.value = AuthState.OtpError(
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود. هیچ داده‌ای حذف نشد."
+            )
+            return
         }
         val persistedRefresh = try {
             tokenStore.loadRefreshToken()
         } catch (e: CancellationException) {
             throw e
         } catch (e: SecureStorageException) {
-            clearTokenStateSafely()
             _authState.value = AuthState.OtpError(
-                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code})."
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code}). هیچ داده‌ای حذف نشد."
             )
             return
         } catch (_: Exception) {
-            null
-        }
-        if (persistedAccess != response.accessToken || persistedRefresh != response.refreshToken) {
-            clearTokenStateSafely()
-            _authState.value = AuthState.OtpError("تأیید ذخیره‌سازی امن توکن ناموفق بود.")
+            _authState.value = AuthState.OtpError(
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود. هیچ داده‌ای حذف نشد."
+            )
             return
         }
-
-        // Update account scope so the whole app moves to the authenticated owner.
-        val userId = response.userId.ifBlank {
-            userIdFromAccessToken(response.accessToken)
-        }
-        if (!userId.isNullOrBlank()) {
-            sessionManager.updateAccountScope("account:$userId")
+        if (persistedAccess != response.accessToken || persistedRefresh != response.refreshToken) {
+            _authState.value = AuthState.OtpError(
+                "تأیید ذخیره‌سازی امن توکن ناموفق بود. هیچ داده‌ای حذف نشد؛ دوباره تلاش کنید."
+            )
+            return
         }
 
         // SessionManager publishes AUTHENTICATED only when the stored pair is
-        // complete; a rejected transition keeps the auth flow on screen.
-        val published = sessionManager.notifyAuthenticated(serverDeviceId = response.deviceId)
-        if (!published) {
-            clearTokenStateSafely()
-            sessionManager.updateAccountScope(null)
-            _authState.value = AuthState.OtpError("احراز هویت تکمیل نشد. دوباره تلاش کنید.")
-            return
-        }
-
-        pendingPhone = ""
-        pendingCorrelationId = ""
-        _authState.value = AuthState.Authenticated
-    }
-
-    private suspend fun clearTokenStateSafely() {
-        try {
-            tokenStore.clearAll()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Best effort; SessionManager's guarded notifyAuthenticated also
-            // refuses to publish an authenticated state without a full pair.
+        // readable and complete; a storage failure preserves existing data and
+        // never triggers automatic deletion or premature scope switching.
+        when (val notify = sessionManager.notifyAuthenticatedResult(serverDeviceId = response.deviceId)) {
+            NotifyAuthenticatedResult.Published -> {
+                val userId = response.userId.ifBlank {
+                    userIdFromAccessToken(response.accessToken)
+                }
+                if (!userId.isNullOrBlank()) {
+                    sessionManager.updateAccountScope("account:$userId")
+                }
+                pendingPhone = ""
+                pendingCorrelationId = ""
+                _authState.value = AuthState.Authenticated
+            }
+            is NotifyAuthenticatedResult.StorageFailure -> {
+                _authState.value = AuthState.OtpError(
+                    "بررسی حافظه امن نشست ناموفق بود (${notify.stage}). هیچ داده‌ای حذف نشد."
+                )
+            }
+            NotifyAuthenticatedResult.CredentialsAbsent -> {
+                sessionManager.updateAccountScope(null)
+                _authState.value = AuthState.OtpError("احراز هویت تکمیل نشد. دوباره تلاش کنید.")
+            }
         }
     }
 

@@ -57,7 +57,10 @@ class _FakeGoogleClient:
         )
 
     async def get_userinfo(self, *, access_token):
-        return {"sub": self.sub, "email": self.email, "email_verified": self.email_verified}
+        info = {"sub": self.sub, "email": self.email}
+        if self.email_verified is not None:
+            info["email_verified"] = self.email_verified
+        return info
 
     async def revoke_token(self, *, token):
         return None
@@ -191,5 +194,81 @@ def test_gmail_oauth_login_hint_verified_email_and_capabilities(async_session_fa
         assert conn["account_email"] == "user@gmail.com"
         assert conn.get("account_mismatch") is None
         assert conn["capabilities"] == {"read": True, "write": False, "send": False}
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("verified_flag", [False, None])
+def test_unverified_or_absent_email_verified_is_not_persisted_as_account_email(
+    async_session_factory, verified_flag
+):
+    enc = EnvelopeEncryptor(KEK, version="v1")
+    settings = Settings(
+        environment="test",
+        auth_signing_key=SIGNING_KEY,
+        token_kek=KEK,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_calendar_redirect_uri="https://hamsafar.aigrant.ir/calendar/oauth/callback",
+        google_gmail_redirect_uri="https://hamsafar.aigrant.ir/gmail/oauth/callback",
+    )
+    identity = IdentityService(async_session_factory, settings)
+
+    async def _run():
+        from urllib.parse import unquote
+        user = await identity.create_dev_session(installation_id=uuid.uuid4())
+        uid = user["user_id"]
+
+        cal_client = _FakeGoogleClient(
+            sub="sub-unv",
+            email="unverified@gmail.com",
+            scopes=["openid", "email", SCOPE_READONLY],
+            email_verified=verified_flag,
+        )
+        cal = CalendarService(async_session_factory, settings, enc, lambda: cal_client)
+        cal_state = unquote(
+            (await cal.start_oauth(uid))["authorization_url"].split("state=")[1].split("&")[0]
+        )
+        cal_conn = await cal.complete_oauth(uid, code="c-unv", state=cal_state)
+        assert cal_conn["account_email"] is None
+
+        gmail_client = _FakeGoogleClient(
+            sub="gmail-unv",
+            email="unverified@gmail.com",
+            scopes=["openid", "email", SCOPE_GMAIL_READONLY],
+            email_verified=verified_flag,
+        )
+        gmail = GmailService(async_session_factory, settings, enc, lambda: gmail_client)
+        gmail_state = unquote(
+            (await gmail.start_oauth(uid))["authorization_url"].split("state=")[1].split("&")[0]
+        )
+        gmail_conn = await gmail.complete_oauth(uid, code="g-unv", state=gmail_state)
+        assert gmail_conn["account_email"] is None
+
+    asyncio.run(_run())
+
+
+def test_inactive_device_cannot_refresh_session(async_session_factory):
+    from sqlalchemy import update
+    from app.db.models.agent import Device
+
+    settings = Settings(
+        environment="test",
+        auth_signing_key=SIGNING_KEY,
+        access_token_ttl_seconds=900,
+        session_ttl_seconds=30 * 24 * 3600,
+    )
+    svc = IdentityService(async_session_factory, settings)
+
+    async def _run():
+        created = await svc.create_dev_session(installation_id=uuid.uuid4())
+        device_id = uuid.UUID(created["device_id"])
+        async with async_session_factory() as db:
+            await db.execute(
+                update(Device).where(Device.id == device_id).values(status="revoked")
+            )
+            await db.commit()
+        with pytest.raises(UnauthenticatedError):
+            await svc.refresh_tokens(created["refresh_token"])
 
     asyncio.run(_run())
