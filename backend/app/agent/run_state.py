@@ -12,6 +12,12 @@ ARCH-CONFLICT-12 hold: whether ``needs_user_input`` is truly terminal (new
 correlated run for the answer) rests with the architect. This module only
 defines the state; the clarification *handling* is isolated in the
 orchestrator and does not implement continuation semantics.
+
+Idempotent replay: when the model re-proposes a tool call whose invocation
+already succeeded, the orchestrator reuses the stored result and goes
+directly ``validating_tool_call → processing_tool_result`` (skipping
+policy/execution). That transition is therefore allowed explicitly; it does
+not re-evaluate policy or re-execute the tool.
 """
 from __future__ import annotations
 
@@ -56,7 +62,10 @@ TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
         RunStatus.VALIDATING_TOOL_CALL, RunStatus.COMPLETED,
         RunStatus.NEEDS_USER_INPUT, RunStatus.CANCELLED, RunStatus.FAILED, RunStatus.TIMED_OUT,
     }),
-    RunStatus.VALIDATING_TOOL_CALL: frozenset({RunStatus.POLICY_EVALUATION, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.TIMED_OUT}),
+    RunStatus.VALIDATING_TOOL_CALL: frozenset({
+        RunStatus.POLICY_EVALUATION, RunStatus.PROCESSING_TOOL_RESULT,
+        RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.TIMED_OUT,
+    }),
     RunStatus.POLICY_EVALUATION: frozenset({
         RunStatus.AWAITING_CONFIRMATION, RunStatus.AWAITING_DEVICE,
         RunStatus.EXECUTING_BACKEND_TOOL, RunStatus.BLOCKED,

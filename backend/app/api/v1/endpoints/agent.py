@@ -175,6 +175,14 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
             await orchestrator.execute(run["id"], user_id=user_id, granted_permissions=permissions)
         except Exception:  # background failures must not kill the request cycle
             logger.exception("agent_run_background_failed run=%s", run["id"])
+            # Never leave the run stuck in a non-terminal state; persist a
+            # safe terminal failure through the canonical lifecycle. This
+            # does not mask the original exception (already logged) and does
+            # not overwrite an already-terminal run.
+            try:
+                await orchestrator.fail_safely(run["id"], user_id=user_id)
+            except Exception:
+                logger.exception("agent_run_fail_persist_failed run=%s", run["id"])
 
     if created:
         background_tasks.add_task(_execute)
@@ -366,6 +374,12 @@ async def submit_device_result(device_id: str, body: DeviceResultBody, backgroun
                 granted_permissions=_permissions(identity))
         except Exception:
             logger.exception("agent_device_resume_failed invocation=%s", invocation["id"])
+            try:
+                await components["orchestrator"].fail_safely(
+                    invocation["run_id"], user_id=user_id)
+            except Exception:
+                logger.exception("agent_device_resume_fail_persist_failed run=%s",
+                                 invocation["run_id"])
 
     background_tasks.add_task(_resume)
     return {"invocation_id": invocation["id"], "status": invocation["status"]}

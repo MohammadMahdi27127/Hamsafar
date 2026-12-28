@@ -261,9 +261,28 @@ class CentralAgent:
                     "tool_version": manifest.tool_version,
                     "execution_target": manifest.execution_target, "risk_level": manifest.risk_level})
             elif invocation["status"] == "succeeded":
-                # Already executed (retry after crash): feed recorded output
-                # back instead of executing again.
-                results = [self._envelope_dict(invocation)]
+                # Already executed (retry after crash or a repeated model
+                # tool call): feed the recorded output back to the model
+                # instead of executing again. Never re-run the tool, never
+                # create a duplicate invocation, and reuse the persisted
+                # result through the normal processing_tool_result path.
+                logger.info(
+                    "tool_result_replayed run=%s invocation=%s tool=%s@%s status=%s",
+                    run["id"], invocation["id"], manifest.tool_name,
+                    manifest.tool_version, invocation["status"])
+                result_entry = self._envelope_dict(invocation)
+                if proposal.call_id:
+                    result_entry["_tool_call_id"] = proposal.call_id
+                    result_entry["_assistant_tool_call"] = {
+                        "id": proposal.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": manifest.tool_name,
+                            "version": manifest.tool_version,
+                            "arguments": dict(proposal.arguments),
+                        },
+                    }
+                results = [result_entry]
                 await self._transition(run, "processing_tool_result", "run.progress",
                                        {"status": "processing_tool_result"})
                 continue
@@ -479,6 +498,26 @@ class CentralAgent:
                     await self._confirmations.invalidate_for_invocation(invocation["id"])
             await self._emit(run, "run.cancelled", {"status": "cancelled"})
         return await self._must_get_run(run_id, user_id)
+
+    async def fail_safely(self, run_id: str, *, user_id: str,
+                          error_code: str = "ORCHESTRATION_FAILED") -> dict:
+        """Persist a safe terminal failure for a run left non-terminal by an
+        unexpected orchestration error.
+
+        Reuses the canonical lifecycle (``_fail_run`` + the state machine) —
+        it never introduces a second lifecycle mechanism, never overwrites an
+        already-terminal run, and stores only a safe, non-sensitive error
+        code/message (no exception text, arguments, or secrets).
+        """
+        run = await self._must_get_run(run_id, user_id)
+        if is_terminal(run["status"]):
+            return run
+        logger.warning(
+            "run_fail_safely run=%s from=%s error_code=%s",
+            run["id"], run["status"], error_code)
+        return await self._fail_run(
+            run, "failed", error_code, "run.failed",
+            message="Run failed unexpectedly; see server logs.")
 
     async def recover(self, run_id: str, *, user_id: str,
                       granted_permissions: frozenset[str] | None = None) -> dict:

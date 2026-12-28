@@ -366,6 +366,27 @@ def test_run_state_transitions():
         assert_transition("completed", "queued")
 
 
+def test_validating_tool_call_replay_transition_allowed():
+    # The idempotent successful-replay path: reuse a stored result without
+    # re-evaluating policy or re-executing the tool.
+    assert can_transition("validating_tool_call", "processing_tool_result")
+    assert can_transition("validating_tool_call", "policy_evaluation")
+    assert can_transition("validating_tool_call", "cancelled")
+
+
+def test_terminal_states_have_no_outgoing_transitions():
+    terminal = ("completed", "failed", "cancelled", "timed_out", "rejected", "blocked",
+                "needs_user_input")
+    targets = ("queued", "loading_context", "calling_model", "validating_tool_call",
+               "policy_evaluation", "processing_tool_result", "executing_backend_tool",
+               "completed", "failed", "cancelled")
+    for current in terminal:
+        for target in targets:
+            assert not can_transition(current, target), (current, target)
+            with pytest.raises(InvalidRunTransitionError):
+                assert_transition(current, target)
+
+
 # ---------------------------------------------------------------------------
 # Runtime scenarios (SQLite-backed repository)
 # ---------------------------------------------------------------------------
@@ -510,6 +531,176 @@ def test_permission_requiring_tool_denied_on_unknown_grants_at_runtime(tmp_path)
         assert failed and "permissions_unknown" in failed[-1]["payload"]["reasons"]
         invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
         assert invocations[0]["status"] == "denied"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_successful_invocation_replay_reuses_result_and_continues(tmp_path):
+    """Incident regression: replaying a previously successful invocation must
+    not raise InvalidRunTransitionError, must not re-execute the tool, must
+    not create a duplicate invocation, and must let the run continue."""
+    async def scenario(c):
+        await c["engine"].dispose()
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(text="done"),
+        ]
+        c = await _make_runtime(tmp_path, script)
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x twice")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        # The run progressed past validating_tool_call and completed.
+        assert finished["status"] == "completed"
+        # The tool executed exactly once; the second (identical) proposal reused
+        # the persisted result rather than re-running.
+        assert c["calls"]["echo"] == 1
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert len(invocations) == 1 and invocations[0]["status"] == "succeeded"
+        # Coherent, gap-free event sequence with exactly one tool.proposed and
+        # no duplicated lifecycle events for the replayed invocation.
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        seqs = [e["sequence_no"] for e in events]
+        assert seqs == list(range(1, len(seqs) + 1))
+        types = [e["event_type"] for e in events]
+        assert types.count("tool.proposed") == 1
+        assert types.count("tool.completed") == 1
+        assert types[-1] == "run.completed"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_different_input_creates_new_invocation_no_silent_reuse(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "y"})]),
+            ProviderResponse(text="done"),
+        ]
+        c = await _make_runtime(tmp_path, script)
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x then y")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        # Different input -> different idempotency key -> new invocation, executed.
+        assert c["calls"]["echo"] == 2
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert len(invocations) == 2
+        assert {inv["idempotency_key"] for inv in invocations}.__len__() == 2
+        assert all(inv["status"] == "succeeded" for inv in invocations)
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_new_tool_call_after_replay_still_runs_through_policy(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        second = echo_manifest(tool_name="echo2", required_permissions=[])
+
+        async def echo2_exec(args, ctx):
+            return {"echoed": args["text"]}
+
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),  # replay
+            ProviderResponse(tool_calls=[ToolCallProposal("echo2", "1", {"text": "y"})]),  # new
+            ProviderResponse(text="done"),
+        ]
+        c = await _make_runtime(
+            tmp_path, script,
+            manifests=[echo_manifest(), second],
+            executors={("echo2", "1"): echo2_exec})
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="multi")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert {inv["tool_name"] for inv in invocations} == {"echo", "echo2"}
+        assert all(inv["status"] == "succeeded" for inv in invocations)
+        # Policy evaluation still ran for the genuinely new tool call.
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        progress = [e["payload"].get("status") for e in events
+                    if e["event_type"] == "run.progress"]
+        assert "policy_evaluation" in progress
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_failed_invocation_is_not_replayed_as_success(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+
+        async def failing_exec(args, ctx):
+            raise RuntimeError("boom")
+
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(text="done"),
+        ]
+        c = await _make_runtime(tmp_path, script, executors={("echo", "1"): failing_exec})
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x")
+        try:
+            finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        except ConflictAppError:
+            finished = await c["repository"].get_run(run["id"], user_id=USER)
+        # A failed invocation is never reported as a successful replay.
+        assert finished["status"] != "completed"
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert invocations and all(inv["status"] != "succeeded" for inv in invocations)
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_in_progress_invocation_not_reported_as_success(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(text="done")])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x")
+        # Seed an in-progress invocation sharing the same idempotency key.
+        ih = hash_tool_input({"text": "x"})
+        key = f"run:{run['id']}:{ih[:24]}:echo@1"
+        seeded = await c["repository"].create_invocation(
+            user_id=USER, run_id=run["id"], tool_name="echo", tool_version="1",
+            execution_target="backend", risk_level="low", input_schema_version="1",
+            input_hash=ih, input_payload={"text": "x"}, idempotency_key=key)
+        await c["repository"].cas_invocation_status(
+            seeded["id"], expected={"queued"}, new_status="dispatched")
+        try:
+            finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        except Exception:
+            finished = await c["repository"].get_run(run["id"], user_id=USER)
+        # The unfinished invocation is never reported as success and the tool
+        # is never executed.
+        assert finished["status"] != "completed"
+        assert c["calls"]["echo"] == 0
+        still = await c["repository"].get_invocation(seeded["id"], user_id=USER)
+        assert still["status"] == "dispatched"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_fail_safely_persists_terminal_failure_without_overwriting(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="hello")
+        # Simulate a run left mid-pipeline by an unexpected orchestration error.
+        await c["repository"].cas_run_status(
+            run["id"], expected={"queued"}, new_status="validating_tool_call")
+        failed = await agent.fail_safely(run["id"], user_id=USER)
+        assert failed["status"] == "failed" and failed["error_code"] == "ORCHESTRATION_FAILED"
+        # A terminal run is never overwritten.
+        again = await agent.fail_safely(run["id"], user_id=USER)
+        assert again["status"] == "failed" and again["error_code"] == "ORCHESTRATION_FAILED"
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        assert [e["event_type"] for e in events].count("run.failed") == 1
         return c
     _scenario(tmp_path, scenario)
 
@@ -787,3 +978,48 @@ def test_run_timeout_emits_canonical_run_failed_event(tmp_path):
         assert failed and failed[-1]["payload"]["status"] == "timed_out"
         return c
     _scenario(tmp_path, scenario)
+
+
+def test_api_background_failure_persists_terminal_state(tmp_path):
+    """An unexpected orchestration failure in the background task must not
+    leave the run stuck in a non-terminal state."""
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.core.security import require_authenticated_identity
+    from app.main import create_app
+
+    components = asyncio.run(_make_runtime(tmp_path, [ProviderResponse(text="x")]))
+    real = components["orchestrator"]
+
+    class _Boom:
+        async def execute(self, *a, **k):
+            raise RuntimeError("boom")
+
+        async def fail_safely(self, *a, **k):
+            return await real.fail_safely(*a, **k)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    components["orchestrator"] = _Boom()
+
+    async def identity():
+        return {"user_id": USER, "granted_permissions": set(PERMS)}
+
+    app = create_app(Settings(environment="test", database_url=None), agent_components=components)
+    app.dependency_overrides[require_authenticated_identity] = identity
+    try:
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/v1/agent/runs", json={"message": "hello"},
+                headers={"Idempotency-Key": "bg-fail-1"})
+            assert created.status_code == 202, created.text
+            run_id = created.json()["id"]
+            fetched = client.get(f"/api/v1/agent/runs/{run_id}")
+            assert fetched.status_code == 200
+            body = fetched.json()
+            assert body["status"] == "failed"
+            assert body["error_code"] == "ORCHESTRATION_FAILED"
+    finally:
+        asyncio.run(components["engine"].dispose())
