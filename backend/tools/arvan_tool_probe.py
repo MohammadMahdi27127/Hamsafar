@@ -19,6 +19,9 @@ from app.core.config import Settings
 from app.providers.arvan.client import ArvanProvider, encode_provider_tool_name, provider_from_settings
 from app.providers.base import ProviderError, ProviderProtocolError, ProviderRequest
 
+EXPECTED_MARKER = "hamsafar-check"
+REQUIRED_STEPS = ("plain_text", "tool_call", "tool_continuation")
+
 PROBE_TOOL = {
     "tool_name": "probe.echo",
     "tool_version": "1.0.0",
@@ -93,26 +96,71 @@ async def run_probe(provider: ArvanProvider | None = None) -> dict:
         return report
 
     proposal = first.tool_calls[0]
+    marker = proposal.arguments.get("marker") if isinstance(proposal.arguments, dict) else None
     if (
         proposal.tool_name != PROBE_TOOL["tool_name"]
         or proposal.tool_version != PROBE_TOOL["tool_version"]
-        or not isinstance(proposal.arguments.get("marker"), str)
+        or not isinstance(proposal.arguments, dict)
+        or set(proposal.arguments.keys()) != {"marker"}
+        or marker != EXPECTED_MARKER
     ):
         report["steps"]["tool_call"] = {
             "ok": False,
-            "reason": "Returned tool call did not match expected schema/mapping.",
+            "reason": "Returned tool call did not match expected name, version, arguments, or marker.",
+        }
+        return report
+
+    raw_call_id = proposal.call_id
+    call_id = raw_call_id.strip() if isinstance(raw_call_id, str) else ""
+    if not call_id:
+        report["steps"]["tool_call"] = {
+            "ok": False,
+            "mapped_tool": f"{proposal.tool_name}@{proposal.tool_version}",
+            "has_call_id": False,
+            "reason": "Provider omitted a valid non-empty tool call id.",
         }
         return report
 
     report["steps"]["tool_call"] = {
         "ok": True,
         "mapped_tool": f"{proposal.tool_name}@{proposal.tool_version}",
-        "has_call_id": bool(proposal.call_id),
+        "has_call_id": True,
     }
 
     # Step 3-5: Execute controlled echo locally and send paired tool result
-    call_id = proposal.call_id or "probe-call-1"
-    echo_result = {"echoed": proposal.arguments["marker"], "status": "ok"}
+    # using the exact provider-returned call_id (never a fabricated ID).
+    echo_result = {"echoed": marker, "status": "ok"}
+    assistant_msg = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": proposal.tool_name,
+                    "version": proposal.tool_version,
+                    "arguments": dict(proposal.arguments),
+                },
+            }
+        ],
+    }
+    tool_msg = {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": echo_result,
+    }
+    pairing_ok = (
+        assistant_msg["tool_calls"][0]["id"] == call_id
+        and tool_msg["tool_call_id"] == call_id
+    )
+    if not pairing_ok:
+        report["steps"]["tool_continuation"] = {
+            "ok": False,
+            "reason": "Continuation assistant/tool call IDs do not match.",
+        }
+        return report
+
     try:
         final = await provider.complete(
             ProviderRequest(
@@ -122,33 +170,22 @@ async def run_probe(provider: ArvanProvider | None = None) -> dict:
                         "content": "Use the tool result to reply concisely to the user.",
                     },
                     {"role": "user", "content": "Run the probe echo check now."},
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": proposal.tool_name,
-                                    "version": proposal.tool_version,
-                                    "arguments": dict(proposal.arguments),
-                                },
-                            }
-                        ],
-                    },
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": echo_result,
-                    },
+                    assistant_msg,
+                    tool_msg,
                 ],
                 tools=[PROBE_TOOL],
             )
         )
+        final_ok = (
+            final.primary_outcome() == "text"
+            and isinstance(final.text, str)
+            and bool(final.text.strip())
+        )
         report["steps"]["tool_continuation"] = {
-            "ok": final.primary_outcome() == "text" and bool(final.text),
+            "ok": final_ok,
             "outcome": final.primary_outcome(),
+            "paired_call_id_match": True,
+            "non_empty_text": final_ok,
         }
     except ProviderError as exc:
         report["steps"]["tool_continuation"] = {
@@ -158,7 +195,9 @@ async def run_probe(provider: ArvanProvider | None = None) -> dict:
         }
         return report
 
-    report["ok"] = all(step.get("ok") for step in report["steps"].values())
+    report["ok"] = all(
+        report["steps"].get(name, {}).get("ok") is True for name in REQUIRED_STEPS
+    )
     return report
 
 

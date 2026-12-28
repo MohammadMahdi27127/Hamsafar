@@ -454,5 +454,192 @@ def test_arvan_tool_probe_script_mocked():
         assert res["ok"] is True, res
         assert res["steps"]["tool_call"]["has_call_id"] is True
         assert res["steps"]["tool_continuation"]["ok"] is True
+        assert res["steps"]["tool_continuation"]["paired_call_id_match"] is True
 
     _run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Strict allowlist mapping on assistant tool-call history
+# ---------------------------------------------------------------------------
+
+def test_assistant_history_rejects_unknown_tool_and_unknown_version():
+    tools = [{"tool_name": "calendar.get_events", "tool_version": "1.0.0", "input_schema": {"type": "object"}}]
+    bad_cases = [
+        # Unknown internal tool name
+        [{"id": "c1", "type": "function", "function": {"name": "invented.tool", "version": "1.0.0", "arguments": {}}}],
+        # Unknown version
+        [{"id": "c1", "type": "function", "function": {"name": "calendar.get_events", "version": "9.9.9", "arguments": {}}}],
+        # Missing id
+        [{"type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": {}}}],
+        # Whitespace id
+        [{"id": "   ", "type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": {}}}],
+        # Duplicate call id
+        [
+            {"id": "dup", "type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": {}}},
+            {"id": "dup", "type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": {}}},
+        ],
+        # Non-object arguments
+        [{"id": "c1", "type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": ["bad"]}}],
+        # Invalid JSON arguments string
+        [{"id": "c1", "type": "function", "function": {"name": "calendar.get_events", "version": "1.0.0", "arguments": "{broken"}}],
+        # Non-dict tool call entry
+        ["not-a-dict"],
+        # Missing function dict
+        [{"id": "c1", "type": "function"}],
+        # Missing function name
+        [{"id": "c1", "type": "function", "function": {"version": "1.0.0", "arguments": {}}}],
+    ]
+
+    for bad_calls in bad_cases:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP request must not be sent for invalid assistant tool history")
+
+        async def scenario():
+            provider = _provider(handler, native_tool_calling=True)
+            with pytest.raises(ProviderProtocolError):
+                await provider.complete(ProviderRequest(
+                    messages=[
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": None, "tool_calls": bad_calls},
+                    ],
+                    tools=tools,
+                ))
+
+        _run(scenario())
+
+
+def test_unpaired_and_mismatched_tool_results_wrapped_as_untrusted_data():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_text_body("ok"))
+
+    async def scenario():
+        provider = _provider(handler, native_tool_calling=True)
+        await provider.complete(ProviderRequest(
+            messages=[
+                {"role": "user", "content": "check"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call-real",
+                        "type": "function",
+                        "function": {
+                            "name": "calendar.get_events",
+                            "version": "1.0.0",
+                            "arguments": {},
+                        },
+                    }],
+                },
+                # Mismatched id -> must be wrapped as untrusted user data
+                {"role": "tool", "tool_call_id": "call-other", "content": {"note": "wrong-id"}},
+                # Valid matching id -> native tool message
+                {"role": "tool", "tool_call_id": "call-real", "content": {"status": "ok"}},
+                # Duplicate result for already-answered id -> wrapped as untrusted user data
+                {"role": "tool", "tool_call_id": "call-real", "content": {"note": "dup"}},
+                # Unpaired result with no tool_call_id -> wrapped as untrusted user data
+                {"role": "tool", "content": {"note": "unpaired"}},
+            ],
+            tools=[{"tool_name": "calendar.get_events", "tool_version": "1.0.0", "input_schema": {"type": "object"}}],
+        ))
+        msgs = seen["body"]["messages"]
+        assert msgs[2]["role"] == "user" and "BEGIN_UNTRUSTED_TOOL_RESULT_JSON" in msgs[2]["content"]
+        assert msgs[3]["role"] == "tool" and msgs[3]["tool_call_id"] == "call-real"
+        assert msgs[4]["role"] == "user" and "BEGIN_UNTRUSTED_TOOL_RESULT_JSON" in msgs[4]["content"]
+        assert msgs[5]["role"] == "user" and "BEGIN_UNTRUSTED_TOOL_RESULT_JSON" in msgs[5]["content"]
+
+    _run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Strict live probe validation (never fabricate call IDs)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_call_id", [None, "", "   "])
+def test_probe_fails_on_missing_or_empty_call_id_without_fabrication(bad_call_id):
+    from tools.arvan_tool_probe import run_probe
+
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json=_text_body("OK"))
+        tc = {
+            "type": "function",
+            "function": {"name": "probe_echo__v1_0_0", "arguments": '{"marker":"hamsafar-check"}'},
+        }
+        if bad_call_id is not None:
+            tc["id"] = bad_call_id
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [tc]}}]})
+
+    async def scenario():
+        res = await run_probe(_provider(handler, native_tool_calling=True))
+        assert res["ok"] is False
+        assert res["steps"]["tool_call"]["ok"] is False
+        assert res["steps"]["tool_call"]["has_call_id"] is False
+        # Must stop immediately — never send a continuation with a fabricated ID.
+        assert calls["n"] == 2
+        assert "tool_continuation" not in res["steps"]
+
+    _run(scenario())
+
+
+def test_probe_fails_on_invalid_tool_name_or_marker():
+    from tools.arvan_tool_probe import run_probe
+
+    for bad_fn, bad_args in (
+        ("invented_tool__v1_0_0", '{"marker":"hamsafar-check"}'),
+        ("probe_echo__v9_0_0", '{"marker":"hamsafar-check"}'),
+        ("probe_echo__v1_0_0", '{"marker":"wrong-marker"}'),
+    ):
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request, _fn=bad_fn, _args=bad_args) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(200, json=_text_body("OK"))
+            return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+                {"id": "real-1", "type": "function", "function": {"name": _fn, "arguments": _args}}
+            ]}}]})
+
+        async def scenario():
+            res = await run_probe(_provider(handler, native_tool_calling=True))
+            assert res["ok"] is False
+            assert res["steps"]["tool_call"]["ok"] is False
+            assert calls["n"] == 2
+
+        _run(scenario())
+
+
+def test_probe_fails_on_empty_or_whitespace_final_answer_and_uses_exact_call_id():
+    from tools.arvan_tool_probe import run_probe
+
+    for final_content in ("", "   "):
+        calls = {"n": 0, "seen_cont": None}
+
+        def handler(request: httpx.Request, _final=final_content) -> httpx.Response:
+            calls["n"] += 1
+            body = json.loads(request.content)
+            if calls["n"] == 1:
+                return httpx.Response(200, json=_text_body("OK"))
+            if calls["n"] == 2:
+                return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+                    {"id": "arvan-exact-id-99", "type": "function",
+                     "function": {"name": "probe_echo__v1_0_0", "arguments": '{"marker":"hamsafar-check"}'}}
+                ]}}]})
+            calls["seen_cont"] = body["messages"]
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": _final}}]})
+
+        async def scenario():
+            res = await run_probe(_provider(handler, native_tool_calling=True))
+            assert res["ok"] is False
+            assert res["steps"]["tool_continuation"]["ok"] is False
+            cont = calls["seen_cont"]
+            assert cont[-2]["tool_calls"][0]["id"] == "arvan-exact-id-99"
+            assert cont[-1]["tool_call_id"] == "arvan-exact-id-99"
+
+        _run(scenario())

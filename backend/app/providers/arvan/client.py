@@ -181,46 +181,86 @@ class ArvanProvider:
             fwd, _ = build_tool_name_maps(request.tools)
         messages: list[dict] = []
         emitted_tool_call_ids: set[str] = set()
+        answered_tool_call_ids: set[str] = set()
         for message in request.messages:
             role = str(message.get("role") or "user")
             content = message.get("content")
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False) if content is not None else ""
-            if role == "assistant" and self._native_tool_calling and message.get("tool_calls"):
+            if role == "assistant" and self._native_tool_calling and message.get("tool_calls") is not None:
+                raw_calls = message["tool_calls"]
+                if not isinstance(raw_calls, list) or not raw_calls:
+                    raise ProviderProtocolError("Assistant tool_calls must be a non-empty list.")
                 encoded_calls: list[dict[str, Any]] = []
-                for call in message["tool_calls"]:
+                for call in raw_calls:
                     if not isinstance(call, dict):
-                        continue
-                    cid = str(call.get("id") or "")
-                    fn = call.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    t_ver = str(fn.get("version") or "")
-                    if (t_name, t_ver) in fwd:
-                        ext_name = fwd[(t_name, t_ver)]
-                    elif "@" in t_name:
-                        n, v = t_name.split("@", 1)
-                        ext_name = fwd.get((n, v), encode_provider_tool_name(n, v))
+                        raise ProviderProtocolError("Malformed assistant tool call entry.")
+                    raw_id = call.get("id")
+                    cid = raw_id.strip() if isinstance(raw_id, str) else ""
+                    if not cid:
+                        raise ProviderProtocolError("Assistant tool call is missing a valid id.")
+                    if cid in emitted_tool_call_ids:
+                        raise ProviderProtocolError("Duplicate assistant tool call id in history.")
+                    fn = call.get("function")
+                    if not isinstance(fn, dict):
+                        raise ProviderProtocolError("Assistant tool call is missing function metadata.")
+                    raw_name = fn.get("name")
+                    if not isinstance(raw_name, str) or not raw_name.strip():
+                        raise ProviderProtocolError("Assistant tool call is missing function name.")
+                    if "version" in fn and fn.get("version") is not None:
+                        t_name = raw_name
+                        t_ver = str(fn.get("version"))
+                    elif "@" in raw_name:
+                        t_name, t_ver = raw_name.split("@", 1)
                     else:
-                        ext_name = t_name if _VALID_PROVIDER_TOOL_NAME_RE.match(t_name) else encode_provider_tool_name(t_name, t_ver)
+                        t_name = raw_name
+                        t_ver = ""
+                    if (t_name, t_ver) not in fwd:
+                        raise ProviderProtocolError(
+                            "Assistant tool call is not in the allowlisted tool map."
+                        )
+                    ext_name = fwd[(t_name, t_ver)]
                     raw_args = fn.get("arguments")
-                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
-                    if cid:
-                        emitted_tool_call_ids.add(cid)
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except json.JSONDecodeError:
+                            raise ProviderProtocolError(
+                                "Assistant tool call arguments are not valid JSON."
+                            ) from None
+                        if not isinstance(parsed_args, dict):
+                            raise ProviderProtocolError(
+                                "Assistant tool call arguments must be a JSON object."
+                            )
+                        args_str = json.dumps(parsed_args, ensure_ascii=False)
+                    elif isinstance(raw_args, dict):
+                        args_str = json.dumps(raw_args, ensure_ascii=False)
+                    else:
+                        raise ProviderProtocolError(
+                            "Assistant tool call arguments must be a JSON object."
+                        )
+                    emitted_tool_call_ids.add(cid)
                     encoded_calls.append({
                         "id": cid,
                         "type": "function",
                         "function": {"name": ext_name, "arguments": args_str},
                     })
-                if encoded_calls:
-                    messages.append({
-                        "role": "assistant",
-                        "content": content or None,
-                        "tool_calls": encoded_calls,
-                    })
-                    continue
+                messages.append({
+                    "role": "assistant",
+                    "content": content or None,
+                    "tool_calls": encoded_calls,
+                })
+                continue
             if role == "tool":
-                cid = str(message.get("tool_call_id") or "")
-                if self._native_tool_calling and cid and cid in emitted_tool_call_ids:
+                raw_cid = message.get("tool_call_id")
+                cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+                if (
+                    self._native_tool_calling
+                    and cid
+                    and cid in emitted_tool_call_ids
+                    and cid not in answered_tool_call_ids
+                ):
+                    answered_tool_call_ids.add(cid)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": cid,
@@ -376,7 +416,8 @@ class ArvanProvider:
                     ) from None
             if not isinstance(arguments, dict):
                 raise ProviderProtocolError("Provider tool call arguments must be an object.")
-            call_id = str(raw["id"]) if raw.get("id") else None
+            raw_id = raw.get("id")
+            call_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
             proposals.append(
                 ToolCallProposal(
                     tool_name=tool_name,
