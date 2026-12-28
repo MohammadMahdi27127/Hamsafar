@@ -61,7 +61,7 @@ Canonical source: Architecture §47. `NN`=NOT NULL, `Y`=nullable. All ids `UUID`
 (Note: `conversation_id` and `title` from older §20 shape are not in canonical §47; conversation linkage is via `agent_run_id`/`source_message_id`. Proposals never create Tasks before approval.)
 
 ### planning_proposal_items
-`id UUID NN PK` · `user_id, proposal_id UUID NN` composite FK · `item_type VARCHAR(16) NN` task/reminder · `payload JSONB NN` schema-versioned, not yet a real Task · `schema_version VARCHAR(40) NN` · `position INTEGER NN ≥0` · `validation_status VARCHAR(16) NN` valid/invalid/needs_clarification · `created_at NN`
+`id UUID NN PK` · `user_id, proposal_id UUID NN` composite FK · `item_type VARCHAR(16) NN` task/reminder · `payload JSONB NN` schema-versioned, not yet a real Task · `schema_version VARCHAR(40) NN` · `position INTEGER NN ≥0` · `validation_status VARCHAR(32) NN` valid/invalid/needs_clarification · `created_at NN`
 
 ### tasks
 `id UUID NN PK` · `user_id UUID NN FK` · `title VARCHAR(240) NN` · `description TEXT Y` · `status VARCHAR(20) NN` pending/in_progress/completed/cancelled/archived · `priority SMALLINT NN` 1..5 default 3 · `start_at, due_at TIMESTAMPTZ Y` due≥start · `timezone VARCHAR(64) NN` IANA · `all_day BOOLEAN NN` · `source_type VARCHAR(24) NN` user/agent_proposal/calendar/import · `source_reference JSONB Y` versioned provenance, no fake polymorphic FK · `version BIGINT NN >0` server revision · `completed_at, deleted_at Y` · `created_at, updated_at NN`

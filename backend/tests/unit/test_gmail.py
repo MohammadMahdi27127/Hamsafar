@@ -62,6 +62,10 @@ class FakeGmail:
         self.last_verifier: str | None = None
         self.last_redirect_uri: str | None = None
         self.last_query: str | None = None
+        self.message_details: dict[str, dict] = {}
+        self.threads: dict[str, dict] = {}
+        self.modified_calls: list[tuple[str, list[str], list[str]]] = []
+        self.fail_list_error: GoogleApiError | None = None
 
     async def exchange_code(self, *, code, code_verifier, redirect_uri):
         self.last_verifier = code_verifier
@@ -85,6 +89,8 @@ class FakeGmail:
 
     async def list_messages(self, *, access_token, page_token=None, include_spam_trash=False,
                             query=None):
+        if self.fail_list_error is not None:
+            raise self.fail_list_error
         self.last_query = query
         offset = int(page_token) if page_token else 0
         page = self.messages[offset:offset + self.page_size]
@@ -94,7 +100,18 @@ class FakeGmail:
                            next_page_token=str(next_offset) if has_more else None)
 
     async def get_message(self, *, access_token, message_id, format="metadata"):
-        return {"id": message_id}
+        return dict(self.message_details.get(message_id, {"id": message_id}))
+
+    async def get_thread(self, *, access_token, thread_id, format="metadata"):
+        return dict(self.threads.get(thread_id, {"id": thread_id, "messages": []}))
+
+    async def modify_message(self, *, access_token, message_id,
+                             add_label_ids=None, remove_label_ids=None):
+        add = list(add_label_ids or [])
+        rem = list(remove_label_ids or [])
+        self.modified_calls.append((message_id, add, rem))
+        labels = ({"INBOX", "UNREAD"} | set(add)) - set(rem)
+        return {"id": message_id, "threadId": "t-1", "labelIds": sorted(labels)}
 
     async def list_history(self, *, access_token, start_history_id, page_token=None):
         if self.history_expired:
@@ -369,10 +386,228 @@ def test_gmail_tool_registration_and_user_scoping():
         "gmail.list_recent_messages",
         "gmail.search_messages",
         "gmail.get_message",
+        "gmail.get_thread",
+        "gmail.modify_labels",
     }
+    by_name = {m.tool_name: m for m in manifests}
+    assert by_name["gmail.modify_labels"].confirmation_policy == "always"
+    assert by_name["gmail.get_thread"].confirmation_policy == "never"
+    assert "gmail.send" not in names
     executors = make_gmail_executors(_Svc())
     executor = executors[("gmail.get_connection_status", GMAIL_TOOL_VERSION)]
     import asyncio
 
     result = asyncio.run(executor({}, {"user_id": "ctx-user"}))
     assert result["status"] == "ok" and result["user_seen"] == "ctx-user"
+
+
+def test_gmail_thread_html_fallback_and_untrusted_flag(tmp_path):
+    async def scenario(factory):
+        fake = FakeGmail()
+        html_body = base64.urlsafe_b64encode(
+            b"<html><style>.x{}</style><script>alert(1)</script><body>Hello <b>World</b></body></html>"
+        ).decode().rstrip("=")
+        fake.message_details["m-html"] = {
+            "id": "m-html",
+            "threadId": "t-html",
+            "labelIds": ["INBOX", "UNREAD"],
+            "snippet": "Hello World",
+            "payload": {
+                "mimeType": "multipart/alternative",
+                "headers": [{"name": "Subject", "value": "HTML Test"},
+                            {"name": "From", "value": "a@example.com"}],
+                "parts": [{"mimeType": "text/html", "body": {"data": html_body}}],
+            },
+        }
+        fake.threads["t-html"] = {
+            "id": "t-html",
+            "messages": [fake.message_details["m-html"]],
+        }
+        svc, conn = await _connect(factory, fake)
+        msg = await svc.get_message(USER, conn["id"], "m-html")
+        assert msg["untrusted_content"] is True
+        assert msg["is_unread"] is True
+        assert "Hello World" in msg["body_text"]
+        assert "alert(1)" not in msg["body_text"]
+        thread = await svc.get_thread(USER, conn["id"], "t-html")
+        assert thread["untrusted_content"] is True
+        assert thread["total"] == 1
+        assert thread["messages"][0]["subject"] == "HTML Test"
+
+    _run(scenario, tmp_path)
+
+
+def test_gmail_modify_labels_requires_opt_in_and_scope(tmp_path):
+    async def scenario(factory):
+        fake = FakeGmail()
+        svc, conn = await _connect(factory, fake)
+        # Read-only connection cannot modify labels.
+        with pytest.raises(ConflictAppError) as exc:
+            await svc.modify_message_labels(USER, conn["id"], "m0", remove_label_ids=["UNREAD"])
+        assert exc.value.code == "WRITE_NOT_ENABLED"
+
+        # Enable write with gmail.modify granted.
+        conn = await _enable_write(factory, fake, svc, conn)
+        assert conn["write_enabled"] is True
+
+        # Protected labels are rejected.
+        with pytest.raises(ValidationAppError):
+            await svc.modify_message_labels(USER, conn["id"], "m0", add_label_ids=["SENT"])
+
+        # Mark read & archive succeed.
+        updated = await svc.modify_message_labels(
+            USER, conn["id"], "m0", add_label_ids=["STARRED"], remove_label_ids=["UNREAD", "INBOX"]
+        )
+        assert updated["is_unread"] is False
+        assert "STARRED" in updated["label_ids"]
+        assert "INBOX" not in updated["label_ids"]
+        assert fake.modified_calls[-1] == ("m0", ["STARRED"], ["UNREAD", "INBOX"])
+
+        # Even write_enabled=True in DB without gmail.modify scope fails closed.
+        async with factory() as session:
+            row = await session.get(GmailConnection, uuid.UUID(conn["id"]))
+            row.granted_scopes = [SCOPE_OPENID, SCOPE_GMAIL_READONLY]
+            await session.commit()
+        with pytest.raises(ConflictAppError) as exc2:
+            await svc.modify_message_labels(USER, conn["id"], "m0", remove_label_ids=["UNREAD"])
+        assert exc2.value.code == "WRITE_NOT_ENABLED"
+
+    _run(scenario, tmp_path)
+
+
+def test_provider_specific_redirect_uri_guards():
+    cal_only = Settings(
+        environment="test",
+        database_url=None,
+        google_client_id="cid",
+        google_client_secret="sec",
+        google_calendar_redirect_uri="https://api.example.test/cal/cb",
+        token_kek=KEK,
+    )
+    assert cal_only.calendar_configured is True
+    assert cal_only.gmail_configured is False
+
+    gmail_only = Settings(
+        environment="test",
+        database_url=None,
+        google_client_id="cid",
+        google_client_secret="sec",
+        google_gmail_redirect_uri="https://api.example.test/gmail/cb",
+        token_kek=KEK,
+    )
+    assert gmail_only.gmail_configured is True
+    assert gmail_only.calendar_configured is False
+
+
+def test_gmail_auto_discovery_and_sync_intelligence_dedup(tmp_path):
+    async def scenario(factory):
+        from app.db.models.planner import IdempotencyRecord
+        from app.domains.message_intelligence.service import (
+            extract_from_gmail,
+            intelligence_to_proposal_items,
+        )
+        from app.domains.planner.service import PlannerService
+        from sqlalchemy import select
+
+        fake = FakeGmail()
+        body_raw = base64.urlsafe_b64encode(
+            b"Team meeting on 2026-12-30. Please send the report."
+        ).decode().rstrip("=")
+        fake.messages = [{"id": "m-intel"}]
+        fake.message_details["m-intel"] = {
+            "id": "m-intel",
+            "threadId": "t-intel",
+            "snippet": "Team meeting on 2026-12-30.",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "Subject", "value": "Meeting invite"},
+                    {"name": "From", "value": "boss@example.com"},
+                    {"name": "Date", "value": "2026-12-28T10:00:00+00:00"},
+                ],
+                "body": {"data": body_raw},
+            },
+        }
+        svc, conn = await _connect(factory, fake)
+        assert await svc.resolve_active_connection_id(USER) == conn["id"]
+
+        planner = PlannerService(factory)
+        first = await svc.sync_connection(
+            USER,
+            conn["id"],
+            run_intelligence=True,
+            extract_fn=extract_from_gmail,
+            to_proposal_items_fn=intelligence_to_proposal_items,
+            planner_service=planner,
+        )
+        assert first["status"] == "synced"
+        assert first["intelligence_processed"] == 1
+        assert first["proposals_created"] == 1
+        assert first["intelligence_skipped_dedup"] == 0
+
+        # Ensure raw body is NOT persisted in idempotency_records.
+        async with factory() as session:
+            markers = (await session.execute(
+                select(IdempotencyRecord).where(
+                    IdempotencyRecord.operation_scope == f"gmail.intelligence:{conn['id']}"
+                )
+            )).scalars().all()
+            assert len(markers) == 1
+            assert "Team meeting" not in str(markers[0].response_reference)
+
+        # Second incremental run with the same message ID skips duplicate processing.
+        fake.history_records = [{"messagesAdded": [{"message": {"id": "m-intel"}}]}]
+        fake.history_id = "101"
+        second = await svc.sync_connection(
+            USER,
+            conn["id"],
+            run_intelligence=True,
+            extract_fn=extract_from_gmail,
+            to_proposal_items_fn=intelligence_to_proposal_items,
+            planner_service=planner,
+        )
+        assert second["status"] == "synced"
+        assert second["intelligence_processed"] == 0
+        assert second["proposals_created"] == 0
+        assert second["intelligence_skipped_dedup"] == 1
+
+    _run(scenario, tmp_path)
+
+
+def test_gmail_worker_handler_maps_retryable_and_terminal_errors(tmp_path):
+    async def scenario(factory):
+        from app.workers.errors import RetryableJobError, TerminalJobError
+        from app.workers.infrastructure import _make_gmail_sync_handler
+        from app.workers.registry import JobContext
+
+        fake = FakeGmail()
+        svc, conn = await _connect(factory, fake)
+        handler = _make_gmail_sync_handler(factory, service_factory=lambda: svc)
+        ctx = JobContext(
+            job_id=uuid.uuid4(),
+            job_type="gmail.sync",
+            attempt_no=1,
+            worker_id="w-test",
+            user_id=uuid.UUID(USER),
+            idempotency_key="k1",
+            correlation_id=None,
+            schedule_name=None,
+            payload={"user_id": USER, "connection_id": conn["id"]},
+        )
+
+        # Transient rate_limited -> RetryableJobError
+        fake.fail_list_error = GoogleApiError("rate_limited", "slow down", retryable=True)
+        with pytest.raises(RetryableJobError):
+            await handler(ctx)
+
+        # Expired grant -> TerminalJobError (no endless retry loop)
+        fake.fail_list_error = None
+        async with factory() as session:
+            row = await session.get(GmailConnection, uuid.UUID(conn["id"]))
+            row.token_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+            await session.commit()
+        fake.refresh_invalid = True
+        with pytest.raises(TerminalJobError):
+            await handler(ctx)
+
+    _run(scenario, tmp_path)

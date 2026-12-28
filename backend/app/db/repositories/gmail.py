@@ -14,9 +14,14 @@ from app.db.models.gmail import GmailConnection, GmailSyncState
 
 
 async def get_connection(session: AsyncSession, user_id: uuid.UUID, connection_id: str | uuid.UUID):
+    try:
+        uid = _uid(user_id)
+        cid = _uid(connection_id)
+    except (ValueError, AttributeError, TypeError):
+        return None
     stmt = select(GmailConnection).where(
-        GmailConnection.user_id == _uid(user_id),
-        GmailConnection.id == _uid(connection_id))
+        GmailConnection.user_id == uid,
+        GmailConnection.id == cid)
     result = await session.execute(stmt)
     return result.scalars().first()
 

@@ -309,11 +309,13 @@ def intelligence_to_proposal_items(candidates: list[IntelligenceCandidate]) -> l
     results = []
     for i, cand in enumerate(candidates):
         if cand.intelligence_type == "event":
+            raw_start = cand.structured_payload.get("start_at")
+            raw_end = cand.structured_payload.get("end_at")
             payload = {
                 "title": cand.title,
                 "description": cand.description,
-                "start_at": cand.structured_payload.get("start_at"),
-                "end_at": cand.structured_payload.get("end_at"),
+                "start_at": _iso(raw_start) if isinstance(raw_start, datetime) else raw_start,
+                "end_at": _iso(raw_end) if isinstance(raw_end, datetime) else raw_end,
                 "timezone": cand.timezone,
             }
             results.append({
@@ -324,10 +326,11 @@ def intelligence_to_proposal_items(candidates: list[IntelligenceCandidate]) -> l
                 "validation_status": "valid" if payload.get("title") and payload.get("timezone") else "needs_clarification",
             })
         elif cand.intelligence_type == "task":
+            raw_due = cand.structured_payload.get("due_at")
             payload = {
                 "title": cand.title,
                 "description": cand.description,
-                "due_at": cand.structured_payload.get("due_at"),
+                "due_at": _iso(raw_due) if isinstance(raw_due, datetime) else raw_due,
                 "timezone": cand.timezone,
                 "priority": cand.structured_payload.get("priority", 3),
             }
@@ -339,10 +342,11 @@ def intelligence_to_proposal_items(candidates: list[IntelligenceCandidate]) -> l
                 "validation_status": "valid" if payload.get("title") and payload.get("due_at") else "needs_clarification",
             })
         elif cand.intelligence_type == "appointment":
+            raw_start = cand.structured_payload.get("start_at")
             payload = {
                 "title": cand.title,
                 "description": cand.description,
-                "start_at": cand.structured_payload.get("start_at"),
+                "start_at": _iso(raw_start) if isinstance(raw_start, datetime) else raw_start,
                 "timezone": cand.timezone,
             }
             results.append({

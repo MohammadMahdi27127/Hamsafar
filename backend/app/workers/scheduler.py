@@ -190,6 +190,43 @@ class SchedulerService:
         await session.flush()
         return scheduled
 
+    async def _schedule_connected_gmail_syncs(
+        self,
+        session: AsyncSession,
+        now: datetime,
+    ) -> list[dict]:
+        if not self._settings.gmail_configured:
+            return []
+        from app.db.models.gmail import GmailConnection
+
+        interval = max(60, int(self._settings.scheduler_interval_seconds))
+        bucket = int(now.timestamp()) // interval
+        conns = list(
+            (await session.execute(
+                select(GmailConnection).where(GmailConnection.status == "connected")
+            )).scalars()
+        )
+        enqueued: list[dict] = []
+        for conn in conns:
+            key = f"schedule:gmail.sync:{conn.id}:{bucket}"
+            job, created = await create_job_in_session(
+                session,
+                self._settings,
+                job_type="gmail.sync",
+                payload={"user_id": str(conn.user_id), "connection_id": str(conn.id)},
+                user_id=conn.user_id,
+                queue=queue_for_job_type("gmail.sync"),
+                idempotency_key=key,
+                available_at=now,
+                correlation_id=key[:100],
+                now=now,
+            )
+            if created:
+                snap = job_snapshot(job)
+                snap["outbox_created"] = True
+                enqueued.append(snap)
+        return enqueued
+
     async def tick(self, now: datetime | None = None) -> dict:
         now = ensure_utc(now) or self._now()
         await self.ensure_schedules(now)
@@ -197,6 +234,7 @@ class SchedulerService:
             async with session.begin():
                 recovery = await recover_jobs_in_session(session, self._settings, now=now)
                 scheduled = await self._schedule_due_in_session(session, now)
+                scheduled.extend(await self._schedule_connected_gmail_syncs(session, now))
         return {
             "owner": self._owner,
             "now": now.isoformat(),

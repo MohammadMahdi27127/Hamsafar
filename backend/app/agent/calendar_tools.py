@@ -98,7 +98,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
         _read_manifest(
             "calendar.get_events",
             "Read events from Google Calendar for the authenticated user. "
-            "Requires connection_id and an explicit time range (RFC3339).",
+            "Auto-discovers the active connection if connection_id is omitted.",
             _input(
                 {
                     "connection_id": {"type": "string", "minLength": 1},
@@ -110,7 +110,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 250, "default": 50},
                     "search_query": {"type": "string"},
                 },
-                ["connection_id", "time_min", "time_max", "timezone"],
+                ["time_min", "time_max", "timezone"],
             ),
         ),
         _read_manifest(
@@ -127,7 +127,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
                     },
                     "timezone": {"type": "string", "minLength": 1},
                 },
-                ["connection_id", "range", "timezone"],
+                ["range", "timezone"],
             ),
         ),
         _read_manifest(
@@ -142,7 +142,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
                     "timezone": {"type": "string", "minLength": 1},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
                 },
-                ["connection_id", "query", "timezone"],
+                ["query", "timezone"],
             ),
         ),
         _read_manifest(
@@ -157,7 +157,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
                     "timezone": {"type": "string", "minLength": 1},
                     "calendar_ids": {"type": "array", "items": {"type": "string"}},
                 },
-                ["connection_id", "time_min", "time_max", "timezone"],
+                ["time_min", "time_max", "timezone"],
             ),
         ),
         _read_manifest(
@@ -171,7 +171,7 @@ def calendar_read_tool_manifests() -> list[ToolManifest]:
                     "time_max": {"type": "string", "minLength": 1},
                     "timezone": {"type": "string", "minLength": 1},
                 },
-                ["connection_id", "time_min", "time_max", "timezone"],
+                ["time_min", "time_max", "timezone"],
             ),
         ),
     ]
@@ -196,7 +196,7 @@ def calendar_write_tool_manifests() -> list[ToolManifest]:
                     "all_day": {"type": "boolean"},
                     "calendar_id": {"type": "string"},
                 },
-                ["connection_id", "summary", "start", "end", "timezone"],
+                ["summary", "start", "end", "timezone"],
             ),
         ),
         _write_manifest(
@@ -217,7 +217,7 @@ def calendar_write_tool_manifests() -> list[ToolManifest]:
                     "end": {"type": "string"},
                     "timezone": {"type": "string"},
                 },
-                ["connection_id", "event_id"],
+                ["event_id"],
             ),
         ),
         _write_manifest(
@@ -231,7 +231,7 @@ def calendar_write_tool_manifests() -> list[ToolManifest]:
                     "calendar_id": {"type": "string"},
                     "etag": {"type": "string"},
                 },
-                ["connection_id", "event_id"],
+                ["event_id"],
             ),
             risk_level="high",
         ),
@@ -249,7 +249,7 @@ def calendar_write_tool_manifests() -> list[ToolManifest]:
                     "calendar_id": {"type": "string"},
                     "etag": {"type": "string"},
                 },
-                ["connection_id", "event_id", "new_start", "new_end", "timezone"],
+                ["event_id", "new_start", "new_end", "timezone"],
             ),
         ),
         _write_manifest(
@@ -262,7 +262,7 @@ def calendar_write_tool_manifests() -> list[ToolManifest]:
                     "connection_id": {"type": "string", "minLength": 1},
                     "proposal_id": {"type": "string", "minLength": 1},
                 },
-                ["connection_id", "proposal_id"],
+                ["proposal_id"],
             ),
         ),
     ]
@@ -296,6 +296,59 @@ def _ok_or_error(result: dict) -> dict:
 
 def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str, str], object]:
     """Return a dict mapping (tool_name, tool_version) -> executor coroutine."""
+    from app.providers.google.client import SCOPE_WRITE
+
+    async def _resolve_conn(user_id: str, connection_id: str | None) -> tuple[dict | None, dict | None]:
+        connections = await calendar_service.list_connections(user_id)
+        items = connections.get("items", [])
+        if connection_id:
+            conn = next((c for c in items if str(c.get("id")) == str(connection_id)), None)
+            if conn is None:
+                return None, _error_result("NOT_FOUND", "Calendar connection not found.")
+            return conn, None
+        connected = [c for c in items if c.get("status") == "connected"]
+        if not connected:
+            return None, _error_result(
+                "CALENDAR_NOT_CONNECTED",
+                "No active Google Calendar connection found for this user.",
+            )
+        if len(connected) > 1:
+            return None, _error_result(
+                "AMBIGUOUS_CONNECTION",
+                "Multiple active Google Calendar connections exist; specify connection_id.",
+            )
+        return connected[0], None
+
+    async def _require_write_conn(user_id: str, connection_id: str | None) -> tuple[str | None, dict | None]:
+        conn, err = await _resolve_conn(user_id, connection_id)
+        if err is not None or conn is None:
+            return None, err
+        if conn.get("status") == "revoked":
+            return None, _error_result("CONNECTION_REVOKED", "Calendar connection is revoked.")
+        scopes = list(conn.get("granted_scopes") or [])
+        if not conn.get("write_enabled") or SCOPE_WRITE not in scopes:
+            return None, _error_result(
+                "WRITE_NOT_ENABLED",
+                "Write access (opt-in and granted calendar scope) is not enabled for this connection.",
+            )
+        return str(conn["id"]), None
+
+    def _parse_aware(value: str | None):
+        if not value:
+            return None
+        from datetime import datetime, timezone as _tz
+        text = str(value).strip()
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            text = text + "T00:00:00+00:00"
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_tz.utc)
+        return dt.astimezone(_tz.utc)
 
     # -- read tools ----------------------------------------------------------
 
@@ -306,9 +359,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_get_events(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
+        conn, err = await _resolve_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn is None:
+            return err
         result = await calendar_service.get_events(
             user_id,
-            arguments["connection_id"],
+            str(conn["id"]),
             time_min=arguments["time_min"],
             time_max=arguments["time_max"],
             timezone=arguments["timezone"],
@@ -321,9 +377,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_get_events_for_range(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
+        conn, err = await _resolve_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn is None:
+            return err
         result = await calendar_service.get_events_for_range(
             user_id,
-            arguments["connection_id"],
+            str(conn["id"]),
             range_name=arguments["range"],
             timezone=arguments["timezone"],
         )
@@ -331,9 +390,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_search_events(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
+        conn, err = await _resolve_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn is None:
+            return err
         result = await calendar_service.search_events(
             user_id,
-            arguments["connection_id"],
+            str(conn["id"]),
             query=arguments["query"],
             timezone=arguments["timezone"],
             time_min=arguments.get("time_min"),
@@ -344,9 +406,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_get_free_busy(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
+        conn, err = await _resolve_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn is None:
+            return err
         result = await calendar_service.get_free_busy(
             user_id,
-            arguments["connection_id"],
+            str(conn["id"]),
             time_min=arguments["time_min"],
             time_max=arguments["time_max"],
             timezone=arguments["timezone"],
@@ -356,25 +421,20 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_get_conflicts_with_tasks(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
+        conn, err = await _resolve_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn is None:
+            return err
         result = await calendar_service.get_events(
             user_id,
-            arguments["connection_id"],
+            str(conn["id"]),
             time_min=arguments["time_min"],
             time_max=arguments["time_max"],
             timezone=arguments["timezone"],
         )
-        # Cross-reference against planner availability
+        # Cross-reference against planner availability using aware UTC datetimes
         try:
-            from datetime import datetime, timezone as _tz
-
-            def _parse(v: str) -> datetime:
-                v = v.strip()
-                if v.endswith("Z"):
-                    v = v[:-1] + "+00:00"
-                return datetime.fromisoformat(v)
-
-            t_min = _parse(arguments["time_min"])
-            t_max = _parse(arguments["time_max"])
+            t_min = _parse_aware(arguments["time_min"])
+            t_max = _parse_aware(arguments["time_max"])
             availability = await planner_service.availability(user_id, t_min, t_max)
             busy_tasks = availability.get("busy", [])
         except Exception:  # noqa: BLE001
@@ -383,21 +443,24 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
         events = result.get("events", [])
         conflicts: list[dict] = []
         for event in events:
-            ev_start = event.get("start")
-            ev_end = event.get("end")
+            ev_start = _parse_aware(event.get("start"))
+            ev_end = _parse_aware(event.get("end"))
+            if ev_start is None or ev_end is None:
+                continue
             for task_window in busy_tasks:
-                tw_start = task_window.get("start")
-                tw_end = task_window.get("end")
-                if ev_start and ev_end and tw_start and tw_end:
-                    if ev_start < tw_end and ev_end > tw_start:
-                        conflicts.append({
-                            "event_id": event.get("event_id"),
-                            "event_summary": event.get("summary"),
-                            "event_start": ev_start,
-                            "event_end": ev_end,
-                            "task_id": task_window.get("task_id"),
-                            "task_title": task_window.get("title"),
-                        })
+                tw_start = _parse_aware(task_window.get("start"))
+                tw_end = _parse_aware(task_window.get("end"))
+                if tw_start is None or tw_end is None:
+                    continue
+                if ev_start < tw_end and ev_end > tw_start:
+                    conflicts.append({
+                        "event_id": event.get("event_id"),
+                        "event_summary": event.get("summary"),
+                        "event_start": event.get("start"),
+                        "event_end": event.get("end"),
+                        "task_id": task_window.get("task_id"),
+                        "task_title": task_window.get("title"),
+                    })
         return {"status": "ok", "conflicts": conflicts, "total_events": len(events),
                 "total_conflicts": len(conflicts)}
 
@@ -405,23 +468,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_create_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
-        connections = await calendar_service.list_connections(user_id)
-        conn = next(
-            (c for c in connections.get("items", [])
-             if str(c.get("id")) == str(arguments["connection_id"])),
-            None,
-        )
-        if conn is None:
-            return _error_result("NOT_FOUND", "Calendar connection not found.")
-        if not conn.get("write_enabled"):
-            return _error_result(
-                "WRITE_NOT_ENABLED",
-                "Write access is not enabled for this connection. "
-                "Ask the user to enable write access first.",
-            )
+        conn_id, err = await _require_write_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn_id is None:
+            return err
         result = await calendar_service.create_event(
             user_id,
-            arguments["connection_id"],
+            conn_id,
             summary=arguments["summary"],
             start=arguments["start"],
             end=arguments["end"],
@@ -435,24 +487,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_update_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
-        connections = await calendar_service.list_connections(user_id)
-        conn = next(
-            (c for c in connections.get("items", [])
-             if str(c.get("id")) == str(arguments["connection_id"])),
-            None,
-        )
-        if conn is None:
-            return _error_result("NOT_FOUND", "Calendar connection not found.")
-        if not conn.get("write_enabled"):
-            return _error_result(
-                "WRITE_NOT_ENABLED",
-                "Write access is not enabled for this connection. "
-                "Ask the user to enable write access first.",
-            )
+        conn_id, err = await _require_write_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn_id is None:
+            return err
         # Build patch dict: only fields explicitly present in arguments
         # (excluding routing/meta fields). CRITICAL: absent fields must NOT
         # be sent — this is PATCH, not PUT.
-        _excluded = {"connection_id", "event_id", "calendar_id", "etag"}
         _patchable = {"summary", "description", "location", "start", "end", "timezone"}
         patch_fields = {
             k: v for k, v in arguments.items()
@@ -460,7 +500,7 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
         }
         result = await calendar_service.patch_event(
             user_id,
-            arguments["connection_id"],
+            conn_id,
             event_id=arguments["event_id"],
             patch_fields=patch_fields,
             calendar_id=arguments.get("calendar_id"),
@@ -470,23 +510,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_delete_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
-        connections = await calendar_service.list_connections(user_id)
-        conn = next(
-            (c for c in connections.get("items", [])
-             if str(c.get("id")) == str(arguments["connection_id"])),
-            None,
-        )
-        if conn is None:
-            return _error_result("NOT_FOUND", "Calendar connection not found.")
-        if not conn.get("write_enabled"):
-            return _error_result(
-                "WRITE_NOT_ENABLED",
-                "Write access is not enabled for this connection. "
-                "Ask the user to enable write access first.",
-            )
+        conn_id, err = await _require_write_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn_id is None:
+            return err
         result = await calendar_service.delete_event(
             user_id,
-            arguments["connection_id"],
+            conn_id,
             event_id=arguments["event_id"],
             calendar_id=arguments.get("calendar_id"),
             etag=arguments.get("etag"),
@@ -495,23 +524,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_move_event(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
-        connections = await calendar_service.list_connections(user_id)
-        conn = next(
-            (c for c in connections.get("items", [])
-             if str(c.get("id")) == str(arguments["connection_id"])),
-            None,
-        )
-        if conn is None:
-            return _error_result("NOT_FOUND", "Calendar connection not found.")
-        if not conn.get("write_enabled"):
-            return _error_result(
-                "WRITE_NOT_ENABLED",
-                "Write access is not enabled for this connection. "
-                "Ask the user to enable write access first.",
-            )
+        conn_id, err = await _require_write_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn_id is None:
+            return err
         result = await calendar_service.move_event(
             user_id,
-            arguments["connection_id"],
+            conn_id,
             event_id=arguments["event_id"],
             new_start=arguments["new_start"],
             new_end=arguments["new_end"],
@@ -523,23 +541,12 @@ def make_calendar_executors(calendar_service, planner_service) -> dict[tuple[str
 
     async def exec_create_events_from_approved_plan(arguments: dict, context: dict) -> dict:
         user_id = context["user_id"]
-        connections = await calendar_service.list_connections(user_id)
-        conn = next(
-            (c for c in connections.get("items", [])
-             if str(c.get("id")) == str(arguments["connection_id"])),
-            None,
-        )
-        if conn is None:
-            return _error_result("NOT_FOUND", "Calendar connection not found.")
-        if not conn.get("write_enabled"):
-            return _error_result(
-                "WRITE_NOT_ENABLED",
-                "Write access is not enabled for this connection. "
-                "Ask the user to enable write access first.",
-            )
+        conn_id, err = await _require_write_conn(user_id, arguments.get("connection_id"))
+        if err is not None or conn_id is None:
+            return err
         result = await calendar_service.sync_approved_plan(
             user_id,
-            arguments["connection_id"],
+            conn_id,
             arguments["proposal_id"],
         )
         return {"status": "ok", **result}

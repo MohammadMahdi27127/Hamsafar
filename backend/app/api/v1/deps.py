@@ -112,7 +112,13 @@ def get_gmail_service(request: Request):
             client_id=settings.google_client_id or "",
             client_secret=settings.google_client_secret or "")
 
-    service = GmailService(runtime.session_factory, settings, encryptor, client_factory)
+    from app.workers.jobs import JobService
+    job_service = getattr(request.app.state, "job_service", None) or JobService(
+        runtime.session_factory, settings=settings
+    )
+    service = GmailService(
+        runtime.session_factory, settings, encryptor, client_factory, job_service=job_service
+    )
     request.app.state.gmail_service = service
     return service
 

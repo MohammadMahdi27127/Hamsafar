@@ -111,6 +111,7 @@ async def trigger_sync(connection_id: str, body: dict | None = Body(default=None
                        job_service=Depends(get_job_service)):
     key = _require_key(idempotency_key)
     user_id = _user_id(identity)
+    await service.assert_connection(user_id, connection_id)
 
     job, created = await job_service.create_job(
         job_type="gmail.sync",
@@ -186,7 +187,21 @@ async def extract_intelligence(
         "snippet": fetched.get("snippet"),
     }
     raw_candidates = list(service["extract_from_gmail"](message))
-    proposal_items = list(service["intelligence_to_proposal_items"](raw_candidates))
+    raw_items = list(service["intelligence_to_proposal_items"](raw_candidates))
+    proposal_items: list[dict] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("item_type")
+        payload = dict(item.get("payload") or {})
+        if item_type not in ("task", "reminder"):
+            item_type = "task"
+            payload.setdefault("kind", "calendar_event")
+            if "due_at" not in payload and payload.get("end_at"):
+                payload["due_at"] = payload["end_at"]
+            elif "due_at" not in payload and payload.get("start_at"):
+                payload["due_at"] = payload["start_at"]
+        proposal_items.append({**item, "item_type": item_type, "position": idx, "payload": payload})
     if not proposal_items:
         raise ValidationAppError("No intelligence candidates were extracted from the message.",
                                   details=[{"field": "gmail_message_id", "type": "no_candidates"}])

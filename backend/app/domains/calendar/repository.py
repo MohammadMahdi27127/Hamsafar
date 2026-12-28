@@ -16,9 +16,14 @@ def _uid(value: str | uuid.UUID) -> uuid.UUID:
 
 
 async def get_connection(session: AsyncSession, user_id, connection_id) -> CalendarConnection | None:
+    try:
+        cid = _uid(connection_id)
+        uid = _uid(user_id)
+    except (ValueError, AttributeError, TypeError):
+        return None
     result = await session.execute(select(CalendarConnection).where(
-        CalendarConnection.id == _uid(connection_id),
-        CalendarConnection.user_id == _uid(user_id),
+        CalendarConnection.id == cid,
+        CalendarConnection.user_id == uid,
     ).execution_options(populate_existing=True))
     return result.scalar_one_or_none()
 

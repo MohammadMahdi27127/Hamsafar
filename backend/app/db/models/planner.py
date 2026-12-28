@@ -113,7 +113,7 @@ class PlanningProposalItem(Base):
     payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=dict)
     schema_version: Mapped[str] = mapped_column(String(40), nullable=False, default="1.0")
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    validation_status: Mapped[str] = mapped_column(String(16), nullable=False, default="valid")
+    validation_status: Mapped[str] = mapped_column(String(32), nullable=False, default="valid")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
 
 

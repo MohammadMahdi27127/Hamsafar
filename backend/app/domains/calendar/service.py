@@ -274,10 +274,10 @@ class CalendarService:
         if self._crypto is None:
             raise DependencyUnavailableError(
                 "Token encryption is not configured (set HAMSAFAR_TOKEN_KEK).")
-        if not self._settings.google_configured:
+        if not self._settings.calendar_configured:
             raise DependencyUnavailableError(
                 "Google Calendar is not configured (GOOGLE_CLIENT_ID / "
-                "GOOGLE_CLIENT_SECRET / GOOGLE_REDIRECT_URI).")
+                "GOOGLE_CLIENT_SECRET / GOOGLE_CALENDAR_REDIRECT_URI).")
 
     def _client(self) -> GoogleCalendarClient:
         return self._client_factory()
@@ -548,6 +548,9 @@ class CalendarService:
             conn = await repo.get_connection(session, user_id, connection_id)
             if conn is None:
                 raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
             try:
                 access, refresh = self._decrypt(conn)
             except TokenCryptoError as exc:
@@ -1321,6 +1324,40 @@ class CalendarService:
     # New AI tool methods (calendar_tools.py executors call these)
     # -------------------------------------------------------------------------
 
+    async def _require_write_connection(self, user_id, connection_id) -> None:
+        async with self._factory() as session:
+            conn = await repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Calendar connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Calendar connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            scopes = list(conn.granted_scopes or [])
+            if not conn.write_enabled or SCOPE_WRITE not in scopes:
+                raise ConflictAppError(
+                    "Write access is not enabled for this connection.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+    async def resolve_active_connection_id(self, user_id, connection_id: str | None = None) -> str:
+        """Return an explicit connection_id or auto-discover the user's single
+        active connected Google Calendar connection."""
+        if connection_id:
+            return str(connection_id)
+        result = await self.list_connections(user_id)
+        connected = [c for c in result.get("items", []) if c.get("status") == "connected"]
+        if not connected:
+            raise ConflictAppError(
+                "No active Google Calendar connection found for this user.",
+                code="CALENDAR_NOT_CONNECTED",
+            )
+        if len(connected) > 1:
+            raise ConflictAppError(
+                "Multiple Google Calendar connections found; specify connection_id.",
+                code="AMBIGUOUS_CONNECTION",
+            )
+        return str(connected[0]["id"])
+
     async def get_connection_status(self, user_id) -> dict:
         """Return connection metadata without any token material."""
         result = await self.list_connections(user_id)
@@ -1338,14 +1375,15 @@ class CalendarService:
                 if state is not None and state.last_synced_at is not None:
                     last_synced = state.last_synced_at.isoformat()
         if connected:
+            scopes = list(connected.get("granted_scopes") or [])
             return {
                 "connected": True,
                 "connection": connected,
                 "capabilities": {
-                    "read": True,
-                    "write": bool(connected.get("write_enabled")),
+                    "read": (SCOPE_READONLY in scopes or SCOPE_WRITE in scopes),
+                    "write": bool(connected.get("write_enabled") and SCOPE_WRITE in scopes),
                 },
-                "granted_scopes": connected.get("granted_scopes", []),
+                "granted_scopes": scopes,
                 "last_synced": last_synced,
             }
         elif items:
@@ -1701,19 +1739,8 @@ class CalendarService:
                 details=[{"field": "summary", "type": "INVALID_VALUE"}],
             )
 
-        # Check write access
-        async with self._factory() as session:
-            conn = await repo.get_connection(session, user_id, connection_id)
-            if conn is None:
-                raise NotFoundAppError("Calendar connection not found.")
-            if conn.status == "revoked":
-                raise ConflictAppError("Calendar connection is revoked.",
-                                       code="CONNECTION_REVOKED")
-            if not conn.write_enabled:
-                raise ConflictAppError(
-                    "Write access is not enabled for this connection.",
-                    code="WRITE_NOT_ENABLED",
-                )
+        # Check write opt-in AND actual granted write scope.
+        await self._require_write_connection(user_id, connection_id)
 
         # Validate start/end order (and that timestamps actually parse).
         if all_day:
@@ -1792,19 +1819,8 @@ class CalendarService:
         4. Calls client.patch_event() with If-Match etag.
         5. On 412 ETag conflict, returns error_code="ETAG_CONFLICT".
         """
-        # Check write access
-        async with self._factory() as session:
-            conn = await repo.get_connection(session, user_id, connection_id)
-            if conn is None:
-                raise NotFoundAppError("Calendar connection not found.")
-            if conn.status == "revoked":
-                raise ConflictAppError("Calendar connection is revoked.",
-                                       code="CONNECTION_REVOKED")
-            if not conn.write_enabled:
-                raise ConflictAppError(
-                    "Write access is not enabled for this connection.",
-                    code="WRITE_NOT_ENABLED",
-                )
+        # Check write opt-in AND actual granted write scope.
+        await self._require_write_connection(user_id, connection_id)
 
         access = await self._resolve_access_token(user_id, connection_id)
         cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
@@ -1910,19 +1926,8 @@ class CalendarService:
         Uses If-Match when etag is provided.
         Returns structured errors for 412 (ETAG_CONFLICT) and 404 (EVENT_NOT_FOUND).
         """
-        # Check write access
-        async with self._factory() as session:
-            conn = await repo.get_connection(session, user_id, connection_id)
-            if conn is None:
-                raise NotFoundAppError("Calendar connection not found.")
-            if conn.status == "revoked":
-                raise ConflictAppError("Calendar connection is revoked.",
-                                       code="CONNECTION_REVOKED")
-            if not conn.write_enabled:
-                raise ConflictAppError(
-                    "Write access is not enabled for this connection.",
-                    code="WRITE_NOT_ENABLED",
-                )
+        # Check write opt-in AND actual granted write scope.
+        await self._require_write_connection(user_id, connection_id)
 
         access = await self._resolve_access_token(user_id, connection_id)
         cal_id = calendar_id or await self._selected_calendar(user_id, connection_id, access)
@@ -2008,19 +2013,8 @@ class CalendarService:
         - Creates CalendarSyncRecord for each pushed task.
         - Returns summary: total, pushed, skipped, errors.
         """
-        # Check write access
-        async with self._factory() as session:
-            conn = await repo.get_connection(session, user_id, connection_id)
-            if conn is None:
-                raise NotFoundAppError("Calendar connection not found.")
-            if conn.status == "revoked":
-                raise ConflictAppError("Calendar connection is revoked.",
-                                       code="CONNECTION_REVOKED")
-            if not conn.write_enabled:
-                raise ConflictAppError(
-                    "Write access is not enabled for this connection.",
-                    code="WRITE_NOT_ENABLED",
-                )
+        # Check write opt-in AND actual granted write scope.
+        await self._require_write_connection(user_id, connection_id)
 
         # Load the proposal and verify ownership / status
         async with self._factory() as session:

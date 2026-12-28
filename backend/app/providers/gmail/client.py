@@ -73,6 +73,11 @@ class GoogleGmailClient(Protocol):
                           format: str = "metadata") -> dict: ...
     async def list_history(self, *, access_token: str, start_history_id: str,
                            page_token: str | None = None) -> HistoryPage: ...
+    async def get_thread(self, *, access_token: str, thread_id: str,
+                         format: str = "metadata") -> dict: ...
+    async def modify_message(self, *, access_token: str, message_id: str,
+                             add_label_ids: list[str] | None = None,
+                             remove_label_ids: list[str] | None = None) -> dict: ...
 
 
 def _map_status(status: int, payload: dict | None) -> GoogleApiError:
@@ -139,11 +144,14 @@ class GoogleHttpGmailClient:
         if resp.status_code not in (200, 204):
             raise _map_status(resp.status_code, {})
 
-    async def _request(self, method, url, *, access_token, params=None) -> httpx.Response:
+    async def _request(self, method, url, *, access_token, params=None,
+                       json_body=None) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"}
         try:
             async with self._client() as client:
-                resp = await client.request(method, url, params=params, headers=headers)
+                resp = await client.request(
+                    method, url, params=params, json=json_body, headers=headers
+                )
         except httpx.HTTPError as exc:
             raise GoogleApiError("unavailable", "gmail endpoint unreachable", retryable=True) from exc
         if resp.status_code >= 400:
@@ -207,3 +215,22 @@ class GoogleHttpGmailClient:
         return HistoryPage(items=list(payload.get("history", [])),
                            history_id=payload.get("historyId"),
                            next_page_token=payload.get("nextPageToken"))
+
+    async def get_thread(self, *, access_token: str, thread_id: str,
+                         format: str = "metadata") -> dict:
+        resp = await self._request(
+            "GET", f"{GOOGLE_GMAIL_API_BASE}/users/me/threads/{thread_id}",
+            access_token=access_token, params={"format": format})
+        return resp.json()
+
+    async def modify_message(self, *, access_token: str, message_id: str,
+                             add_label_ids: list[str] | None = None,
+                             remove_label_ids: list[str] | None = None) -> dict:
+        body = {
+            "addLabelIds": list(add_label_ids or []),
+            "removeLabelIds": list(remove_label_ids or []),
+        }
+        resp = await self._request(
+            "POST", f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{message_id}/modify",
+            access_token=access_token, json_body=body)
+        return resp.json()

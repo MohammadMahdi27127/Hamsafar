@@ -36,12 +36,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
+import re
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
@@ -74,10 +77,17 @@ _TOKEN_SKEW = timedelta(seconds=60)
 #: Bounded pagination: at most this many provider pages per sync run so an
 #: unbounded mailbox is never loaded into memory in one pass.
 _MAX_SYNC_PAGES = 10
+_MAX_INTELLIGENCE_MESSAGES = 25
+_INTELLIGENCE_DEDUP_RETENTION = timedelta(days=90)
+_MAX_LABELS_PER_MODIFY = 10
+_FORBIDDEN_MODIFY_LABELS = frozenset({"SENT", "DRAFT", "CHAT"})
 #: Agent read-tool bounds (Phase B): never load an unbounded mailbox, and
 #: never emit an unbounded message body to the model.
 _MAX_LIST_RESULTS = 50
+_MAX_THREAD_MESSAGES = 20
 _MAX_MESSAGE_CHARS = 20000
+_TAG_RE = re.compile(r"<[^>]+>")
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 
 
 def _now() -> datetime:
@@ -113,21 +123,24 @@ def _serialize_connection(conn: GmailConnection) -> dict:
 class GmailService:
     def __init__(self, session_factory, settings: Settings,
                  encryptor: EnvelopeEncryptor | None,
-                 client_factory) -> None:
+                 client_factory,
+                 *,
+                 job_service=None) -> None:
         self._factory = session_factory
         self._settings = settings
         self._crypto = encryptor
         self._client_factory = client_factory  # () -> GoogleGmailClient
+        self._job_service = job_service
 
     # -- configuration guards -------------------------------------------------
     def _require_configured(self) -> None:
         if self._crypto is None:
             raise DependencyUnavailableError(
                 "Token encryption is not configured (set HAMSAFAR_TOKEN_KEK).")
-        if not self._settings.google_configured:
+        if not self._settings.gmail_configured:
             raise DependencyUnavailableError(
                 "Gmail is not configured (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / "
-                "GOOGLE_REDIRECT_URI).")
+                "GOOGLE_GMAIL_REDIRECT_URI).")
 
     def _client(self) -> GoogleGmailClient:
         return self._client_factory()
@@ -324,7 +337,49 @@ class GmailService:
                 granted_write and (prior_write_enabled or bool(payload.get("write"))))
             await session.commit()
             await session.refresh(conn)
-            return _serialize_connection(conn)
+            serialized = _serialize_connection(conn)
+        if self._job_service is not None:
+            # Schedule initial durable sync through the existing JobService/Outbox.
+            stamp = serialized.get("connected_at") or _now().isoformat()
+            try:
+                await self._job_service.create_job(
+                    job_type="gmail.sync",
+                    payload={"user_id": str(user_id), "connection_id": serialized["id"]},
+                    user_id=str(user_id),
+                    idempotency_key=f"gmail.initial:{serialized['id']}:{stamp}",
+                    queue="default",
+                )
+            except Exception:  # noqa: BLE001 - never block OAuth completion on enqueue hiccup
+                pass
+        return serialized
+
+    async def assert_connection(self, user_id, connection_id) -> None:
+        """Ownership guard used before enqueueing durable Gmail jobs."""
+        async with self._factory() as session:
+            conn = await gmail_repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Gmail connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Gmail connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+
+    async def resolve_active_connection_id(self, user_id, connection_id: str | None = None) -> str:
+        """Return explicit connection_id or auto-discover the user's single active connection."""
+        if connection_id:
+            return str(connection_id)
+        items = (await self.list_connections(user_id)).get("items", [])
+        connected = [c for c in items if c.get("status") == "connected"]
+        if not connected:
+            raise ConflictAppError(
+                "No active Gmail connection found for this user.",
+                code="GMAIL_NOT_CONNECTED",
+            )
+        if len(connected) > 1:
+            raise ConflictAppError(
+                "Multiple Gmail connections found; specify connection_id.",
+                code="AMBIGUOUS_CONNECTION",
+            )
+        return str(connected[0]["id"])
 
     async def list_connections(self, user_id) -> dict:
         async with self._factory() as session:
@@ -338,14 +393,25 @@ class GmailService:
         items = result.get("items", [])
         connected = next((c for c in items if c.get("status") == "connected"), None)
         chosen = connected or (items[0] if items else None)
+        scopes = list((connected or {}).get("granted_scopes") or [])
+        can_read = bool(
+            connected is not None
+            and (SCOPE_GMAIL_READONLY in scopes or SCOPE_GMAIL_MODIFY in scopes)
+        )
+        can_write = bool(
+            connected is not None
+            and connected.get("write_enabled")
+            and SCOPE_GMAIL_MODIFY in scopes
+        )
         return {
             "connected": connected is not None,
             "connection": chosen,
             "capabilities": {
-                "read": connected is not None,
-                "write": bool(connected and connected.get("write_enabled")),
+                "read": can_read,
+                "write": can_write,
+                "send": False,  # gmail.send is not configured/requested
             },
-            "granted_scopes": (connected or {}).get("granted_scopes", []),
+            "granted_scopes": scopes,
             "last_synced": (connected or {}).get("last_synced_at"),
         }
 
@@ -361,6 +427,7 @@ class GmailService:
     def _normalize_metadata(cls, message: dict) -> dict:
         """Bounded metadata only — no message bodies leak from list tools."""
         h = cls._header_map(message)
+        label_ids = [str(x) for x in (message.get("labelIds") or []) if x]
         return {
             "message_id": message.get("id"),
             "thread_id": message.get("threadId"),
@@ -368,35 +435,46 @@ class GmailService:
             "from": h.get("from"),
             "date": h.get("date"),
             "snippet": (message.get("snippet") or "")[:280],
+            "label_ids": label_ids,
+            "is_unread": "UNREAD" in label_ids,
         }
 
     @staticmethod
     def _decode_part_text(part: dict, *, limit: int) -> str:
-        """Best-effort recursive text/plain decoding of a Gmail MIME tree.
+        """Best-effort recursive MIME decoding (text/plain preferred, safe
+        tag-stripped text/html fallback). Output is truncated to ``limit``
+        characters and must always be treated as untrusted data."""
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
 
-        Mail content is untrusted: callers must not treat it as
-        instructions. Output is truncated to ``limit`` characters.
-        """
-        collected: list[str] = []
+        def decode_body(data_raw: object) -> str:
+            try:
+                data = str(data_raw)
+                padded = data + "=" * (-len(data) % 4)
+                return base64.urlsafe_b64decode(padded).decode("utf-8", "replace")
+            except (ValueError, TypeError):
+                return ""
 
         def walk(node: dict) -> None:
-            if len("".join(collected)) >= limit:
+            if len("".join(plain_parts)) >= limit and plain_parts:
                 return
-            mime = str(node.get("mimeType") or "")
+            mime = str(node.get("mimeType") or "").lower().split(";", 1)[0].strip()
             body = node.get("body") or {}
             if mime == "text/plain" and body.get("data"):
-                try:
-                    data = str(body["data"])
-                    padded = data + "=" * (-len(data) % 4)
-                    collected.append(base64.urlsafe_b64decode(padded).decode("utf-8", "replace"))
-                except (ValueError, TypeError):
-                    pass
+                plain_parts.append(decode_body(body["data"]))
+            elif mime == "text/html" and body.get("data"):
+                raw_html = decode_body(body["data"])
+                cleaned = _SCRIPT_STYLE_RE.sub(" ", raw_html)
+                cleaned = html.unescape(_TAG_RE.sub(" ", cleaned))
+                html_parts.append(" ".join(cleaned.split()))
             for child in node.get("parts") or []:
                 if isinstance(child, dict):
                     walk(child)
 
         walk(part or {})
-        return "".join(collected)[:limit]
+        if plain_parts:
+            return "".join(plain_parts)[:limit]
+        return "\n".join(html_parts)[:limit]
 
     async def _fetch_metadata(self, access: str, message_id: str) -> dict:
         detail = await self._client().get_message(
@@ -411,13 +489,7 @@ class GmailService:
         bound = max(1, min(int(max_results or 20), _MAX_LIST_RESULTS))
         if query is not None and len(str(query)) > 500:
             raise ValidationAppError("query must not exceed 500 characters.")
-        async with self._factory() as session:
-            conn = await gmail_repo.get_connection(session, user_id, connection_id)
-            if conn is None:
-                raise NotFoundAppError("Gmail connection not found.")
-            if conn.status == "revoked":
-                raise ConflictAppError("Gmail connection is revoked.",
-                                       code="CONNECTION_REVOKED")
+        await self._require_read_connection(user_id, connection_id)
         access = await self._resolve_access_token(user_id, connection_id)
         page = await self._client().list_messages(
             access_token=access, query=(query or None))
@@ -429,9 +501,7 @@ class GmailService:
             "has_more": page.next_page_token is not None or len(page.items) > bound,
         }
 
-    async def get_message(self, user_id, connection_id, message_id: str) -> dict:
-        """One message with a bounded, decoded text/plain body (untrusted)."""
-        self._require_configured()
+    async def _require_read_connection(self, user_id, connection_id) -> None:
         async with self._factory() as session:
             conn = await gmail_repo.get_connection(session, user_id, connection_id)
             if conn is None:
@@ -439,13 +509,106 @@ class GmailService:
             if conn.status == "revoked":
                 raise ConflictAppError("Gmail connection is revoked.",
                                        code="CONNECTION_REVOKED")
+            scopes = list(conn.granted_scopes or [])
+            if SCOPE_GMAIL_READONLY not in scopes and SCOPE_GMAIL_MODIFY not in scopes:
+                raise ConflictAppError(
+                    "Gmail read scope is not granted for this connection.",
+                    code="MISSING_SCOPE",
+                )
+
+    async def _require_write_connection(self, user_id, connection_id) -> None:
+        async with self._factory() as session:
+            conn = await gmail_repo.get_connection(session, user_id, connection_id)
+            if conn is None:
+                raise NotFoundAppError("Gmail connection not found.")
+            if conn.status == "revoked":
+                raise ConflictAppError("Gmail connection is revoked.",
+                                       code="CONNECTION_REVOKED")
+            scopes = list(conn.granted_scopes or [])
+            if not conn.write_enabled or SCOPE_GMAIL_MODIFY not in scopes:
+                raise ConflictAppError(
+                    "Gmail modify access (opt-in and granted gmail.modify scope) is not enabled.",
+                    code="WRITE_NOT_ENABLED",
+                )
+
+    async def get_message(self, user_id, connection_id, message_id: str) -> dict:
+        """One message with a bounded, decoded body (marked untrusted)."""
+        self._require_configured()
+        await self._require_read_connection(user_id, connection_id)
         access = await self._resolve_access_token(user_id, connection_id)
         detail = await self._client().get_message(
             access_token=access, message_id=message_id, format="full")
         payload = self._normalize_metadata(detail)
         payload["body_text"] = self._decode_part_text(
             detail.get("payload") or {}, limit=_MAX_MESSAGE_CHARS)
+        payload["untrusted_content"] = True
         return payload
+
+    async def get_thread(self, user_id, connection_id, thread_id: str, *,
+                         max_messages: int = 20) -> dict:
+        """Bounded thread read with decoded text bodies (untrusted)."""
+        self._require_configured()
+        await self._require_read_connection(user_id, connection_id)
+        bound = max(1, min(int(max_messages or 20), _MAX_THREAD_MESSAGES))
+        access = await self._resolve_access_token(user_id, connection_id)
+        detail = await self._client().get_thread(
+            access_token=access, thread_id=thread_id, format="full")
+        raw_messages = list(detail.get("messages") or [])
+        normalized: list[dict] = []
+        for msg in raw_messages[:bound]:
+            item = self._normalize_metadata(msg)
+            item["body_text"] = self._decode_part_text(
+                msg.get("payload") or {}, limit=max(500, _MAX_MESSAGE_CHARS // max(1, min(len(raw_messages), bound))))
+            normalized.append(item)
+        return {
+            "thread_id": detail.get("id") or thread_id,
+            "messages": normalized,
+            "total": len(normalized),
+            "truncated": len(raw_messages) > bound,
+            "untrusted_content": True,
+        }
+
+    async def modify_message_labels(
+        self,
+        user_id,
+        connection_id,
+        message_id: str,
+        *,
+        add_label_ids: list[str] | None = None,
+        remove_label_ids: list[str] | None = None,
+    ) -> dict:
+        """Apply/remove Gmail labels (mark read/unread, archive, etc.).
+
+        Requires explicit write_enabled opt-in AND actual gmail.modify scope.
+        Never grants or implies gmail.send.
+        """
+        self._require_configured()
+        await self._require_write_connection(user_id, connection_id)
+        add = [str(x).strip() for x in (add_label_ids or []) if str(x).strip()]
+        rem = [str(x).strip() for x in (remove_label_ids or []) if str(x).strip()]
+        if not add and not rem:
+            raise ValidationAppError("At least one label to add or remove is required.")
+        if len(add) > _MAX_LABELS_PER_MODIFY or len(rem) > _MAX_LABELS_PER_MODIFY:
+            raise ValidationAppError(f"At most {_MAX_LABELS_PER_MODIFY} labels may be modified at once.")
+        forbidden = (set(add) | set(rem)) & _FORBIDDEN_MODIFY_LABELS
+        if forbidden:
+            raise ValidationAppError(
+                f"Modifying protected Gmail labels is not allowed: {sorted(forbidden)}."
+            )
+        access = await self._resolve_access_token(user_id, connection_id)
+        updated = await self._client().modify_message(
+            access_token=access,
+            message_id=message_id,
+            add_label_ids=add,
+            remove_label_ids=rem,
+        )
+        label_ids = [str(x) for x in (updated.get("labelIds") or []) if x]
+        return {
+            "message_id": updated.get("id") or message_id,
+            "thread_id": updated.get("threadId"),
+            "label_ids": label_ids,
+            "is_unread": "UNREAD" in label_ids,
+        }
 
     async def disconnect(self, user_id, connection_id) -> dict:
         async with self._factory() as session:
@@ -532,21 +695,37 @@ class GmailService:
             return conn.history_id if conn is not None else None
 
     async def _initial_sync(self, user_id, connection_id, access: str,
-                            client, summary: dict) -> None:
+                            client, summary: dict) -> list[str]:
         """Bounded paginated enumeration; stores the current historyId as the
         durable cursor so the next run is incremental."""
         summary["mode"] = "initial"
         seen = 0
+        candidate_ids: list[str] = []
+        seen_ids: set[str] = set()
         page_token = None
         pages = 0
-        while pages < _MAX_SYNC_PAGES:
-            page = await client.list_messages(access_token=access, page_token=page_token)
-            pages += 1
-            seen += len(page.items)
-            page_token = page.next_page_token
-            if not page_token:
-                break
-        profile = await client.get_profile(access_token=access)
+        try:
+            while pages < _MAX_SYNC_PAGES:
+                page = await client.list_messages(access_token=access, page_token=page_token)
+                pages += 1
+                seen += len(page.items)
+                for item in page.items:
+                    mid = item.get("id") if isinstance(item, dict) else None
+                    if mid and mid not in seen_ids and len(candidate_ids) < _MAX_INTELLIGENCE_MESSAGES:
+                        seen_ids.add(str(mid))
+                        candidate_ids.append(str(mid))
+                page_token = page.next_page_token
+                if not page_token:
+                    break
+            profile = await client.get_profile(access_token=access)
+        except GoogleApiError as exc:
+            async with self._factory() as session:
+                await gmail_repo.upsert_sync_state(
+                    session, user_id, connection_id, _SYNC_PARTITION,
+                    status="error", last_error_code=exc.code)
+                await session.commit()
+            summary.update(status="error", error_code=exc.code, pages=pages)
+            return []
         checkpoint = str(profile.get("historyId") or "") or None
         # Persist the fully enumerated result + cursor in ONE transaction.
         async with self._factory() as session:
@@ -565,13 +744,16 @@ class GmailService:
                 status="synced", last_error_code=None, last_synced_at=_now())
             await session.commit()
         summary.update(messages_seen=seen, pages=pages, history_id=checkpoint, status="synced")
+        return candidate_ids
 
     async def _incremental_sync(self, user_id, connection_id, access: str,
-                                client, cursor: str, summary: dict) -> None:
+                                client, cursor: str, summary: dict) -> list[str]:
         """History API from the stored cursor; checkpoint advances only with
         the fully applied batch."""
         summary["mode"] = "incremental"
         seen = 0
+        candidate_ids: list[str] = []
+        seen_ids: set[str] = set()
         pages = 0
         next_history_id: str | None = None
         page_token = None
@@ -581,7 +763,15 @@ class GmailService:
                     access_token=access, start_history_id=cursor, page_token=page_token)
                 pages += 1
                 for record in page.items:
-                    seen += len(record.get("messages") or [])
+                    msgs = record.get("messages") or []
+                    added = [a.get("message") for a in (record.get("messagesAdded") or [])
+                             if isinstance(a, dict) and isinstance(a.get("message"), dict)]
+                    seen += len(msgs)
+                    for m in (added or msgs):
+                        mid = m.get("id") if isinstance(m, dict) else None
+                        if mid and mid not in seen_ids and len(candidate_ids) < _MAX_INTELLIGENCE_MESSAGES:
+                            seen_ids.add(str(mid))
+                            candidate_ids.append(str(mid))
                 if page.history_id:
                     next_history_id = page.history_id
                 page_token = page.next_page_token
@@ -601,14 +791,14 @@ class GmailService:
                             status="needs_full_sync", last_error_code="history_expired")
                         await session.commit()
                 summary.update(status="needs_full_sync", error_code="history_expired", pages=pages)
-                return
+                return []
             async with self._factory() as session:
                 await gmail_repo.upsert_sync_state(
                     session, user_id, connection_id, _SYNC_PARTITION,
                     status="error", last_error_code=exc.code)
                 await session.commit()
             summary.update(status="error", error_code=exc.code, pages=pages)
-            return
+            return []
         new_cursor = next_history_id or cursor
         async with self._factory() as session:
             conn = await gmail_repo.get_connection(session, user_id, connection_id)
@@ -626,8 +816,140 @@ class GmailService:
                 status="synced", last_error_code=None, last_synced_at=_now())
             await session.commit()
         summary.update(messages_seen=seen, pages=pages, history_id=new_cursor, status="synced")
+        return candidate_ids
 
-    async def sync_connection(self, user_id, connection_id) -> dict:
+    async def _run_intelligence_for_messages(
+        self,
+        user_id,
+        connection_id: str,
+        access: str,
+        client,
+        message_ids: list[str],
+        *,
+        extract_fn,
+        to_proposal_items_fn,
+        planner_service,
+        summary: dict,
+    ) -> None:
+        """Fetch, deduplicate, and extract pending_approval Planner proposals.
+
+        Uses the shared ``idempotency_records`` table for durable per-user,
+        per-connection message deduplication (no raw email bodies stored).
+        """
+        dedup_scope = f"gmail.intelligence:{connection_id}"
+        for message_id in message_ids:
+            async with self._factory() as session:
+                existing = (await session.execute(
+                    select(IdempotencyRecord.id).where(
+                        IdempotencyRecord.user_id == _uid(user_id),
+                        IdempotencyRecord.operation_scope == dedup_scope,
+                        IdempotencyRecord.idempotency_key == message_id,
+                    ).limit(1)
+                )).scalar_one_or_none()
+            if existing is not None:
+                summary["intelligence_skipped_dedup"] += 1
+                continue
+            try:
+                detail = await client.get_message(
+                    access_token=access, message_id=message_id, format="full"
+                )
+            except GoogleApiError as exc:
+                summary["intelligence_errors"] += 1
+                if exc.code in ("rate_limited", "unavailable"):
+                    summary["error_code"] = exc.code
+                    break
+                continue
+            norm = self._normalize_metadata(detail)
+            message = {
+                "id": norm.get("message_id") or message_id,
+                "thread_id": norm.get("thread_id"),
+                "subject": norm.get("subject"),
+                "from": norm.get("from"),
+                "date": norm.get("date"),
+                "body_text": self._decode_part_text(
+                    detail.get("payload") or {}, limit=_MAX_MESSAGE_CHARS
+                ),
+                "snippet": norm.get("snippet"),
+            }
+            candidates = list(extract_fn(message))
+            raw_items = list(to_proposal_items_fn(candidates))
+            # PlannerService persists proposals with item_type in ("task", "reminder").
+            # Normalize extracted calendar_event/appointment candidates to task items
+            # so they enter pending_approval cleanly without losing schedule fields.
+            proposal_items: list[dict] = []
+            for idx, item in enumerate(raw_items):
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("item_type")
+                payload = dict(item.get("payload") or {})
+                if item_type not in ("task", "reminder"):
+                    item_type = "task"
+                    payload.setdefault("kind", "calendar_event")
+                    if "due_at" not in payload and payload.get("end_at"):
+                        payload["due_at"] = payload["end_at"]
+                    elif "due_at" not in payload and payload.get("start_at"):
+                        payload["due_at"] = payload["start_at"]
+                proposal_items.append({
+                    **item,
+                    "item_type": item_type,
+                    "position": idx,
+                    "payload": payload,
+                })
+            proposal_id = None
+            if proposal_items and planner_service is not None:
+                async def producer(_session, _items=proposal_items, _mid=message_id):
+                    prop = await planner_service.create_proposal(
+                        user_id=user_id,
+                        summary=f"Email intelligence proposal ({_mid})",
+                        items=_items,
+                        expires_at=None,
+                        status="pending_approval",
+                    )
+                    return 200, {"proposal_id": prop.get("id")}
+
+                _, prop_res = await planner_service.run_idempotent(
+                    user_id,
+                    scope=f"gmail.extract_intelligence:{connection_id}",
+                    key=f"{connection_id}:{message_id}",
+                    request_obj={"connection_id": str(connection_id), "gmail_message_id": str(message_id)},
+                    producer=producer,
+                )
+                proposal_id = prop_res.get("proposal_id")
+                summary["proposals_created"] += 1
+
+            # Persist minimal non-secret dedup marker (no email body retained).
+            async with self._factory() as session:
+                session.add(IdempotencyRecord(
+                    id=uuid.uuid4(),
+                    user_id=_uid(user_id),
+                    operation_scope=dedup_scope,
+                    idempotency_key=message_id,
+                    request_hash=hashlib.sha256(f"{connection_id}:{message_id}".encode("utf-8")).hexdigest(),
+                    status="completed",
+                    response_reference={
+                        "processed": True,
+                        "candidates": len(candidates),
+                        "proposal_id": proposal_id,
+                    },
+                    expires_at=_now() + _INTELLIGENCE_DEDUP_RETENTION,
+                ))
+                try:
+                    await session.commit()
+                    summary["intelligence_processed"] += 1
+                except IntegrityError:
+                    await session.rollback()
+                    summary["intelligence_skipped_dedup"] += 1
+
+    async def sync_connection(
+        self,
+        user_id,
+        connection_id,
+        *,
+        run_intelligence: bool = False,
+        extract_fn=None,
+        to_proposal_items_fn=None,
+        planner_service=None,
+    ) -> dict:
         self._require_configured()
         async with self._factory() as session:
             conn = await gmail_repo.get_connection(session, user_id, connection_id)
@@ -636,8 +958,18 @@ class GmailService:
             if conn.status == "revoked":
                 raise ConflictAppError("Gmail connection is revoked.",
                                        code="CONNECTION_REVOKED")
-        summary = {"mode": "initial", "messages_seen": 0, "pages": 0,
-                   "history_id": None, "status": "idle", "error_code": None}
+        summary = {
+            "mode": "initial",
+            "messages_seen": 0,
+            "pages": 0,
+            "history_id": None,
+            "status": "idle",
+            "error_code": None,
+            "intelligence_processed": 0,
+            "intelligence_skipped_dedup": 0,
+            "proposals_created": 0,
+            "intelligence_errors": 0,
+        }
         try:
             access = await self._resolve_access_token(user_id, connection_id)
         except ConflictAppError as exc:
@@ -648,9 +980,27 @@ class GmailService:
         client = self._client()
         cursor = await self._load_checkpoint(user_id, connection_id)
         if cursor is None:
-            await self._initial_sync(user_id, connection_id, access, client, summary)
+            candidate_ids = await self._initial_sync(user_id, connection_id, access, client, summary)
         else:
-            await self._incremental_sync(user_id, connection_id, access, client, cursor, summary)
+            candidate_ids = await self._incremental_sync(user_id, connection_id, access, client, cursor, summary)
+        if (
+            run_intelligence
+            and summary.get("status") == "synced"
+            and candidate_ids
+            and extract_fn is not None
+            and to_proposal_items_fn is not None
+        ):
+            await self._run_intelligence_for_messages(
+                user_id,
+                str(connection_id),
+                access,
+                client,
+                candidate_ids,
+                extract_fn=extract_fn,
+                to_proposal_items_fn=to_proposal_items_fn,
+                planner_service=planner_service,
+                summary=summary,
+            )
         return summary
 
     # -- idempotency ------------------------------------------------------------

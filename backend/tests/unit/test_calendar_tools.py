@@ -636,6 +636,89 @@ async def test_get_events_max_results_enforced():
     assert "250" in str(exc_info.value)
 
 
+@pytest.mark.asyncio
+async def test_calendar_auto_discovery_and_write_scope_check():
+    """Omitting connection_id auto-discovers the active connection; write_enabled
+    without the granted calendar write scope fails closed."""
+    svc, executors = _make_executors(write_enabled=True)
+    get_ev = executors[("calendar.get_events", TOOL_VERSION)]
+    res = await get_ev(
+        {
+            "time_min": "2026-01-01T00:00:00+00:00",
+            "time_max": "2026-01-02T00:00:00+00:00",
+            "timezone": "UTC",
+        },
+        _ctx("u-auto"),
+    )
+    assert res["status"] == "ok"
+    assert [c for c in svc.calls if c[0] == "get_events"][0][2] == "conn-1"
+
+    # write_enabled=True with readonly scope only MUST be rejected.
+    ro_svc = FakeCalendarService(
+        write_enabled=True,
+        connections=[{
+            "id": "conn-ro",
+            "provider": "google",
+            "status": "connected",
+            "granted_scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+            "write_enabled": True,
+        }],
+    )
+    ro_executors = make_calendar_executors(ro_svc, FakePlannerService())
+    res_w = await ro_executors[("calendar.create_event", TOOL_VERSION)](
+        {
+            "summary": "Blocked",
+            "start": "2026-01-15T10:00:00+00:00",
+            "end": "2026-01-15T11:00:00+00:00",
+            "timezone": "UTC",
+        },
+        _ctx("u-ro"),
+    )
+    assert res_w["status"] == "error"
+    assert res_w["error_code"] == "WRITE_NOT_ENABLED"
+    assert not any(c[0] == "create_event" for c in ro_svc.calls)
+
+
+@pytest.mark.asyncio
+async def test_calendar_conflicts_timezone_aware_overlap():
+    """Overlapping intervals across different timezone offsets are detected."""
+    class _TzCal(FakeCalendarService):
+        async def get_events(self, user_id, connection_id, *, time_min, time_max, timezone, **kw):
+            return {
+                "events": [{
+                    "event_id": "e-tz",
+                    "summary": "Tehran meeting",
+                    # 10:00-11:00 +03:30 == 06:30-07:30 UTC
+                    "start": "2026-12-28T10:00:00+03:30",
+                    "end": "2026-12-28T11:00:00+03:30",
+                }],
+                "total": 1,
+            }
+
+    class _TzPlanner:
+        async def availability(self, user_id, t_min, t_max):
+            # 07:00-08:00 UTC overlaps 06:30-07:30 UTC (lexical compare would miss!)
+            return {"busy": [{
+                "task_id": "t-1",
+                "title": "Deep work",
+                "start": "2026-12-28T07:00:00Z",
+                "end": "2026-12-28T08:00:00Z",
+            }]}
+
+    executors = make_calendar_executors(_TzCal(), _TzPlanner())
+    res = await executors[("calendar.get_conflicts_with_tasks", TOOL_VERSION)](
+        {
+            "time_min": "2026-12-28T00:00:00Z",
+            "time_max": "2026-12-29T00:00:00Z",
+            "timezone": "Asia/Tehran",
+        },
+        _ctx("u-tz"),
+    )
+    assert res["status"] == "ok"
+    assert res["total_conflicts"] == 1
+    assert res["conflicts"][0]["event_id"] == "e-tz"
+
+
 # ---------------------------------------------------------------------------
 # Test 10: move_event validates time order
 # ---------------------------------------------------------------------------

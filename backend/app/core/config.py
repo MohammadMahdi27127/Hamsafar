@@ -348,6 +348,14 @@ class Settings:
         return bool(self.google_client_id and self.google_client_secret and self._google_redirect())
 
     @property
+    def calendar_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.calendar_redirect_uri)
+
+    @property
+    def gmail_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.gmail_redirect_uri)
+
+    @property
     def calendar_redirect_uri(self) -> str | None:
         """Provider-specific exact-match redirect; falls back to the shared value."""
         return self.google_calendar_redirect_uri or self.google_redirect_uri
@@ -531,7 +539,7 @@ class Settings:
                 raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must decode to exactly 32 bytes.")
         if self.environment == "production" and self.google_configured and not self.token_kek:
             raise ConfigurationError(
-                "HAMSAFAR_TOKEN_KEK is required when Google Calendar is configured in production."
+                "HAMSAFAR_TOKEN_KEK is required when Google Calendar/Gmail is configured in production."
             )
         if self.search_provider_enabled:
             if not self.search_provider_base_url:
@@ -571,6 +579,13 @@ REQUIRED_ENVIRONMENT_VARIABLES = {
     "AI_TIMEOUT_SECONDS": "Provider request timeout, minimum 60 (default 60).",
     "AI_MAX_RETRIES": "Bounded retries for 429/5xx/network failures (default 2).",
     "AI_NATIVE_TOOL_CALLING_ENABLED": "false until Arvan tool calling is verified (default false).",
+    "GOOGLE_CLIENT_ID": "Google OAuth 2.0 client ID shared by Calendar and Gmail (server env only).",
+    "GOOGLE_CLIENT_SECRET": "SECRET: Google OAuth 2.0 client secret (server env only).",
+    "GOOGLE_CALENDAR_REDIRECT_URI": "Exact-match HTTPS backend callback URI for Google Calendar OAuth.",
+    "GOOGLE_GMAIL_REDIRECT_URI": "Exact-match HTTPS backend callback URI for Gmail OAuth.",
+    "HAMSAFAR_OAUTH_ANDROID_REDIRECT_URI": "App Link or custom scheme return URI carrying only status/provider/correlation.",
+    "HAMSAFAR_TOKEN_KEK": "SECRET: base64 of exactly 32 bytes for AES-256-GCM envelope encryption of OAuth tokens.",
+    "HAMSAFAR_TOKEN_KEK_VERSION": "Version label stored alongside encrypted OAuth tokens (default v1).",
     "HAMSAFAR_AUTH_SIGNING_KEY": "SECRET: base64 32-byte HMAC key for access tokens (required in production; provisional B-12).",
     "HAMSAFAR_ACCESS_TOKEN_TTL_SECONDS": "Provisional access token lifetime (default 900; final value TBD-B12).",
     "HAMSAFAR_SESSION_TTL_SECONDS": "Provisional session lifetime (default 2592000 / 30 days; final value TBD-B12).",
