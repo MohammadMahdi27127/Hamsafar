@@ -83,6 +83,51 @@ class SmsMigrationTest {
     }
 
     @Test
+    fun migration9To10AddsAnalysisTablePreservesDataAndMatchesFreshSchema() {
+        val schemaDir = locateSchemaDir()
+        val v9 = readSchema(File(schemaDir, "9.json"))
+        val v10 = readSchema(File(schemaDir, "10.json"))
+
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { migrated ->
+            createFromSchema(migrated, v9)
+            migrated.exec(
+                "INSERT INTO sms_messages VALUES ('m1','u1','fp-1','sender','body',1,2,1,1,'processed',NULL,0,1)"
+            )
+            SMS_MIGRATION_9_10_SQL.forEach { sql -> migrated.exec(sql) }
+
+            // Existing rows are preserved and the new table starts empty.
+            assertEquals(1, migrated.count("SELECT COUNT(*) FROM sms_messages"))
+            assertEquals(0, migrated.count("SELECT COUNT(*) FROM sms_analysis"))
+
+            migrated.exec(
+                "INSERT INTO sms_analysis VALUES " +
+                    "('a1','u1','m1','delivery',0.78,0.5,'delivery information','{}','local_category_classifier',1,1,0,0)"
+            )
+            assertEquals(1, migrated.count("SELECT COUNT(*) FROM sms_analysis"))
+
+            // (userId, recordId) is unique per owner but the same record id may
+            // be analyzed for a different owner.
+            expectUniqueViolation(migrated) {
+                migrated.exec(
+                    "INSERT INTO sms_analysis VALUES " +
+                        "('a2','u1','m1','delivery',0.78,0.5,'x','{}','local_category_classifier',1,1,0,0)"
+                )
+            }
+            migrated.exec(
+                "INSERT INTO sms_analysis VALUES " +
+                    "('a3','u2','m1','delivery',0.78,0.5,'x','{}','local_category_classifier',1,1,0,0)"
+            )
+            assertEquals(2, migrated.count("SELECT COUNT(*) FROM sms_analysis"))
+
+            // Fresh install schema and migrated schema must be structurally equal.
+            DriverManager.getConnection("jdbc:sqlite::memory:").use { fresh ->
+                createFromSchema(fresh, v10)
+                assertEquals(snapshot(fresh), snapshot(migrated))
+            }
+        }
+    }
+
+    @Test
     fun claimSqlIsAtomicUnderConcurrencyAndRecoversOnlyStaleClaims() {
         val dbFile = File.createTempFile("sms-cas-", ".sqlite")
         dbFile.deleteOnExit()

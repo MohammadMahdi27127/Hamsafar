@@ -293,4 +293,63 @@ class SmsIntelligenceTest {
         assertEquals("Snap", SmsSenderResolver.masked("Snap"))
         assertNull(SmsSenderResolver.resolveAlias("unknown-address"))
     }
+
+    @Test
+    fun expirationWindowUsesReceiptReferenceWhenFromReceiptAndNowOtherwise() {
+        val receipt = 1_700_000_000_000L
+        val dayMs = 24L * 60 * 60 * 1000
+        // Expiry is two days after receipt; "now" is five days after receipt.
+        val extraction = SmsExtractor.extract("Snap discount").copy(expiryEpochMs = receipt + 2 * dayMs)
+        val now = receipt + 5 * dayMs
+        val engine = SmsRuleEngine(clockMs = { now })
+        fun expiryRule(fromReceipt: Boolean) = SmsRuleRecord(
+            ruleId = "rule-1",
+            name = "Expiry",
+            status = SmsRuleStatus.active.name,
+            specJson = SmsRuleCodec.encode(
+                spec(conditions = listOf(SmsContentCondition.ExpirationWindow(3, fromReceipt = fromReceipt))),
+            ),
+            version = 1,
+            createdInstruction = null,
+            approvedAtEpochMs = null,
+            createdAtEpochMs = 0L,
+            updatedAtEpochMs = 0L,
+        )
+
+        // fromReceipt=true: reference is the message receipt time (2-day window -> match).
+        val fromReceipt = engine.evaluateAll(record("Snap discount"), listOf(expiryRule(true)), extraction)
+        assertTrue(fromReceipt.evaluations.single().matched)
+        assertEquals(1, fromReceipt.matches.size)
+
+        // fromReceipt=false: reference is "now" (the window has already passed).
+        val fromNow = engine.evaluateAll(record("Snap discount"), listOf(expiryRule(false)), extraction)
+        assertFalse(fromNow.evaluations.single().matched)
+        assertTrue(fromNow.matches.isEmpty())
+    }
+
+    @Test
+    fun senderScopedContentRuleDoesNotMatchUnrelatedContentFromSameSender() {
+        val rule = SmsRuleRecord(
+            ruleId = "rule-1",
+            name = "Snap big discounts",
+            status = SmsRuleStatus.active.name,
+            specJson = SmsRuleCodec.encode(
+                spec(conditions = listOf(SmsContentCondition.MinimumDiscount(15))),
+            ),
+            version = 1,
+            createdInstruction = null,
+            approvedAtEpochMs = null,
+            createdAtEpochMs = 0L,
+            updatedAtEpochMs = 0L,
+        )
+        val engine = SmsRuleEngine(clockMs = { 1_700_000_000_000L })
+        val body = "Snap hello, no numbers here"
+        val outcome = engine.evaluateAll(record(body), listOf(rule), SmsExtractor.extract(body))
+
+        // Sender matched (so it is a candidate), but the content condition failed.
+        assertEquals(1, outcome.evaluations.size)
+        assertFalse(outcome.evaluations.single().matched)
+        assertEquals("conditions_not_met", outcome.evaluations.single().skipReason)
+        assertTrue(outcome.matches.isEmpty())
+    }
 }
