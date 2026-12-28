@@ -7,7 +7,9 @@ risk/confirmation policy, and standing-grant validity.
 
 The engine never consults the AI model and never trusts model output.
 ``granted_permissions=None`` means "unknown" (identity layer has not
-resolved permissions) and is a denial, not an allowance.
+resolved permissions). Unknown grants deny a tool that declares required
+permissions (fail closed); they never grant access, and they do not block a
+tool that declares no explicit permission requirements.
 
 Standing grants: the *interface* exists (GrantChecker protocol) but the
 default checker grants nothing — which tools may hold permanent grants,
@@ -91,12 +93,17 @@ class PolicyEngine:
             return PolicyDecision(DENY, ("device_required_for_android_tool",))
         if manifest.execution_target not in ("backend", "android"):
             return PolicyDecision(DENY, ("unknown_execution_target",))
-        # 4. Permissions — fail closed when unresolved or insufficient.
-        if context.granted_permissions is None:
-            return PolicyDecision(DENY, ("permissions_unknown",))
-        missing = [p for p in manifest.required_permissions if p not in context.granted_permissions]
-        if missing:
-            return PolicyDecision(DENY, tuple(f"missing_permission:{p}" for p in missing))
+        # 4. Permissions — fail closed when unresolved or insufficient, but
+        #    a tool that declares no explicit permission requirements is not
+        #    denied merely because grants are unknown (permissions_unknown).
+        #    ``None`` (unknown) still denies every tool that *does* require
+        #    permissions; it never becomes an unrestricted grant set.
+        if manifest.required_permissions:
+            if context.granted_permissions is None:
+                return PolicyDecision(DENY, ("permissions_unknown",))
+            missing = [p for p in manifest.required_permissions if p not in context.granted_permissions]
+            if missing:
+                return PolicyDecision(DENY, tuple(f"missing_permission:{p}" for p in missing))
         # 5. Invocation expiration.
         now = context.now or datetime.now(timezone.utc)
         expires = context.invocation_expires_at

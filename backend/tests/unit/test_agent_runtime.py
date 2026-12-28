@@ -276,6 +276,86 @@ def test_policy_decisions():
     asyncio.run(scenario())
 
 
+def test_policy_permission_free_tool_not_blocked_by_unknown_grants():
+    async def scenario():
+        engine = PolicyEngine()
+        free = echo_manifest(required_permissions=[])
+        # Case A: no explicit permissions + unknown grants -> not denied for
+        # permissions_unknown.
+        decision = await engine.evaluate(
+            free, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=None))
+        assert decision.outcome == ALLOW
+        # Known empty grant set likewise does not block a permission-free tool.
+        decision = await engine.evaluate(
+            free, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=frozenset()))
+        assert decision.outcome == ALLOW
+        # Every other independent rule still applies: android without device.
+        decision = await engine.evaluate(
+            android_manifest(), requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=None))
+        assert decision.outcome == DENY and "device_required_for_android_tool" in decision.reasons
+        # ... expired invocation.
+        from datetime import datetime, timedelta, timezone
+        decision = await engine.evaluate(
+            free, requested_version="1", context=PolicyContext(
+                user_id=USER, granted_permissions=None,
+                invocation_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+        assert decision.outcome == DENY and "invocation_expired" in decision.reasons
+        # ... missing identity.
+        decision = await engine.evaluate(
+            free, requested_version="1",
+            context=PolicyContext(user_id=None, granted_permissions=None))
+        assert decision.outcome == DENY and "missing_user_identity" in decision.reasons
+    asyncio.run(scenario())
+
+
+def test_policy_permission_requiring_tool_fails_closed():
+    async def scenario():
+        engine = PolicyEngine()
+        requiring = echo_manifest()  # required_permissions=["echo.use"]
+        # Case B: non-empty requirements + unknown grants -> permissions_unknown.
+        decision = await engine.evaluate(
+            requiring, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=None))
+        assert decision.outcome == DENY and "permissions_unknown" in decision.reasons
+        # Case C: known empty grant set -> denied (missing permission).
+        decision = await engine.evaluate(
+            requiring, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=frozenset()))
+        assert decision.outcome == DENY and "missing_permission:echo.use" in decision.reasons
+        # Case D: partially granted -> denied for the missing permission.
+        decision = await engine.evaluate(
+            requiring, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=frozenset({"other.use"})))
+        assert decision.outcome == DENY and "missing_permission:echo.use" in decision.reasons
+        # Case E: all required grants present -> permission check passes.
+        decision = await engine.evaluate(
+            requiring, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=frozenset({"echo.use"})))
+        assert decision.outcome == ALLOW
+    asyncio.run(scenario())
+
+
+def test_policy_android_permission_free_tool_still_requires_device():
+    async def scenario():
+        engine = PolicyEngine()
+        android = android_manifest()  # required_permissions=[], execution_target=android
+        # Unknown grants must not bypass the device-authorization rule.
+        decision = await engine.evaluate(
+            android, requested_version="1",
+            context=PolicyContext(user_id=USER, granted_permissions=None))
+        assert decision.outcome == DENY and "device_required_for_android_tool" in decision.reasons
+        # With a paired device, the permission-free android tool passes the
+        # permission check while all other rules remain enforced.
+        decision = await engine.evaluate(
+            android, requested_version="1",
+            context=PolicyContext(user_id=USER, device_id=DEVICE, granted_permissions=None))
+        assert decision.outcome == ALLOW
+    asyncio.run(scenario())
+
+
 def test_run_state_transitions():
     assert can_transition("queued", "loading_context")
     assert can_transition("processing_tool_result", "calling_model")
@@ -378,6 +458,56 @@ def test_policy_deny_blocks_run_without_execution(tmp_path):
         finished = await agent.execute(run["id"], user_id=USER, granted_permissions=frozenset())
         assert finished["status"] == "blocked"
         assert c["calls"]["echo"] == 0
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert invocations[0]["status"] == "denied"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_permission_free_backend_tool_reaches_execution_with_unknown_grants(tmp_path):
+    """Incident regression: a backend tool with required_permissions=[] must
+    not be blocked solely because granted_permissions is unknown."""
+    async def scenario(c):
+        await c["engine"].dispose()
+        free = echo_manifest(tool_name="free_echo", required_permissions=[])
+
+        async def free_exec(args, ctx):
+            return {"echoed": args["text"]}
+
+        c = await _make_runtime(
+            tmp_path,
+            [ProviderResponse(tool_calls=[ToolCallProposal("free_echo", "1", {"text": "ping"})]),
+             ProviderResponse(text="done")],
+            manifests=[free], executors={("free_echo", "1"): free_exec})
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="free echo")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=None)
+        assert finished["status"] == "completed"
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert len(invocations) == 1 and invocations[0]["status"] == "succeeded"
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        types = [e["event_type"] for e in events]
+        assert "tool.completed" in types
+        assert not any(
+            e["event_type"] == "tool.failed" and "permissions_unknown" in e["payload"].get("reasons", [])
+            for e in events)
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_permission_requiring_tool_denied_on_unknown_grants_at_runtime(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})])])
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="echo x")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=None)
+        assert finished["status"] == "blocked"
+        assert c["calls"]["echo"] == 0
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        failed = [e for e in events if e["event_type"] == "tool.failed"]
+        assert failed and "permissions_unknown" in failed[-1]["payload"]["reasons"]
         invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
         assert invocations[0]["status"] == "denied"
         return c

@@ -273,6 +273,11 @@ class CentralAgent:
                 manifest, requested_version=proposal.tool_version,
                 context=PolicyContext(user_id=user_id, device_id=run.get("device_id"),
                                       granted_permissions=granted_permissions))
+            # Safe diagnostics only: no raw arguments, prompts, or secrets.
+            logger.info(
+                "policy_decision run=%s tool=%s@%s target=%s outcome=%s reasons=%s",
+                run["id"], manifest.tool_name, manifest.tool_version,
+                manifest.execution_target, decision.outcome, list(decision.reasons))
             if decision.outcome == DENY:
                 await self._repo.cas_invocation_status(
                     invocation["id"], expected={"queued"}, new_status="denied",
