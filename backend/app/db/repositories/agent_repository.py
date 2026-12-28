@@ -671,6 +671,56 @@ class SqlAlchemyAgentRepository:
             await session.commit()
             return result.rowcount == 1
 
+    async def cas_decision_atomic(
+        self,
+        confirmation_id: str,
+        *,
+        user_id: str,
+        expected_token_hash: str,
+        expected_bound_input_hash: str,
+        new_status: str,
+        now: datetime,
+    ) -> bool:
+        """Atomically decide a pending confirmation in a single conditional UPDATE.
+
+        All validation predicates — ownership, pending status, token hash,
+        bound input hash, and expiry — are evaluated inside the same database
+        statement as the status transition. This eliminates the check-then-update
+        race between token validation (in Python) and the status change: a
+        concurrent rotation that replaces the token hash before this statement
+        executes will cause the predicate to fail (rowcount == 0), correctly
+        rejecting a decision that relied on a superseded token.
+
+        Preconditions encoded in the WHERE clause (all must hold simultaneously):
+        - ``id = confirmation_id``  — correct row
+        - ``user_id = user_id``     — ownership (same guard as get_confirmation)
+        - ``status = 'pending'``    — not yet consumed, expired, rejected, or cancelled
+        - ``confirmation_token_hash = expected_token_hash`` — presented token still current
+        - ``bound_input_hash = expected_bound_input_hash``  — input hash matches binding
+        - ``expires_at > now``      — not expired
+
+        Returns True iff exactly one row was updated (decision committed).
+        Returns False on any predicate mismatch — including a rotated token,
+        a consumed confirmation, an expired confirmation, or an ownership
+        violation — without distinguishing the specific cause (fail-closed).
+        The caller is responsible for fetching the current row to determine
+        and report the actual reason.
+        """
+        values: dict = {"status": new_status, "responded_at": now}
+        async with self._factory() as session:
+            result = await session.execute(
+                update(PendingConfirmation).where(
+                    PendingConfirmation.id == _uid(confirmation_id),
+                    PendingConfirmation.user_id == _uid(user_id),
+                    PendingConfirmation.status == "pending",
+                    PendingConfirmation.confirmation_token_hash == expected_token_hash,
+                    PendingConfirmation.bound_input_hash == expected_bound_input_hash,
+                    PendingConfirmation.expires_at > now,
+                ).values(**values)
+            )
+            await session.commit()
+            return result.rowcount == 1
+
     # -- standing grants (interface only; no seeded grants) ---------------------
     async def has_standing_grant(self, *, user_id: str, device_id: str | None,
                                  tool_name: str, tool_version: str, now: datetime) -> bool:

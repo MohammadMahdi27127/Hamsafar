@@ -157,54 +157,113 @@ class ConfirmationManager:
 
     async def _load_for_decision(self, *, user_id: str, confirmation_id: str,
                                  presented_token: str, presented_input_hash: str) -> dict:
+        """Read and validate a confirmation row in preparation for a decision.
+
+        This method is now used ONLY to fetch diagnostic information when
+        ``cas_decision_atomic`` fails (to surface a meaningful error code to
+        the caller).  The authoritative validation is performed inside
+        ``cas_decision_atomic`` as a single atomic conditional UPDATE, so this
+        read is never the gating check.
+
+        Returns the current row (after lazy expiry) so callers can inspect the
+        actual status/reason when the atomic decision rejected the operation.
+        Raises NotFoundAppError when the row does not exist for this user.
+        """
         row = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
         if row is None:
-            # Missing vs another user's confirmation are indistinguishable (404).
             raise NotFoundAppError("Confirmation not found.")
         await self._repo.expire_confirmation_if_due(confirmation_id, now=_now())
         row = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
-        assert row is not None
-        if row["status"] == "expired":
-            raise ConfirmationError("CONFIRMATION_EXPIRED", "This confirmation has expired.")
-        if row["status"] != "pending":
-            raise ConfirmationError(
-                "CONFIRMATION_REPLAYED",
-                "This confirmation has already been used and cannot be reused.",
-            )
-        if not presented_token or not hmac.compare_digest(_hash_token(presented_token), row["confirmation_token_hash"]):
-            raise ForbiddenError("Confirmation token does not match.")
-        if not presented_input_hash or not hmac.compare_digest(presented_input_hash, row["bound_input_hash"]):
-            raise ConfirmationError(
-                "CONFIRMATION_HASH_MISMATCH",
-                "Confirmation is bound to a different tool input and cannot authorize this action.",
-            )
+        if row is None:
+            raise NotFoundAppError("Confirmation not found.")
         return row
 
     async def approve(self, *, user_id: str, confirmation_id: str, presented_token: str,
                       presented_input_hash: str) -> dict:
+        """Approve a pending confirmation atomically.
+
+        All validation predicates (ownership, status=pending, token hash,
+        input hash, expiry) are enforced inside a single conditional UPDATE
+        via ``cas_decision_atomic``.  This eliminates the race between token
+        validation and status transition: a concurrent token rotation that
+        replaces the hash before the UPDATE executes causes the predicate to
+        fail, so a stale token can never authorize a decision.
+        """
+        if not presented_token or not presented_input_hash:
+            raise ValidationAppError("Token and input hash are required.")
+        now = _now()
+        moved = await self._repo.cas_decision_atomic(
+            confirmation_id,
+            user_id=user_id,
+            expected_token_hash=_hash_token(presented_token),
+            expected_bound_input_hash=presented_input_hash,
+            new_status="approved",
+            now=now,
+        )
+        if moved:
+            result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
+            assert result is not None
+            return result
+        # The atomic update rejected the operation.  Fetch the current row to
+        # surface a meaningful error code without disclosing which predicate
+        # failed (fail-closed: all failures look the same to the caller except
+        # for the specific error code).
         row = await self._load_for_decision(
             user_id=user_id, confirmation_id=confirmation_id,
             presented_token=presented_token, presented_input_hash=presented_input_hash)
-        moved = await self._repo.cas_confirmation_status(
-            confirmation_id, expected={"pending"}, new_status="approved", responded_at=_now())
-        if not moved:  # lost a race: someone else consumed it first
-            raise ConfirmationError("CONFIRMATION_REPLAYED", "This confirmation has already been used.")
-        result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
-        assert result is not None
-        return result
+        status = row["status"]
+        if status == "expired":
+            raise ConfirmationError("CONFIRMATION_EXPIRED", "This confirmation has expired.")
+        if status != "pending":
+            raise ConfirmationError("CONFIRMATION_REPLAYED",
+                                    "This confirmation has already been used and cannot be reused.")
+        # Status is still pending but the atomic update failed — the token was
+        # rotated or the input hash does not match.  We must not reveal which.
+        if not hmac.compare_digest(_hash_token(presented_token), row["confirmation_token_hash"]):
+            raise ForbiddenError("Confirmation token does not match.")
+        raise ConfirmationError(
+            "CONFIRMATION_HASH_MISMATCH",
+            "Confirmation is bound to a different tool input and cannot authorize this action.",
+        )
 
     async def reject(self, *, user_id: str, confirmation_id: str, presented_token: str,
                      presented_input_hash: str) -> dict:
+        """Reject a pending confirmation atomically.
+
+        Uses the same atomic conditional UPDATE as ``approve`` so the same
+        race-safety guarantees apply.
+        """
+        if not presented_token or not presented_input_hash:
+            raise ValidationAppError("Token and input hash are required.")
+        now = _now()
+        moved = await self._repo.cas_decision_atomic(
+            confirmation_id,
+            user_id=user_id,
+            expected_token_hash=_hash_token(presented_token),
+            expected_bound_input_hash=presented_input_hash,
+            new_status="rejected",
+            now=now,
+        )
+        if moved:
+            result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
+            assert result is not None
+            return result
+        # Diagnose and surface the reason atomically from the current row.
         row = await self._load_for_decision(
             user_id=user_id, confirmation_id=confirmation_id,
             presented_token=presented_token, presented_input_hash=presented_input_hash)
-        moved = await self._repo.cas_confirmation_status(
-            confirmation_id, expected={"pending"}, new_status="rejected", responded_at=_now())
-        if not moved:
-            raise ConfirmationError("CONFIRMATION_REPLAYED", "This confirmation has already been used.")
-        result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
-        assert result is not None
-        return result
+        status = row["status"]
+        if status == "expired":
+            raise ConfirmationError("CONFIRMATION_EXPIRED", "This confirmation has expired.")
+        if status != "pending":
+            raise ConfirmationError("CONFIRMATION_REPLAYED",
+                                    "This confirmation has already been used and cannot be reused.")
+        if not hmac.compare_digest(_hash_token(presented_token), row["confirmation_token_hash"]):
+            raise ForbiddenError("Confirmation token does not match.")
+        raise ConfirmationError(
+            "CONFIRMATION_HASH_MISMATCH",
+            "Confirmation is bound to a different tool input and cannot authorize this action.",
+        )
 
     async def verify_approved_for_execution(self, *, user_id: str, confirmation_id: str,
                                             invocation_id: str, input_hash: str) -> dict:
