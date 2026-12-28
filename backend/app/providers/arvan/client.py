@@ -182,11 +182,18 @@ class ArvanProvider:
         messages: list[dict] = []
         emitted_tool_call_ids: set[str] = set()
         answered_tool_call_ids: set[str] = set()
+        pending_tool_call_ids: set[str] = set()
         for message in request.messages:
             role = str(message.get("role") or "user")
             content = message.get("content")
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False) if content is not None else ""
+            if role != "tool" and self._native_tool_calling and pending_tool_call_ids:
+                # Never insert an unrelated message (user/system/assistant) while
+                # a native assistant tool_calls response block is still open.
+                raise ProviderProtocolError(
+                    "Unresolved assistant tool call missing matching tool result."
+                )
             if role == "assistant" and self._native_tool_calling and message.get("tool_calls") is not None:
                 raw_calls = message["tool_calls"]
                 if not isinstance(raw_calls, list) or not raw_calls:
@@ -240,6 +247,7 @@ class ArvanProvider:
                             "Assistant tool call arguments must be a JSON object."
                         )
                     emitted_tool_call_ids.add(cid)
+                    pending_tool_call_ids.add(cid)
                     encoded_calls.append({
                         "id": cid,
                         "type": "function",
@@ -254,24 +262,42 @@ class ArvanProvider:
             if role == "tool":
                 raw_cid = message.get("tool_call_id")
                 cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
-                if (
-                    self._native_tool_calling
-                    and cid
-                    and cid in emitted_tool_call_ids
-                    and cid not in answered_tool_call_ids
-                ):
-                    answered_tool_call_ids.add(cid)
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": cid,
-                        "content": content,
-                    })
-                else:
-                    # OpenAI/DeepSeek Chat Completions rejects unpaired role=tool
-                    # messages. Wrap tool outputs strictly as untrusted data blocks.
-                    messages.append(self._wrap_untrusted_tool_data(content))
+                if self._native_tool_calling:
+                    if pending_tool_call_ids:
+                        if not cid:
+                            raise ProviderProtocolError(
+                                "Tool result is missing tool_call_id for pending assistant tool call."
+                            )
+                        if cid in answered_tool_call_ids:
+                            raise ProviderProtocolError(
+                                "Duplicate tool result for assistant tool call."
+                            )
+                        if cid not in pending_tool_call_ids:
+                            raise ProviderProtocolError(
+                                "Tool result tool_call_id does not match pending assistant tool call."
+                            )
+                        pending_tool_call_ids.remove(cid)
+                        answered_tool_call_ids.add(cid)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": content,
+                        })
+                        continue
+                    if cid and cid in answered_tool_call_ids:
+                        raise ProviderProtocolError(
+                            "Duplicate tool result for assistant tool call."
+                        )
+                # Outside any open native tool-call response block (or when
+                # native tool calling is disabled), never emit role=tool;
+                # isolate tool output strictly as untrusted data.
+                messages.append(self._wrap_untrusted_tool_data(content))
                 continue
             messages.append({"role": role, "content": content})
+        if self._native_tool_calling and pending_tool_call_ids:
+            raise ProviderProtocolError(
+                "Unresolved assistant tool call missing matching tool result."
+            )
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
