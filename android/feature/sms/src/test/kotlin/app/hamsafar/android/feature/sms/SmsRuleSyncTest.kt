@@ -278,4 +278,73 @@ class SmsRuleSyncTest {
             assertNull(cursors.map["account:u1"])
         }
     }
+
+    @Test
+    fun nonStringNextCursorIsRejectedWithoutApplyingChangesOrAdvancingCursor() = runBlocking {
+        // Numeric, boolean, null, blank/whitespace, object and array cursors.
+        val badCursors = listOf("42", "-1", "true", "null", "\"\"", "\"   \"", """{"a":1}""", "[1]")
+        for (cursor in badCursors) {
+            val target = FakeTarget()
+            val cursors = FakeCursors()
+            val payload = """{"changes":[${validChange("r1", entityVersion = 1)}],"next_cursor":$cursor}"""
+            assertEquals(
+                "next_cursor $cursor must reject the envelope",
+                SmsRuleSyncOutcome.PENDING_RETRY,
+                sync(success(payload), target, cursors).pullAndApply(),
+            )
+            // Invalid envelope => no change applied and cursor untouched.
+            assertNull(target.rules["r1"])
+            assertTrue(cursors.map.isEmpty())
+        }
+    }
+
+    @Test
+    fun validStringNextCursorStillCompletesAndAdvancesCursor() = runBlocking {
+        val target = FakeTarget()
+        val cursors = FakeCursors()
+        assertEquals(
+            SmsRuleSyncOutcome.COMPLETED,
+            sync(
+                success(pullPayload(listOf(validChange("r1", entityVersion = 1)), nextCursor = "cursor-9")),
+                target, cursors,
+            ).pullAndApply(),
+        )
+        assertEquals("cursor-9", cursors.map["account:u1"])
+        assertNotNull(target.rules["r1"])
+    }
+
+    @Test
+    fun malformedEntityTypeBlocksButValidNonSmsEntityTypeIsIgnored() = runBlocking {
+        // Missing, null, non-string (number/boolean/object) and blank are
+        // malformed and must block the batch.
+        val malformedEntityTypes = listOf(
+            """{"entity_version":1,"operation":"upsert","payload":{}}""",
+            """{"entity_type":null,"entity_version":1,"operation":"upsert","payload":{}}""",
+            """{"entity_type":7,"entity_version":1,"operation":"upsert","payload":{}}""",
+            """{"entity_type":true,"entity_version":1,"operation":"upsert","payload":{}}""",
+            """{"entity_type":{"x":1},"entity_version":1,"operation":"upsert","payload":{}}""",
+            """{"entity_type":"","entity_version":1,"operation":"upsert","payload":{}}""",
+        )
+        for (change in malformedEntityTypes) {
+            val target = FakeTarget()
+            val cursors = FakeCursors()
+            assertEquals(
+                "malformed entity_type must block: $change",
+                SmsRuleSyncOutcome.PENDING_RETRY,
+                sync(success(pullPayload(listOf(change))), target, cursors).pullAndApply(),
+            )
+            assertTrue(cursors.map.isEmpty())
+        }
+
+        // A valid string entity_type other than sms_rule stays a safe no-op
+        // and does not block cursor advancement.
+        val target = FakeTarget()
+        val cursors = FakeCursors()
+        assertEquals(
+            SmsRuleSyncOutcome.COMPLETED,
+            sync(success(pullPayload(listOf(nonRuleChange))), target, cursors).pullAndApply(),
+        )
+        assertEquals("cursor-2", cursors.map["account:u1"])
+        assertTrue(target.rules.isEmpty())
+    }
 }

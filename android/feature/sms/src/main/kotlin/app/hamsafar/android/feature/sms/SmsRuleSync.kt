@@ -86,8 +86,10 @@ class SmsRuleSync internal constructor(
         // batch and never advance the persisted cursor.
         val changes = root["changes"] as? JsonArray
             ?: return SmsRuleSyncOutcome.PENDING_RETRY
-        val nextCursor = root["next_cursor"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
-        if (nextCursor.isNullOrBlank()) return SmsRuleSyncOutcome.PENDING_RETRY
+        // next_cursor must be a non-blank JSON *string* primitive; numbers,
+        // booleans, null, objects and arrays are invalid envelope responses.
+        val nextCursor = root.strictString("next_cursor")
+            ?: return SmsRuleSyncOutcome.PENDING_RETRY
 
         val blocked = applyRuleChanges(changes, target, clockMs)
         if (blocked) {
@@ -134,7 +136,14 @@ class SmsRuleSync internal constructor(
                     blocked = true
                     continue
                 }
-                val entityType = item.primitiveString("entity_type")
+                val entityType = item.strictString("entity_type")
+                if (entityType == null) {
+                    // Missing, null, non-string or blank entity_type: malformed.
+                    blocked = true
+                    continue
+                }
+                // A valid string other than "sms_rule" is another sync entity
+                // type and is safely ignored (never blocks advancement).
                 if (entityType != "sms_rule") continue
                 // entity_version must be a positive numeric JSON literal
                 // (not a quoted string) within the Kotlin Int range; zero,
@@ -188,5 +197,16 @@ class SmsRuleSync internal constructor(
 
         private fun JsonObject.primitiveString(key: String): String? =
             this[key]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+
+        /**
+         * Strict JSON *string* primitive accessor: returns the value only when
+         * it is a non-blank string literal. Numbers, booleans, null, objects
+         * and arrays are never coerced into strings and yield null.
+         */
+        private fun JsonObject.strictString(key: String): String? {
+            val element = this[key] as? JsonPrimitive ?: return null
+            if (!element.isString) return null
+            return element.content.takeUnless { it.isBlank() }
+        }
     }
 }
