@@ -309,14 +309,26 @@ async def confirm_invocation(invocation_id: str, body: ConfirmBody,
                              components=Depends(get_agent_components),
                              x_confirmation_token: str | None = Header(default=None, alias="X-Confirmation-Token")):
     user_id = _user_id(identity)
-    await components["confirmations"].approve(
+    approved = await components["confirmations"].approve(
         user_id=user_id, confirmation_id=body.confirmation_id,
         invocation_id=invocation_id,
         presented_token=x_confirmation_token or body.token or "",
         presented_input_hash=body.input_hash,
         require_invocation_status="awaiting_confirmation")
-    run = await components["orchestrator"].resume_after_confirmation(
-        user_id=user_id, invocation_id=invocation_id, granted_permissions=_permissions(identity))
+    try:
+        run = await components["orchestrator"].resume_after_confirmation(
+            user_id=user_id,
+            invocation_id=invocation_id,
+            granted_permissions=_permissions(identity),
+            decision_verified_at=approved.get("responded_at"),
+        )
+    except Exception:
+        logger.exception(
+            "confirmation_resume_failed invocation=%s confirmation=%s",
+            invocation_id,
+            body.confirmation_id,
+        )
+        raise
     return {"run_id": run["id"], "status": run["status"]}
 
 

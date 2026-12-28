@@ -792,3 +792,189 @@ def test_raw_token_never_stored_in_db_or_events(tmp_path):
             await components["engine"].dispose()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Approval -> execution boundary & crash recovery
+# ---------------------------------------------------------------------------
+
+def test_millisecond_expiry_after_atomic_approve_still_resumes(tmp_path):
+    """If approve() atomically committed before expires_at, a wall-clock tick
+    past expires_at before resume_after_confirmation() must not strand the run,
+    while direct strict verification without approved_at still rejects expiry."""
+    async def scenario():
+        from datetime import datetime, timedelta, timezone
+        from sqlalchemy import update
+        from app.db.models.agent import PendingConfirmation
+
+        components = await _make_components(tmp_path)
+        try:
+            manager: ConfirmationManager = components["confirmations"]
+            orch = components["orchestrator"]
+            run_id, conf_id, inv_id, token, input_hash = await _create_pending_confirmation(components)
+
+            approved = await manager.approve(
+                user_id=USER,
+                confirmation_id=conf_id,
+                invocation_id=inv_id,
+                presented_token=token,
+                presented_input_hash=input_hash,
+            )
+            responded_at = approved["responded_at"]
+            if isinstance(responded_at, str):
+                responded_at = datetime.fromisoformat(responded_at)
+            if responded_at.tzinfo is None:
+                responded_at = responded_at.replace(tzinfo=timezone.utc)
+
+            # Set expires_at just after responded_at, then wait past expires_at.
+            async with components["repository"]._factory() as session:
+                await session.execute(
+                    update(PendingConfirmation)
+                    .where(PendingConfirmation.id == uuid.UUID(conf_id))
+                    .values(expires_at=responded_at + timedelta(milliseconds=1))
+                )
+                await session.commit()
+            await asyncio.sleep(0.02)
+
+            # Strict check without approved_at still enforces wall-clock expiry.
+            with pytest.raises(ConfirmationError) as exc:
+                await manager.verify_approved_for_execution(
+                    user_id=USER,
+                    confirmation_id=conf_id,
+                    invocation_id=inv_id,
+                    input_hash=input_hash,
+                )
+            assert exc.value.code == "CONFIRMATION_EXPIRED"
+
+            # Mismatched/spoofed approved_at is also rejected.
+            with pytest.raises(ConfirmationError) as exc2:
+                await manager.verify_approved_for_execution(
+                    user_id=USER,
+                    confirmation_id=conf_id,
+                    invocation_id=inv_id,
+                    input_hash=input_hash,
+                    approved_at=responded_at - timedelta(milliseconds=10),
+                )
+            assert exc2.value.code == "CONFIRMATION_EXPIRED"
+
+            # Immediate continuation using the exact atomic responded_at succeeds.
+            finished = await orch.resume_after_confirmation(
+                user_id=USER,
+                invocation_id=inv_id,
+                granted_permissions=PERMS,
+                decision_verified_at=responded_at,
+            )
+            assert finished["status"] == "completed"
+            assert (await components["repository"].get_run(run_id, user_id=USER))["status"] == "completed"
+        finally:
+            await components["engine"].dispose()
+
+    asyncio.run(scenario())
+
+
+def test_recover_resumes_unexpired_approved_confirmation_once(tmp_path):
+    """If the process crashed after approve() committed but before dispatch,
+    recover() resumes the invocation once and completes the run."""
+    async def scenario():
+        components = await _make_components(tmp_path)
+        try:
+            manager: ConfirmationManager = components["confirmations"]
+            orch = components["orchestrator"]
+            run_id, conf_id, inv_id, token, input_hash = await _create_pending_confirmation(components)
+
+            await manager.approve(
+                user_id=USER,
+                confirmation_id=conf_id,
+                invocation_id=inv_id,
+                presented_token=token,
+                presented_input_hash=input_hash,
+            )
+            recovered = await orch.recover(run_id, user_id=USER, granted_permissions=PERMS)
+            assert recovered["status"] == "completed"
+            inv = await components["repository"].get_invocation(inv_id, user_id=USER)
+            assert inv["status"] == "succeeded"
+
+            # Second recover is idempotent and does not re-execute.
+            again = await orch.recover(run_id, user_id=USER, granted_permissions=PERMS)
+            assert again["status"] == "completed"
+            attempts = await components["repository"].list_attempts(user_id=USER, invocation_id=inv_id)
+            assert len(attempts) == 1
+        finally:
+            await components["engine"].dispose()
+
+    asyncio.run(scenario())
+
+
+def test_recover_expires_stale_approved_confirmation_cleanly(tmp_path):
+    """If an approved confirmation expired before dispatch ever started,
+    recover() transitions confirmation/invocation/run out of awaiting_confirmation."""
+    async def scenario():
+        from datetime import datetime, timedelta, timezone
+        from sqlalchemy import update
+        from app.db.models.agent import PendingConfirmation
+
+        components = await _make_components(tmp_path)
+        try:
+            manager: ConfirmationManager = components["confirmations"]
+            repo = components["repository"]
+            orch = components["orchestrator"]
+            run_id, conf_id, inv_id, token, input_hash = await _create_pending_confirmation(components)
+
+            await manager.approve(
+                user_id=USER,
+                confirmation_id=conf_id,
+                invocation_id=inv_id,
+                presented_token=token,
+                presented_input_hash=input_hash,
+            )
+            async with repo._factory() as session:
+                await session.execute(
+                    update(PendingConfirmation)
+                    .where(PendingConfirmation.id == uuid.UUID(conf_id))
+                    .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=5))
+                )
+                await session.commit()
+
+            recovered = await orch.recover(run_id, user_id=USER, granted_permissions=PERMS)
+            assert recovered["status"] == "failed"
+            assert recovered["error_code"] == "CONFIRMATION_EXPIRED"
+            assert (await repo.get_confirmation(conf_id, user_id=USER))["status"] == "expired"
+            inv = await repo.get_invocation(inv_id, user_id=USER)
+            assert inv["status"] == "failed"
+            assert inv["error_code"] == "CONFIRMATION_EXPIRED"
+        finally:
+            await components["engine"].dispose()
+
+    asyncio.run(scenario())
+
+
+def test_recover_fails_dispatched_invocation_without_reexecuting(tmp_path):
+    """If run is awaiting_confirmation but invocation is already dispatched,
+    recover() fails closed with EXECUTION_INTERRUPTED and never re-executes."""
+    async def scenario():
+        components = await _make_components(tmp_path)
+        try:
+            repo = components["repository"]
+            orch = components["orchestrator"]
+            run_id, _conf_id, inv_id, _token, _input_hash = await _create_pending_confirmation(components)
+
+            await repo.cas_invocation_status(
+                inv_id, expected={"awaiting_confirmation"}, new_status="dispatched"
+            )
+            await repo.create_attempt(
+                user_id=USER,
+                invocation_id=inv_id,
+                attempt_no=1,
+                executor_id="backend:guarded@1",
+                outcome="started",
+            )
+            recovered = await orch.recover(run_id, user_id=USER, granted_permissions=PERMS)
+            assert recovered["status"] == "failed"
+            assert recovered["error_code"] == "EXECUTION_INTERRUPTED"
+            assert (await repo.get_invocation(inv_id, user_id=USER))["status"] == "failed"
+            attempts = await repo.list_attempts(user_id=USER, invocation_id=inv_id)
+            assert len(attempts) == 1 and attempts[0]["outcome"] == "failed"
+        finally:
+            await components["engine"].dispose()
+
+    asyncio.run(scenario())

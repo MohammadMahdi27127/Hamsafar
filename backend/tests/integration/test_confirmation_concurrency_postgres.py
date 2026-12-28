@@ -676,3 +676,101 @@ def test_postgres_api_invocation_binding_and_isolation(pg_urls):
             await c["engine"].dispose()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 6. Approval -> execution boundary & crash recovery on real PostgreSQL
+# ---------------------------------------------------------------------------
+
+def test_postgres_approved_boundary_and_recovery_closure(pg_urls):
+    _, async_url = pg_urls
+
+    async def scenario():
+        from datetime import timedelta
+
+        c = await _build(
+            async_url,
+            script=[
+                ProviderResponse(tool_calls=[ToolCallProposal("guarded", "1", {"text": "boundary"})]),
+                ProviderResponse(text="completed boundary"),
+                ProviderResponse(tool_calls=[ToolCallProposal("guarded", "1", {"text": "stale"})]),
+                ProviderResponse(tool_calls=[ToolCallProposal("guarded", "1", {"text": "recover"})]),
+                ProviderResponse(text="completed recover"),
+            ],
+        )
+        try:
+            # A) Atomic pre-expiry approve survives a wall-clock tick past expires_at.
+            run1, conf1, inv1, tok1, hash1 = await _create_pending(c, text="boundary")
+            approved1 = await c["confirmations"].approve(
+                user_id=USER,
+                confirmation_id=conf1,
+                invocation_id=inv1,
+                presented_token=tok1,
+                presented_input_hash=hash1,
+            )
+            responded1 = approved1["responded_at"]
+            async with c["factory"]() as session:
+                await session.execute(
+                    update(PendingConfirmation)
+                    .where(PendingConfirmation.id == uuid.UUID(conf1))
+                    .values(expires_at=responded1 + timedelta(milliseconds=1))
+                )
+                await session.commit()
+            await asyncio.sleep(0.02)
+
+            done1 = await c["orchestrator"].resume_after_confirmation(
+                user_id=USER,
+                invocation_id=inv1,
+                granted_permissions=PERMS,
+                decision_verified_at=responded1,
+            )
+            assert done1["status"] == "completed"
+            assert (await c["repository"].get_run(run1, user_id=USER))["status"] == "completed"
+
+            # B) Spoofed/missing approved_at past expiry fails closed and unsticks run.
+            run2, conf2, inv2, tok2, hash2 = await _create_pending(c, text="stale")
+            approved2 = await c["confirmations"].approve(
+                user_id=USER,
+                confirmation_id=conf2,
+                invocation_id=inv2,
+                presented_token=tok2,
+                presented_input_hash=hash2,
+            )
+            async with c["factory"]() as session:
+                await session.execute(
+                    update(PendingConfirmation)
+                    .where(PendingConfirmation.id == uuid.UUID(conf2))
+                    .values(expires_at=approved2["responded_at"] + timedelta(milliseconds=1))
+                )
+                await session.commit()
+            await asyncio.sleep(0.02)
+
+            with pytest.raises(ConfirmationError) as exc:
+                await c["orchestrator"].resume_after_confirmation(
+                    user_id=USER,
+                    invocation_id=inv2,
+                    granted_permissions=PERMS,
+                )
+            assert exc.value.code == "CONFIRMATION_EXPIRED"
+            assert (await c["repository"].get_confirmation(conf2, user_id=USER))["status"] == "expired"
+            assert (await c["repository"].get_invocation(inv2, user_id=USER))["status"] == "failed"
+            assert (await c["repository"].get_run(run2, user_id=USER))["status"] == "failed"
+
+            # C) Unexpired approved confirmation stranded by a crash recovers cleanly once.
+            run3, conf3, inv3, tok3, hash3 = await _create_pending(c, text="recover")
+            await c["confirmations"].approve(
+                user_id=USER,
+                confirmation_id=conf3,
+                invocation_id=inv3,
+                presented_token=tok3,
+                presented_input_hash=hash3,
+            )
+            recovered3 = await c["orchestrator"].recover(run3, user_id=USER, granted_permissions=PERMS)
+            assert recovered3["status"] == "completed"
+            assert (await c["repository"].get_invocation(inv3, user_id=USER))["status"] == "succeeded"
+            attempts = await c["repository"].list_attempts(user_id=USER, invocation_id=inv3)
+            assert len(attempts) == 1
+        finally:
+            await c["engine"].dispose()
+
+    asyncio.run(scenario())

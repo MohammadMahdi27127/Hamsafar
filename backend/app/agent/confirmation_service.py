@@ -331,7 +331,8 @@ class ConfirmationManager:
         )
 
     async def verify_approved_for_execution(self, *, user_id: str, confirmation_id: str,
-                                            invocation_id: str, input_hash: str) -> dict:
+                                            invocation_id: str, input_hash: str,
+                                            approved_at: datetime | None = None) -> dict:
         """Check an approved confirmation may authorize *this* execution.
 
         Does not consume the confirmation row itself; single-use execution
@@ -354,13 +355,25 @@ class ConfirmationManager:
             raise ConfirmationError(
                 "CONFIRMATION_HASH_MISMATCH",
                 "Confirmation is bound to a different tool input.")
-        expires = row["expires_at"]
-        if isinstance(expires, str):
-            expires = datetime.fromisoformat(expires)
-        if expires is not None and expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if expires is not None and expires <= _now():
-            raise ConfirmationError("CONFIRMATION_EXPIRED", "This confirmation has expired.")
+        expires = _as_datetime(row["expires_at"])
+        now = _now()
+        if expires is not None:
+            # If the caller is continuing immediately from the atomic approve()
+            # call that just committed (within 5s) and the supplied timestamp
+            # matches the row's persisted responded_at, honor the atomic
+            # pre-expiry decision timestamp so a millisecond clock tick between
+            # approve() and execution does not strand the confirmation.
+            responded = _as_datetime(row.get("responded_at"))
+            check_time = now
+            if (
+                approved_at is not None
+                and responded is not None
+                and _as_datetime(approved_at) == responded
+                and abs((now - responded).total_seconds()) <= 5.0
+            ):
+                check_time = responded
+            if expires <= check_time:
+                raise ConfirmationError("CONFIRMATION_EXPIRED", "This confirmation has expired.")
         return row
 
     async def invalidate_for_invocation(self, invocation_id: str) -> bool:

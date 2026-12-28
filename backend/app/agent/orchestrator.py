@@ -36,9 +36,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
-from app.agent.confirmation_service import ConfirmationManager
+from app.agent.confirmation_service import ConfirmationError, ConfirmationManager
 from app.agent.context_builder import ContextBuilder
 from app.agent.conversation_manager import ConversationManager
 from app.agent.policy_engine import ALLOW, CONFIRMATION_REQUIRED, DENY, PolicyContext, PolicyEngine
@@ -336,7 +336,8 @@ class CentralAgent:
 
     # -- confirmation / device resumes ------------------------------------------
     async def resume_after_confirmation(self, *, user_id: str, invocation_id: str,
-                                        granted_permissions: frozenset[str] | None = None) -> dict:
+                                        granted_permissions: frozenset[str] | None = None,
+                                        decision_verified_at: datetime | None = None) -> dict:
         invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
         if invocation is None:
             raise NotFoundAppError("Invocation not found.")
@@ -351,9 +352,18 @@ class CentralAgent:
             invocation_id, user_id=user_id)
         if confirmation is None:
             raise NotFoundAppError("Confirmation not found.")
-        await self._confirmations.verify_approved_for_execution(
-            user_id=user_id, confirmation_id=confirmation["id"], invocation_id=invocation_id,
-            input_hash=invocation["input_hash"])
+        try:
+            await self._confirmations.verify_approved_for_execution(
+                user_id=user_id,
+                confirmation_id=confirmation["id"],
+                invocation_id=invocation_id,
+                input_hash=invocation["input_hash"],
+                approved_at=decision_verified_at,
+            )
+        except ConfirmationError as exc:
+            if exc.code == "CONFIRMATION_EXPIRED":
+                await self._expire_approved_before_dispatch(run, invocation, confirmation)
+            raise
         manifest = self._registry.lookup(invocation["tool_name"], invocation["tool_version"])
         cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
         if manifest.execution_target == "android":
@@ -467,12 +477,43 @@ class CentralAgent:
             return run
         if run["status"] == "awaiting_confirmation":
             for invocation in await self._repo.list_invocations_for_run(user_id=user_id, run_id=run_id):
+                if invocation["status"] == "dispatched":
+                    # Claimed execution was interrupted before run status moved;
+                    # fail closed without re-executing.
+                    for attempt in await self._repo.list_attempts(user_id=user_id, invocation_id=invocation["id"]):
+                        if attempt["outcome"] == "started":
+                            await self._repo.finish_attempt(
+                                attempt["id"], outcome="failed", error_code="EXECUTION_INTERRUPTED",
+                                safe_error="Execution was interrupted; outcome unknown, not retried.")
+                    await self._repo.cas_invocation_status(
+                        invocation["id"], expected={"dispatched"}, new_status="failed",
+                        fields={"finished_at": _now(), "error_code": "EXECUTION_INTERRUPTED"})
+                    await self._fail_run(
+                        run, "failed", "EXECUTION_INTERRUPTED", "run.failed",
+                        message="Run was interrupted and cannot be safely resumed.")
+                    return await self._must_get_run(run_id, user_id)
                 if invocation["status"] == "awaiting_confirmation":
                     conf = await self._repo.get_confirmation_by_invocation(
                         invocation["id"], user_id=user_id)
-                    if conf is not None and conf["status"] == "rejected":
+                    if conf is None:
+                        continue
+                    if conf["status"] == "rejected":
                         return await self.reject_invocation(
                             user_id=user_id, invocation_id=invocation["id"])
+                    if conf["status"] == "approved":
+                        expires = conf.get("expires_at")
+                        if isinstance(expires, str):
+                            expires = datetime.fromisoformat(expires)
+                        if expires is not None and expires.tzinfo is None:
+                            expires = expires.replace(tzinfo=timezone.utc)
+                        if expires is not None and expires <= _now():
+                            await self._expire_approved_before_dispatch(run, invocation, conf)
+                            return await self._must_get_run(run_id, user_id)
+                        return await self.resume_after_confirmation(
+                            user_id=user_id,
+                            invocation_id=invocation["id"],
+                            granted_permissions=granted_permissions,
+                        )
             return run
         if run["status"] == "awaiting_device":
             return run
@@ -535,6 +576,37 @@ class CentralAgent:
         fresh = await self._must_get_run(run["id"], run["user_id"])
         run.clear(); run.update(fresh)  # callers reuse this dict; keep it current
         return run
+
+    async def _expire_approved_before_dispatch(
+        self, run: dict, invocation: dict, confirmation: dict
+    ) -> None:
+        """Fail closed when an approved confirmation expired before dispatch."""
+        await self._repo.cas_confirmation_status(
+            confirmation["id"], expected={"approved"}, new_status="expired"
+        )
+        moved = await self._repo.cas_invocation_status(
+            invocation["id"],
+            expected={"awaiting_confirmation"},
+            new_status="failed",
+            fields={"finished_at": _now(), "error_code": "CONFIRMATION_EXPIRED"},
+        )
+        if moved:
+            await self._emit(
+                run,
+                "tool.failed",
+                {
+                    "invocation_id": invocation["id"],
+                    "status": "failed",
+                    "error_code": "CONFIRMATION_EXPIRED",
+                },
+            )
+            await self._fail_run(
+                run,
+                "failed",
+                "CONFIRMATION_EXPIRED",
+                "run.failed",
+                message="Approved confirmation expired before execution started.",
+            )
 
     async def _fail_run(self, run: dict, target: str, error_code: str, event_type: str,
                         message: str | None = None) -> dict:
