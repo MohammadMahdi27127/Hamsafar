@@ -2,6 +2,7 @@ package app.hamsafar.android.core.network
 
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.security.DeviceIdentityStore
+import app.hamsafar.android.core.security.SecureStorageException
 import app.hamsafar.android.core.security.SecureTokenStore
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
@@ -30,7 +31,18 @@ enum class SessionState {
     INITIALIZING,
     AUTHENTICATED,
     REFRESHING,
+    /**
+     * Credentials exist on disk, but the last refresh/validation attempt
+     * failed due to a temporary condition (network outage, timeout, 429,
+     * or backend 5xx). The user MUST remain signed in and retryable —
+     * never bounced back to the OTP login screen.
+     */
+    OFFLINE_RETRYABLE,
     UNAUTHENTICATED,
+    /**
+     * Unrecoverable local secure-storage / Keystore failure (distinct from
+     * transient network errors and distinct from missing credentials).
+     */
     INITIALIZATION_FAILED,
 }
 
@@ -60,6 +72,9 @@ sealed interface SessionResult {
  * Tokens live only in [SecureTokenStore]; the server device id lives in
  * [DeviceIdentityStore]. Errors are returned as typed results — never thrown
  * into UI or logged with credentials.
+ *
+ * Coroutine [CancellationException] is NEVER caught as a storage error and
+ * NEVER clears stored credentials or publishes INITIALIZATION_FAILED.
  */
 class SessionManager(
     private val baseTransport: HamsafarApiTransport,
@@ -82,6 +97,12 @@ class SessionManager(
 
     private val _sessionState = MutableStateFlow(SessionState.UNINITIALIZED)
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
+    @Volatile
+    private var lastStorageErrorStage: String? = null
+
+    /** Last safe non-sensitive storage error stage/reason (never ciphertext/tokens). */
+    val currentStorageErrorStage: String? get() = lastStorageErrorStage
 
     private class InitFlight(val deferred: CompletableDeferred<SessionResult>)
 
@@ -114,6 +135,7 @@ class SessionManager(
         val fast = readUsableSession()
         when (fast) {
             is FastSession.Usable -> {
+                lastStorageErrorStage = null
                 bindScopeFromAccessToken(fast.accessToken)
                 publishState(SessionState.AUTHENTICATED)
                 return SessionResult.Success
@@ -121,8 +143,9 @@ class SessionManager(
             is FastSession.NeedsRefresh -> return refreshSessionResult()
             is FastSession.Missing -> Unit
             is FastSession.StorageError -> {
+                lastStorageErrorStage = fast.stage
                 publishState(SessionState.INITIALIZATION_FAILED)
-                return SessionResult.StorageFailure("token_load")
+                return SessionResult.StorageFailure(fast.stage)
             }
         }
 
@@ -142,7 +165,6 @@ class SessionManager(
         try {
             result = performInitialization()
         } catch (e: CancellationException) {
-            publishState(SessionState.UNAUTHENTICATED)
             flight.deferred.complete(SessionResult.Cancelled)
             throw e
         } catch (_: Exception) {
@@ -168,18 +190,27 @@ class SessionManager(
         data class StorageError(val stage: String) : FastSession
     }
 
+    private fun storageReason(error: Exception, fallbackStage: String): String =
+        if (error is SecureStorageException) "${fallbackStage}:${error.reason.code}" else fallbackStage
+
     private suspend fun readUsableSession(): FastSession {
         val access = try {
             tokenStore.loadAccessToken()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session init: access token load failed")
-            return FastSession.StorageError("token_load")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "access_load")
+            ChatDiagnostics.w("session init: access token load failed stage=$stage")
+            return FastSession.StorageError(stage)
         }
         val refresh = try {
             tokenStore.loadRefreshToken()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session init: refresh token load failed")
-            return FastSession.StorageError("token_load")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "refresh_load")
+            ChatDiagnostics.w("session init: refresh token load failed stage=$stage")
+            return FastSession.StorageError(stage)
         }
         if (access != null && refresh != null) {
             return if (isAccessTokenExpired(access)) {
@@ -207,14 +238,16 @@ class SessionManager(
         val fast = readUsableSession()
         when (fast) {
             is FastSession.Usable -> {
+                lastStorageErrorStage = null
                 bindScopeFromAccessToken(fast.accessToken)
                 publishState(SessionState.AUTHENTICATED)
                 return SessionResult.Success
             }
             is FastSession.NeedsRefresh -> return refreshSessionResult()
             is FastSession.StorageError -> {
+                lastStorageErrorStage = fast.stage
                 publishState(SessionState.INITIALIZATION_FAILED)
-                return SessionResult.StorageFailure("token_load")
+                return SessionResult.StorageFailure(fast.stage)
             }
             is FastSession.Missing -> Unit
         }
@@ -233,7 +266,10 @@ class SessionManager(
         publishState(SessionState.REFRESHING)
         val outcome = refreshInternal(failedAccessToken = null, publishStates = true)
         return when (outcome) {
-            RefreshOutcome.Success, RefreshOutcome.AlreadyRefreshed -> SessionResult.Success
+            RefreshOutcome.Success, RefreshOutcome.AlreadyRefreshed -> {
+                lastStorageErrorStage = null
+                SessionResult.Success
+            }
             RefreshOutcome.NoRefreshToken -> {
                 safeClearTokens()
                 updateAccountScope(null)
@@ -243,7 +279,10 @@ class SessionManager(
             RefreshOutcome.InvalidOrExpired -> SessionResult.InvalidRefreshToken
             is RefreshOutcome.NetworkFailure -> SessionResult.NetworkFailure(outcome.retryable)
             is RefreshOutcome.BackendFailure -> SessionResult.BackendFailure(outcome.statusCode)
-            is RefreshOutcome.StorageFailure -> SessionResult.StorageFailure(outcome.stage)
+            is RefreshOutcome.StorageFailure -> {
+                lastStorageErrorStage = outcome.stage
+                SessionResult.StorageFailure(outcome.stage)
+            }
             RefreshOutcome.MalformedResponse -> SessionResult.MalformedResponse("refresh")
             RefreshOutcome.LoggedOut -> SessionResult.Cancelled
         }
@@ -280,14 +319,22 @@ class SessionManager(
     suspend fun notifyAuthenticated(serverDeviceId: String? = null): Boolean {
         val access = try {
             tokenStore.loadAccessToken()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session notify: access token read failed")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "notify_access_load")
+            lastStorageErrorStage = stage
+            ChatDiagnostics.w("session notify: access token read failed stage=$stage")
             null
         }
         val refresh = try {
             tokenStore.loadRefreshToken()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session notify: refresh token read failed")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "notify_refresh_load")
+            lastStorageErrorStage = stage
+            ChatDiagnostics.w("session notify: refresh token read failed stage=$stage")
             null
         }
         if (access.isNullOrBlank() || refresh.isNullOrBlank()) {
@@ -300,6 +347,10 @@ class SessionManager(
         if (!serverDeviceId.isNullOrBlank() && serverDeviceId != "null") {
             runCatching { deviceIdentityStore.storeServerDeviceId(serverDeviceId) }
         }
+        if (accountOwnerKey == null) {
+            bindScopeFromAccessToken(access)
+        }
+        lastStorageErrorStage = null
         publishState(SessionState.AUTHENTICATED)
         ChatDiagnostics.d("session notify: authenticated state published after external token persist")
         return true
@@ -351,8 +402,9 @@ class SessionManager(
             publishState(SessionState.INITIALIZATION_FAILED)
             return SessionResult.BackendFailure(response.statusCode)
         }
-        return when (val apply = applyTokenPair(response, expectedEpoch)) {
+        return when (val apply = applyTokenPair(response, expectedEpoch, isRefresh = false)) {
             ApplyTokenResult.Success -> {
+                lastStorageErrorStage = null
                 publishState(SessionState.AUTHENTICATED)
                 SessionResult.Success
             }
@@ -361,6 +413,7 @@ class SessionManager(
                 SessionResult.MalformedResponse("bootstrap")
             }
             is ApplyTokenResult.StorageFailure -> {
+                lastStorageErrorStage = apply.stage
                 publishState(SessionState.INITIALIZATION_FAILED)
                 SessionResult.StorageFailure(apply.stage)
             }
@@ -375,8 +428,12 @@ class SessionManager(
 
     override suspend fun currentAccessToken(): String? = try {
         tokenStore.loadAccessToken()
-    } catch (_: Exception) {
-        ChatDiagnostics.w("session token load: access token read failed")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        val stage = storageReason(e, "access_load")
+        lastStorageErrorStage = stage
+        ChatDiagnostics.w("session token load: access token read failed stage=$stage")
         null
     }
 
@@ -402,17 +459,25 @@ class SessionManager(
     private suspend fun refreshInternal(failedAccessToken: String?, publishStates: Boolean): RefreshOutcome {
         val seenAccessToken = try {
             tokenStore.loadAccessToken()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session refresh: access token read failed")
-            return RefreshOutcome.StorageFailure("token_load")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "refresh_seen_access")
+            lastStorageErrorStage = stage
+            ChatDiagnostics.w("session refresh: access token read failed stage=$stage")
+            return RefreshOutcome.StorageFailure(stage)
         }
         return refreshMutex.withLock {
             val epoch = sessionEpoch.get()
             val currentAccessToken = try {
                 tokenStore.loadAccessToken()
-            } catch (_: Exception) {
-                ChatDiagnostics.w("session refresh: access token read failed")
-                return@withLock RefreshOutcome.StorageFailure("token_load")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val stage = storageReason(e, "refresh_current_access")
+                lastStorageErrorStage = stage
+                ChatDiagnostics.w("session refresh: access token read failed stage=$stage")
+                return@withLock RefreshOutcome.StorageFailure(stage)
             }
             if (failedAccessToken != null) {
                 if (currentAccessToken != null && currentAccessToken != failedAccessToken) {
@@ -423,9 +488,13 @@ class SessionManager(
             }
             val refreshToken = try {
                 tokenStore.loadRefreshToken()
-            } catch (_: Exception) {
-                ChatDiagnostics.w("session refresh: refresh token read failed")
-                return@withLock RefreshOutcome.StorageFailure("token_load")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val stage = storageReason(e, "refresh_load")
+                lastStorageErrorStage = stage
+                ChatDiagnostics.w("session refresh: refresh token read failed stage=$stage")
+                return@withLock RefreshOutcome.StorageFailure(stage)
             } ?: return@withLock RefreshOutcome.NoRefreshToken
 
             if (publishStates) publishState(SessionState.REFRESHING)
@@ -434,6 +503,7 @@ class SessionManager(
                 JSONObject().put("refresh_token", refreshToken).toString()
             } catch (_: Exception) {
                 ChatDiagnostics.w("session refresh: request build failed")
+                if (publishStates) publishState(SessionState.OFFLINE_RETRYABLE)
                 return@withLock RefreshOutcome.MalformedResponse
             }
             val result = baseTransport.execute(
@@ -449,23 +519,28 @@ class SessionManager(
                     ChatDiagnostics.w(
                         "session refresh: network failure code=${result.error.code} retryable=${result.error.retryable}"
                     )
-                    if (publishStates) publishState(SessionState.INITIALIZATION_FAILED)
+                    // Transient network failure: preserve stored credentials so
+                    // the user stays signed in across outages/restarts.
+                    if (publishStates) publishState(SessionState.OFFLINE_RETRYABLE)
                     RefreshOutcome.NetworkFailure(result.error.retryable)
                 }
                 is AppResult.Success -> {
                     val response = result.value
                     ChatDiagnostics.d("session refresh: response status=${response.statusCode}")
                     if (response.statusCode in 200..299) {
-                        when (val apply = applyTokenPair(response, epoch)) {
+                        when (val apply = applyTokenPair(response, epoch, isRefresh = true)) {
                             ApplyTokenResult.Success -> {
+                                lastStorageErrorStage = null
                                 publishState(SessionState.AUTHENTICATED)
                                 RefreshOutcome.Success
                             }
                             ApplyTokenResult.Malformed -> {
-                                publishState(SessionState.INITIALIZATION_FAILED)
+                                // Keep existing credentials intact; treat as retryable backend error.
+                                publishState(SessionState.OFFLINE_RETRYABLE)
                                 RefreshOutcome.MalformedResponse
                             }
                             is ApplyTokenResult.StorageFailure -> {
+                                lastStorageErrorStage = apply.stage
                                 publishState(SessionState.INITIALIZATION_FAILED)
                                 RefreshOutcome.StorageFailure(apply.stage)
                             }
@@ -474,23 +549,37 @@ class SessionManager(
                                 RefreshOutcome.LoggedOut
                             }
                         }
+                    } else if (isConfirmedRefreshRejection(response)) {
+                        ChatDiagnostics.w(
+                            "session refresh: rejected status=${response.statusCode}, clearing session"
+                        )
+                        safeClearTokens()
+                        updateAccountScope(null)
+                        publishState(SessionState.UNAUTHENTICATED)
+                        RefreshOutcome.InvalidOrExpired
                     } else {
-                        if (response.statusCode == 400 || response.statusCode == 401) {
-                            ChatDiagnostics.w(
-                                "session refresh: rejected status=${response.statusCode}, clearing session"
-                            )
-                            safeClearTokens()
-                            updateAccountScope(null)
-                            publishState(SessionState.UNAUTHENTICATED)
-                            RefreshOutcome.InvalidOrExpired
-                        } else {
-                            publishState(SessionState.INITIALIZATION_FAILED)
-                            RefreshOutcome.BackendFailure(response.statusCode)
-                        }
+                        // 429, 5xx, or non-auth 4xx: preserve valid refresh token
+                        // and keep user in a recoverable offline/retryable state.
+                        ChatDiagnostics.w(
+                            "session refresh: transient backend failure status=${response.statusCode}, keeping session"
+                        )
+                        publishState(SessionState.OFFLINE_RETRYABLE)
+                        RefreshOutcome.BackendFailure(response.statusCode)
                     }
                 }
             }
         }
+    }
+
+    private fun isConfirmedRefreshRejection(response: ApiResponse): Boolean {
+        if (response.statusCode == 401) return true
+        if (response.statusCode == 400) {
+            val code = runCatching {
+                JSONObject(response.bodyJson ?: "").optJSONObject("error")?.optString("code")
+            }.getOrNull()
+            return code == "UNAUTHENTICATED" || code == "INVALID_REFRESH_TOKEN"
+        }
+        return false
     }
 
     // ── Device registration ───────────────────────────────────────────────────
@@ -557,6 +646,7 @@ class SessionManager(
         }
         safeClearTokens()
         updateAccountScope(null)
+        lastStorageErrorStage = null
         publishState(SessionState.UNAUTHENTICATED)
         ChatDiagnostics.d("session logout: completed local sign-out")
         return succeeded
@@ -571,7 +661,11 @@ class SessionManager(
         data object EpochChanged : ApplyTokenResult
     }
 
-    private suspend fun applyTokenPair(response: ApiResponse, expectedEpoch: Long): ApplyTokenResult {
+    private suspend fun applyTokenPair(
+        response: ApiResponse,
+        expectedEpoch: Long,
+        isRefresh: Boolean,
+    ): ApplyTokenResult {
         if (response.statusCode !in 200..299) return ApplyTokenResult.Malformed
         if (sessionEpoch.get() != expectedEpoch) return ApplyTokenResult.EpochChanged
         val json = try {
@@ -583,18 +677,14 @@ class SessionManager(
         val refreshToken = json.optString("refresh_token")
         if (accessToken.isBlank() || refreshToken.isBlank()) return ApplyTokenResult.Malformed
         try {
-            tokenStore.storeAccessToken(accessToken)
-        } catch (_: Exception) {
-            safeClearTokens()
-            ChatDiagnostics.w("session token persist: access token store failed")
-            return ApplyTokenResult.StorageFailure("store_access")
-        }
-        try {
-            tokenStore.storeRefreshToken(refreshToken)
-        } catch (_: Exception) {
-            safeClearTokens()
-            ChatDiagnostics.w("session token persist: refresh token store failed")
-            return ApplyTokenResult.StorageFailure("store_refresh")
+            tokenStore.storeTokenPair(accessToken, refreshToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "store_pair")
+            if (!isRefresh) safeClearTokens()
+            ChatDiagnostics.w("session token persist: atomic pair store failed stage=$stage")
+            return ApplyTokenResult.StorageFailure(stage)
         }
         if (sessionEpoch.get() != expectedEpoch) {
             safeClearTokens()
@@ -602,18 +692,26 @@ class SessionManager(
         }
         val persistedAccess = try {
             tokenStore.loadAccessToken()
-        } catch (_: Exception) {
-            safeClearTokens()
-            return ApplyTokenResult.StorageFailure("readback_access")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "readback_access")
+            if (!isRefresh) safeClearTokens()
+            ChatDiagnostics.w("session token persist: readback access failed stage=$stage")
+            return ApplyTokenResult.StorageFailure(stage)
         }
         val persistedRefresh = try {
             tokenStore.loadRefreshToken()
-        } catch (_: Exception) {
-            safeClearTokens()
-            return ApplyTokenResult.StorageFailure("readback_refresh")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "readback_refresh")
+            if (!isRefresh) safeClearTokens()
+            ChatDiagnostics.w("session token persist: readback refresh failed stage=$stage")
+            return ApplyTokenResult.StorageFailure(stage)
         }
         if (persistedAccess != accessToken || persistedRefresh != refreshToken) {
-            safeClearTokens()
+            if (!isRefresh) safeClearTokens()
             ChatDiagnostics.w("session token persist: readback mismatch")
             return ApplyTokenResult.StorageFailure("readback_mismatch")
         }
@@ -633,8 +731,11 @@ class SessionManager(
     private suspend fun safeClearTokens() {
         try {
             tokenStore.clearAll()
-        } catch (_: Exception) {
-            ChatDiagnostics.w("session token clear: failed")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val stage = storageReason(e, "clear")
+            ChatDiagnostics.w("session token clear: failed stage=$stage")
         }
     }
 

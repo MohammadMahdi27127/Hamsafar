@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 fun GoogleCalendarScreen(
     repository: CalendarRepository,
     onBack: () -> Unit = {},
+    onOpenConnectedAccounts: (() -> Unit)? = null,
 ) {
     var connection by remember { mutableStateOf<CalendarConnection?>(null) }
     var calendars by remember { mutableStateOf<List<GoogleCalendarOption>>(emptyList()) }
@@ -62,14 +63,20 @@ fun GoogleCalendarScreen(
         loadingConnections = false
     }
 
-    // The backend now completes the OAuth exchange itself and hands the
-    // browser back to the app with only a status. Refresh on resume so the
-    // real connection state is read after the user returns from the browser.
+    // Skip the very first ON_RESUME fired immediately after initial mount so
+    // it does not cancel the initial connection load coroutine mid-flight.
+    var sawInitialResume by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalContext.current as? LifecycleOwner
     DisposableEffect(lifecycleOwner) {
         if (lifecycleOwner == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refreshConnections()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawInitialResume) {
+                    refreshConnections()
+                } else {
+                    sawInitialResume = true
+                }
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -135,8 +142,11 @@ fun GoogleCalendarScreen(
                 when {
                     loadingConnections -> CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
                     connection == null -> {
-                        Text("No connection. Use \"Connect\" to start.", style = MaterialTheme.typography.bodyLarge)
-                        Button(onClick = {
+                        Text("هیچ اتصال فعالی به تقویم گوگل ثبت نشده است.", style = MaterialTheme.typography.bodyLarge)
+                        if (onOpenConnectedAccounts != null) {
+                            Button(onClick = onOpenConnectedAccounts) { Text("اتصال از صفحه حساب‌های متصل") }
+                        }
+                        OutlinedButton(onClick = {
                             loading = true; error = null; message = null
                             scope.launch {
                                 when (val r = repository.beginConnect()) {
@@ -145,7 +155,7 @@ fun GoogleCalendarScreen(
                                 }
                                 loading = false
                             }
-                        }) { Text("Connect Google Calendar") }
+                        }) { Text("اتصال مستقیم تقویم گوگل") }
                     }
                     else -> {
                         val conn = connection!!
@@ -159,6 +169,7 @@ fun GoogleCalendarScreen(
                             },
                             style = MaterialTheme.typography.bodyLarge,
                         )
+                        conn.accountEmail?.let { Text("Verified Google account: $it", style = MaterialTheme.typography.bodyMedium) }
                         conn.calendarId?.let { Text("Selected calendar: $it", style = MaterialTheme.typography.bodyMedium) }
                         if (conn.canWrite) {
                             Text("Write access: enabled (backend enforces this on every write)", style = MaterialTheme.typography.bodyMedium)

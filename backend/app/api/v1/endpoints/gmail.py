@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.api.deps import get_settings
 from app.api.v1.deps import get_gmail_service, get_intelligence_service, get_job_service, get_planner_service
-from app.core.errors import AppError, ValidationAppError
+from app.core.errors import AppError, ConflictAppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 from app.domains.message_intelligence.service import IntelligenceCandidate
 
@@ -54,7 +54,8 @@ async def oauth_start(body: dict | None = Body(default=None),
     # the service. See enable-write endpoint.
     return await service.start_oauth(
         _user_id(identity), write=bool(body.get("write", False)),
-        connection_id=body.get("connection_id"))
+        connection_id=body.get("connection_id"),
+        login_hint=body.get("login_hint"))
 
 
 @router.post("/oauth/callback")
@@ -95,12 +96,17 @@ async def oauth_callback_get(code: str | None = Query(default=None),
                 await service._claim_oauth_state(payload["uid"], payload)
             except AppError:
                 pass
-        return _redirect("error")
+        return _redirect("cancelled" if error == "access_denied" else "error")
     try:
         conn = await service.complete_oauth_from_state(code=str(code), state=str(state))
+    except ConflictAppError as exc:
+        if getattr(exc, "code", None) == "ACCOUNT_MISMATCH":
+            return _redirect("account_mismatch")
+        return _redirect("error")
     except AppError:
         return _redirect("error")
-    return _redirect("connected", conn.get("id"))
+    status = "account_mismatch" if conn.get("account_mismatch") else "connected"
+    return _redirect(status, conn.get("id"))
 
 
 @router.post("/connections/{connection_id}/sync")

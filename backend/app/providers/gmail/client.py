@@ -29,6 +29,7 @@ GOOGLE_GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
 SCOPE_GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify"
 SCOPE_OPENID = "openid"
+SCOPE_EMAIL = "email"
 
 
 class GoogleApiError(Exception):

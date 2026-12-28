@@ -17,6 +17,8 @@ object AppRoutes {
     const val PLANNER   = "planner"
     const val PLANNER_SCREEN = "planner_screen"
     const val GOOGLE_CALENDAR = "google_calendar"
+    const val CONNECTED_ACCOUNTS = "connected_accounts"
+    const val GMAIL = "gmail"
     const val MESSAGES  = "messages"
     const val CALENDAR  = "calendar"
     const val PLUGINS   = "plugins"

@@ -3,6 +3,7 @@ package app.hamsafar.android
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import app.hamsafar.android.google.ConnectedAccountsScreen
+import app.hamsafar.android.google.GmailScreen
+import app.hamsafar.android.google.OAuthCallbackEvent
+import app.hamsafar.android.google.OAuthCallbackParser
+import kotlinx.coroutines.cancel
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -134,10 +140,16 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private lateinit var themeManager: HamsafarThemeManager
+    private val pendingOAuthCallback =
+        kotlinx.coroutines.flow.MutableStateFlow<OAuthCallbackEvent?>(null)
+    private val authScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Reminders.ensureChannel(this)
+        handleIncomingOAuthIntent(intent)
         // Note: no runtime permission is requested here. On the very
         // first launch the user lands on FirstRunPermissionsScreen,
         // which explains and requests every permission the app needs
@@ -162,13 +174,18 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Observe session state to gate auth/main app routing.
+                // OFFLINE_RETRYABLE keeps stored credentials intact and lets the
+                // user stay inside the app instead of bouncing to OTP login on
+                // temporary network outages or backend 5xx responses.
                 val sessionState by remember {
                     container.sessionManager?.sessionState
                         ?: kotlinx.coroutines.flow.MutableStateFlow(app.hamsafar.android.core.network.SessionState.AUTHENTICATED)
                 }.collectAsState()
 
+                val oauthEvent by pendingOAuthCallback.collectAsState()
                 val needsAuth = sessionState == app.hamsafar.android.core.network.SessionState.UNAUTHENTICATED
-                    || sessionState == app.hamsafar.android.core.network.SessionState.INITIALIZATION_FAILED
+                val storageInitFailed = sessionState == app.hamsafar.android.core.network.SessionState.INITIALIZATION_FAILED
+                val isOfflineRetryable = sessionState == app.hamsafar.android.core.network.SessionState.OFFLINE_RETRYABLE
 
                 // Build AuthViewModel lazily; only needed when auth is required.
                 val authViewModel = remember(container) {
@@ -179,27 +196,61 @@ class MainActivity : ComponentActivity() {
                             authApiClient = client,
                             tokenStore = container.secureTokenStore,
                             sessionManager = session,
-                            scope = kotlinx.coroutines.CoroutineScope(
-                                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
-                            ),
+                            scope = authScope,
                         )
                     } else null
                 }
 
                 if (firstRunDone) {
-                    // Show auth flow when no valid session exists and auth infrastructure is configured.
-                    if (needsAuth && authViewModel != null) {
-                        app.hamsafar.android.feature.auth.AuthFlow(
-                            viewModel = authViewModel,
-                            installationId = container.deviceIdentityStore.installationId(),
-                            onAuthenticated = {
-                                // AuthViewModel already called notifyAuthenticated(); nothing else needed.
-                            },
-                        )
-                    } else {
-                        HamsafarAppHost(container, themeManager, edgeSwipePage) { page ->
-                            edgeSwipePage = page
-                            prefs.edit().putString("edge_swipe_page", page).apply()
+                    when {
+                        // Unrecoverable secure storage error: surface a clear
+                        // recoverable error screen without wiping existing data.
+                        storageInitFailed && container.sessionManager != null -> {
+                            StorageRecoveryScreen(
+                                stage = container.sessionManager.currentStorageErrorStage,
+                                onRetry = {
+                                    authScope.launch {
+                                        container.sessionManager.awaitSession()
+                                    }
+                                },
+                                onSignInAgain = {
+                                    authScope.launch {
+                                        container.sessionManager.logout()
+                                    }
+                                },
+                            )
+                        }
+                        // Show auth flow ONLY when genuinely unauthenticated.
+                        needsAuth && authViewModel != null -> {
+                            app.hamsafar.android.feature.auth.AuthFlow(
+                                viewModel = authViewModel,
+                                installationId = container.deviceIdentityStore.installationId(),
+                                onAuthenticated = {
+                                    // AuthViewModel already called notifyAuthenticated(); nothing else needed.
+                                },
+                            )
+                        }
+                        else -> {
+                            HamsafarAppHost(
+                                container = container,
+                                themeManager = themeManager,
+                                edgeSwipePage = edgeSwipePage,
+                                oauthEvent = oauthEvent,
+                                isOfflineRetryable = isOfflineRetryable,
+                                onRetrySession = {
+                                    authScope.launch {
+                                        container.sessionManager?.awaitSession()
+                                    }
+                                },
+                                onOAuthEventConsumed = { eventId ->
+                                    if (pendingOAuthCallback.value?.eventId == eventId) {
+                                        pendingOAuthCallback.value = null
+                                    }
+                                },
+                            ) { page ->
+                                edgeSwipePage = page
+                                prefs.edit().putString("edge_swipe_page", page).apply()
+                            }
                         }
                     }
                 } else {
@@ -210,6 +261,70 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingOAuthIntent(intent)
+    }
+
+    override fun onDestroy() {
+        authScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun handleIncomingOAuthIntent(incoming: Intent?) {
+        val rawUri = incoming?.data?.toString() ?: return
+        val parsed = OAuthCallbackParser.parseUri(rawUri) ?: return
+        // Clear data so configuration changes or process restoration do not replay it.
+        incoming.data = null
+        pendingOAuthCallback.value = parsed
+    }
+}
+
+@Composable
+private fun StorageRecoveryScreen(
+    stage: String?,
+    onRetry: () -> Unit,
+    onSignInAgain: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    AnimatedBackground(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+        ) {
+            Icon(
+                Icons.Default.Security,
+                contentDescription = null,
+                tint = Color(0xFFFB923C),
+                modifier = Modifier.size(56.dp),
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "خطا در خواندن حافظه امن نشست",
+                color = colors.ink,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "نشست ذخیره‌شده به‌صورت موقت قابل خواندن نبود و هیچ داده‌ای بدون اجازه شما حذف نشده است." +
+                    (stage?.let { "\nکد تشخیصی: $it" } ?: ""),
+                color = colors.muted,
+                fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(20.dp))
+            GradientButton(onClick = onRetry, height = 50.dp) {
+                Text("تلاش مجدد", color = colors.buttonText, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(10.dp))
+            androidx.compose.material3.OutlinedButton(onClick = onSignInAgain) {
+                Text("ورود مجدد با شماره موبایل")
             }
         }
     }
@@ -409,10 +524,23 @@ private fun HamsafarAppHost(
     container: DefaultHamsafarAppContainer,
     themeManager: HamsafarThemeManager,
     edgeSwipePage: String = AppRoutes.TASKS,
+    oauthEvent: OAuthCallbackEvent? = null,
+    isOfflineRetryable: Boolean = false,
+    onRetrySession: () -> Unit = {},
+    onOAuthEventConsumed: (String) -> Unit = {},
     onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
     val navigator   = remember { StatefulTopLevelNavigator() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+
+    // Cold-start & warm-start Google OAuth return handling: navigate straight
+    // to Connected Accounts and verify the actual state against the backend.
+    LaunchedEffect(oauthEvent?.eventId) {
+        val event = oauthEvent ?: return@LaunchedEffect
+        navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS)
+        container.googleAccountsController.handleOAuthCallback(event)
+        onOAuthEventConsumed(event.eventId)
+    }
 
     LaunchedEffect(navigator.isDrawerOpen) {
         if (navigator.isDrawerOpen) drawerState.open() else drawerState.close()
@@ -485,6 +613,26 @@ private fun HamsafarAppHost(
                     }
                 },
         ) {
+            if (isOfflineRetryable) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1E293B))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "اتصال به سرور برقرار نشد؛ نشست شما حفظ شده است.",
+                        color = Color(0xFFFDE68A),
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.TextButton(onClick = onRetrySession) {
+                        Text("تلاش مجدد", color = Color(0xFF2DD4BF), fontSize = 11.sp)
+                    }
+                }
+            }
             AnimatedContent(
                 targetState = navigator.currentRoute,
                 transitionSpec = {
@@ -502,7 +650,13 @@ private fun HamsafarAppHost(
                     AppRoutes.PLANNER  -> WorkspaceRouteHost(container, navigator)
                     AppRoutes.TASKS    -> TasksRouteHost(container, navigator)
                     AppRoutes.ADD_TASK -> AddTaskRouteHost(container, navigator)
-                    AppRoutes.SETTINGS -> SettingsRouteHost(navigator, themeManager, edgeSwipePage, onEdgeSwipePageChange)
+                    AppRoutes.SETTINGS -> SettingsRouteHost(
+                        container = container,
+                        navigator = navigator,
+                        themeManager = themeManager,
+                        edgeSwipePage = edgeSwipePage,
+                        onEdgeSwipePageChange = onEdgeSwipePageChange,
+                    )
                     AppRoutes.SETTINGS_THEME -> ThemePickerScreen(
                         themeManager = themeManager,
                         onBack = { navigator.goHome() },
@@ -520,6 +674,19 @@ private fun HamsafarAppHost(
                     AppRoutes.GOOGLE_CALENDAR -> GoogleCalendarScreen(
                         repository = container.googleCalendarRepository,
                         onBack = { navigator.navigateTo(AppRoutes.CALENDAR) },
+                        onOpenConnectedAccounts = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) },
+                    )
+                    AppRoutes.CONNECTED_ACCOUNTS -> ConnectedAccountsScreen(
+                        controller = container.googleAccountsController,
+                        onBack = { navigator.goHome() },
+                        onOpenGmail = { navigator.navigateTo(AppRoutes.GMAIL) },
+                        onOpenGoogleCalendar = { navigator.navigateTo(AppRoutes.GOOGLE_CALENDAR) },
+                    )
+                    AppRoutes.GMAIL -> GmailScreen(
+                        controller = container.googleAccountsController,
+                        onBack = { navigator.goHome() },
+                        onOpenConnectedAccounts = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) },
+                        onOpenCentralAgent = { navigator.navigateTo(AppRoutes.CHAT) },
                     )
                     AppRoutes.PLUGINS  -> PluginsScreen(onBack = { navigator.goHome() })
                     AppRoutes.HISTORY  -> HistoryRouteHost(container, navigator)
@@ -726,9 +893,11 @@ private fun CalendarRouteHost(
     val scope = rememberCoroutineScope()
     Column(modifier = Modifier.fillMaxSize()) {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Button(onClick = { navigator.navigateTo(AppRoutes.PLANNER_SCREEN) }) { Text("Planner") }
+            Button(onClick = { navigator.navigateTo(AppRoutes.PLANNER_SCREEN) }) { Text("برنامه‌ریز") }
             Spacer(modifier = Modifier.width(8.dp))
-            Button(onClick = { navigator.navigateTo(AppRoutes.GOOGLE_CALENDAR) }) { Text("Google Calendar") }
+            Button(onClick = { navigator.navigateTo(AppRoutes.GOOGLE_CALENDAR) }) { Text("تقویم گوگل") }
+            Spacer(modifier = Modifier.width(8.dp))
+            Button(onClick = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) }) { Text("حساب‌های متصل") }
         }
         Box(modifier = Modifier.weight(1f)) {
         SmartCalendarScreen(
@@ -924,14 +1093,24 @@ private fun String.toEpochMs(dateIso: String?): Long? {
 
 @Composable
 private fun SettingsRouteHost(
+    container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
     themeManager: HamsafarThemeManager,
     edgeSwipePage: String = AppRoutes.TASKS,
     onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
+    val googleUi by container.googleAccountsController.state.collectAsState()
+    LaunchedEffect(container) {
+        if (!googleUi.hasLoadedOnce) {
+            container.googleAccountsController.refreshAll()
+        }
+    }
     SettingsScreen(
         onBack = { navigator.goHome() },
         onNavigateToTheme = { navigator.navigateTo(AppRoutes.SETTINGS_THEME) },
+        onNavigateToConnectedAccounts = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) },
+        googleConnectionBadge = if (googleUi.anyConnected) "متصل" else "اتصال",
+        googleConnected = googleUi.anyConnected,
         themeManager = themeManager,
         edgeSwipePage = edgeSwipePage,
         onEdgeSwipePageChange = onEdgeSwipePageChange,

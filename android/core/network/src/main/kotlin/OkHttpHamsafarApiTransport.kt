@@ -4,6 +4,10 @@ import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.ChatDiagnostics
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +28,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
  */
 class OkHttpHamsafarApiTransport(
     private val baseUrl: String,
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient = defaultClient(),
 ) : HamsafarApiTransport {
 
     private val normalizedBaseUrl: String = baseUrl.trimEnd('/')
@@ -49,13 +53,23 @@ class OkHttpHamsafarApiTransport(
                 }
             }
         } catch (e: IOException) {
+            val detail = when (e) {
+                is SocketTimeoutException -> "timeout"
+                is UnknownHostException -> "dns_failure"
+                is ConnectException -> "connect_failure"
+                else -> "io_failure"
+            }
             ChatDiagnostics.w(
-                "http IOException: method=${request.method} url=${httpRequest.url} exc=${e.message ?: "unknown"}"
+                "http IOException: method=${request.method} url=${httpRequest.url} detail=$detail"
             )
             AppResult.Failure(
                 AppError(
                     code = "NETWORK_ERROR",
-                    message = e.message ?: "network request failed",
+                    message = when (detail) {
+                        "timeout" -> "زمان پاسخ‌گویی سرور به پایان رسید."
+                        "dns_failure", "connect_failure" -> "اتصال به سرور برقرار نشد."
+                        else -> e.message ?: "network request failed"
+                    },
                     retryable = true,
                 )
             )
@@ -84,5 +98,11 @@ class OkHttpHamsafarApiTransport(
 
     private companion object {
         val BODY_METHODS = setOf("POST", "PUT", "PATCH")
+
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
     }
 }

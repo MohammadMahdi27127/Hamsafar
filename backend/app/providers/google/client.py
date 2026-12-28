@@ -28,6 +28,7 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
 SCOPE_WRITE = "https://www.googleapis.com/auth/calendar"
 SCOPE_OPENID = "openid"
+SCOPE_EMAIL = "email"
 
 
 class GoogleApiError(Exception):

@@ -57,7 +57,7 @@ def test_calendar_get_callback_redirects_without_leaking_code_or_state():
     assert fake.claimed == []
 
 
-def test_gmail_get_callback_error_claims_state_and_reports_error():
+def test_gmail_get_callback_cancelled_claims_state_and_reports_cancelled():
     cal = _FakeCalendarService()
     gmail = _FakeGmailService()
     client = _client(cal, gmail)
@@ -69,8 +69,45 @@ def test_gmail_get_callback_error_claims_state_and_reports_error():
     assert resp.status_code == 303
     location = resp.headers["location"]
     assert location.startswith("hamsafar://oauth/callback?")
-    assert "status=error" in location and "provider=gmail" in location
+    assert "status=cancelled" in location and "provider=gmail" in location
     assert "SECRET-STATE" not in location
-    # The single-use state is burned even on the error path (replay safe).
+    # The single-use state is burned even on the cancel path (replay safe).
     assert gmail.claimed == [("user-1", "n-1")]
     assert gmail.completed == []
+
+
+def test_gmail_get_callback_other_error_reports_error():
+    cal = _FakeCalendarService()
+    gmail = _FakeGmailService()
+    client = _client(cal, gmail)
+    resp = client.get(
+        "/api/v1/gmail/oauth/callback",
+        params={"error": "temporarily_unavailable", "state": "SECRET-STATE"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    location = resp.headers["location"]
+    assert "status=error" in location and "provider=gmail" in location
+    assert "SECRET-STATE" not in location
+    assert gmail.claimed == [("user-1", "n-1")]
+    assert gmail.completed == []
+
+
+def test_calendar_get_callback_account_mismatch_reports_mismatch():
+    class _MismatchCalendar(_FakeCalendarService):
+        async def complete_oauth_from_state(self, *, code, state):
+            self.completed.append((code, state))
+            return {"id": "conn-2", "account_mismatch": True}
+
+    fake = _MismatchCalendar()
+    client = _client(fake, _FakeGmailService())
+    resp = client.get(
+        "/api/v1/calendar/oauth/callback",
+        params={"code": "CODE-2", "state": "STATE-2"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    location = resp.headers["location"]
+    assert "status=account_mismatch" in location and "provider=calendar" in location
+    assert "correlation=conn-2" in location
+    assert "CODE-2" not in location and "STATE-2" not in location

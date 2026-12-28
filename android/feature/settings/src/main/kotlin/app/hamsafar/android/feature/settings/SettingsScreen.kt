@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -113,6 +114,9 @@ private val SparkleEnd = Color(0xFF8B7CF6)
 fun SettingsScreen(
     onBack: () -> Unit,
     onNavigateToTheme: () -> Unit = {},
+    onNavigateToConnectedAccounts: () -> Unit = {},
+    googleConnectionBadge: String = "اتصال",
+    googleConnected: Boolean = false,
     themeManager: HamsafarThemeManager? = null,
     edgeSwipePage: String = "tasks",
     onEdgeSwipePageChange: (String) -> Unit = {},
@@ -227,6 +231,19 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Entrance(index = 4) {
+                    SettingRow(
+                        icon = Icons.Filled.Link,
+                        gradientStart = BlueStart,
+                        gradientEnd = TealEnd,
+                        title = "حساب‌های متصل",
+                        subtitle = "گوگل، جیمیل و تقویم گوگل",
+                        badgeText = googleConnectionBadge,
+                        badgeColor = if (googleConnected) TealStart else BlueStart,
+                        onClick = onNavigateToConnectedAccounts,
+                    )
+                }
+
+                Entrance(index = 5) {
                     SettingRow(
                         icon = Icons.Outlined.Palette,
                         gradientStart = PurpleStart,

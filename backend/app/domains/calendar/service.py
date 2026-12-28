@@ -60,6 +60,7 @@ from app.domains.planner.repository import append_change, get_task
 from app.domains.planner.timeutil import require_timezone
 from app.providers.google.client import (
     GOOGLE_AUTH_URL,
+    SCOPE_EMAIL,
     SCOPE_OPENID,
     SCOPE_READONLY,
     SCOPE_WRITE,
@@ -213,19 +214,68 @@ def _event_body(task: Task, rrule: str | None = None,
     return body
 
 
-def _serialize_connection(conn: CalendarConnection) -> dict:
+def _serialize_connection(conn: CalendarConnection, *,
+                          sync_state: CalendarSyncState | None = None) -> dict:
     """OPENAPI CalendarConnection shape (+ additive calendar_id /
-    write_enabled the client needs to drive selection and write opt-in).
+    write_enabled / account_email / sync metadata / capabilities the
+    client needs to drive selection, write opt-in, and status UI).
     Token material is never serialized."""
+    scopes = list(conn.granted_scopes or [])
+    can_read = conn.status == "connected" and (
+        SCOPE_READONLY in scopes or SCOPE_WRITE in scopes
+    )
+    can_write = (
+        conn.status == "connected"
+        and bool(conn.write_enabled)
+        and SCOPE_WRITE in scopes
+    )
     return {
         "id": str(conn.id),
         "provider": conn.provider,
         "status": conn.status,
-        "granted_scopes": list(conn.granted_scopes or []),
+        "account_email": conn.account_email,
+        "granted_scopes": scopes,
         "connected_at": conn.connected_at.isoformat() if conn.connected_at else None,
         "calendar_id": conn.calendar_id,
         "write_enabled": bool(conn.write_enabled),
+        "sync_status": sync_state.status if sync_state is not None else "idle",
+        "last_synced_at": (
+            sync_state.last_synced_at.isoformat()
+            if sync_state is not None and sync_state.last_synced_at
+            else None
+        ),
+        "last_error_code": sync_state.last_error_code if sync_state is not None else None,
+        "capabilities": {
+            "read": can_read,
+            "write": can_write,
+        },
     }
+
+
+def _normalize_login_hint(raw: str | None) -> str | None:
+    """Validate an optional user-entered Google email hint.
+
+    Used ONLY to pre-select the account in Google's official UI and to detect
+    account mismatch after Google returns the verified identity. Never used
+    as authentication proof.
+    """
+    if raw is None:
+        return None
+    hint = str(raw).strip().lower()
+    if not hint:
+        return None
+    if len(hint) > 320 or " " in hint or hint.count("@") != 1:
+        raise ValidationAppError(
+            "login_hint must be a valid email address.",
+            details=[{"field": "login_hint", "type": "format"}],
+        )
+    local, domain = hint.split("@", 1)
+    if not local or not domain or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        raise ValidationAppError(
+            "login_hint must be a valid email address.",
+            details=[{"field": "login_hint", "type": "format"}],
+        )
+    return hint
 
 
 def _serialize_record(record: CalendarSyncRecord) -> dict:
@@ -284,13 +334,15 @@ class CalendarService:
 
     # -- OAuth state (CSRF) -----------------------------------------------------
     def _encode_state(self, user_id, *, write: bool, connection_id: str | None,
-                      code_verifier: str) -> str:
+                      code_verifier: str, expected_email: str | None = None) -> str:
         payload = {
             "uid": str(user_id), "write": write, "provider": _STATE_PROVIDER,
             "conn": connection_id, "verifier": code_verifier,
             "exp": int((_now() + _STATE_TTL).timestamp()),
             "nonce": secrets.token_hex(16),
         }
+        if expected_email:
+            payload["expected_email"] = expected_email
         blob = self._crypto.encrypt_kek(json.dumps(payload).encode("utf-8"))
         return _b64url(blob)
 
@@ -349,8 +401,10 @@ class CalendarService:
 
     # -- OAuth entry points -----------------------------------------------------
     async def start_oauth(self, user_id, *, write: bool = False,
-                          connection_id: str | None = None) -> dict:
+                          connection_id: str | None = None,
+                          login_hint: str | None = None) -> dict:
         self._require_configured()
+        expected_email = _normalize_login_hint(login_hint)
         if write and not connection_id:
             raise ValidationAppError(
                 "Write scope is only requested by reauthorizing an existing "
@@ -360,6 +414,8 @@ class CalendarService:
                 conn = await repo.get_connection(session, user_id, connection_id)
                 if conn is None:
                     raise NotFoundAppError("Calendar connection not found.")
+                if expected_email is None and conn.account_email:
+                    expected_email = conn.account_email.lower()
         code_verifier = secrets.token_urlsafe(48)
         challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
         scope = SCOPE_WRITE if write else SCOPE_READONLY
@@ -367,16 +423,19 @@ class CalendarService:
             "client_id": self._settings.google_client_id,
             "redirect_uri": self._settings.calendar_redirect_uri,
             "response_type": "code",
-            "scope": f"{SCOPE_OPENID} {scope}",
+            "scope": f"{SCOPE_OPENID} {SCOPE_EMAIL} {scope}",
             "access_type": "offline",
             "prompt": "consent",
             "include_granted_scopes": "true",
             "state": self._encode_state(user_id, write=write,
                                         connection_id=connection_id,
-                                        code_verifier=code_verifier),
+                                        code_verifier=code_verifier,
+                                        expected_email=expected_email),
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
+        if expected_email:
+            params["login_hint"] = expected_email
         return {"authorization_url": f"{GOOGLE_AUTH_URL}?{urlencode(params)}"}
 
     async def enable_write(self, user_id, connection_id) -> dict:
@@ -448,31 +507,51 @@ class CalendarService:
                     "Authorization code exchange failed; restart the connection flow.") from exc
             raise
         account_id = None
+        verified_email = None
         try:
             info = await client.get_userinfo(access_token=tokens.access_token)
             account_id = info.get("sub") or info.get("email")
+            raw_email = info.get("email")
+            if raw_email and info.get("email_verified") is not False:
+                verified_email = str(raw_email).strip().lower()[:320] or None
         except GoogleApiError:
             account_id = None  # hint only; never required for custody
+        expected_email = str(payload.get("expected_email") or "").strip().lower() or None
+        account_mismatch = bool(
+            expected_email and verified_email and verified_email != expected_email
+        )
         granted_write = SCOPE_WRITE in (tokens.scopes or [])
-        requested = [SCOPE_OPENID, SCOPE_WRITE if payload.get("write") else SCOPE_READONLY]
+        requested = [SCOPE_OPENID, SCOPE_EMAIL, SCOPE_WRITE if payload.get("write") else SCOPE_READONLY]
         async with self._factory() as session:
             conn = None
             if payload.get("conn"):
                 conn = await repo.get_connection(session, user_id, payload["conn"])
                 if conn is None:
                     raise NotFoundAppError("Calendar connection not found.")
+                if (
+                    conn.provider_account_id
+                    and account_id
+                    and str(conn.provider_account_id) != str(account_id)
+                ):
+                    raise ConflictAppError(
+                        "Selected Google account does not match the existing connection.",
+                        code="ACCOUNT_MISMATCH",
+                    )
             elif account_id:
                 conn = await repo.find_connection_by_account(session, user_id, str(account_id))
             if conn is None:
                 conn = CalendarConnection(
                     user_id=_uid(user_id), provider="google",
                     provider_account_id=str(account_id) if account_id else None,
+                    account_email=verified_email,
                     status="connected", granted_scopes=[],
                     connected_at=_now())
                 session.add(conn)
                 await session.flush()
             if account_id:
                 conn.provider_account_id = str(account_id)
+            if verified_email:
+                conn.account_email = verified_email
             prior_write_enabled = bool(conn.write_enabled)
             self._store_tokens(conn, tokens, requested_scopes=requested)
             conn.status = "connected"
@@ -483,12 +562,28 @@ class CalendarService:
                 granted_write and (prior_write_enabled or bool(payload.get("write"))))
             await session.commit()
             await session.refresh(conn)
-            return _serialize_connection(conn)
+            serialized = _serialize_connection(conn)
+            if account_mismatch:
+                serialized["account_mismatch"] = True
+                serialized["expected_email"] = expected_email
+            return serialized
 
     async def list_connections(self, user_id) -> dict:
         async with self._factory() as session:
             conns = await repo.list_connections(session, user_id)
-            return {"items": [_serialize_connection(c) for c in conns]}
+            items = []
+            for c in conns:
+                sync_state = None
+                if c.calendar_id:
+                    sync_state = (await session.execute(
+                        select(CalendarSyncState).where(
+                            CalendarSyncState.user_id == _uid(user_id),
+                            CalendarSyncState.connection_id == c.id,
+                            CalendarSyncState.calendar_id == c.calendar_id,
+                        )
+                    )).scalar_one_or_none()
+                items.append(_serialize_connection(c, sync_state=sync_state))
+            return {"items": items}
 
     async def assert_connection(self, user_id, connection_id) -> None:
         """Ownership guard used by the durable-sync endpoint before a job

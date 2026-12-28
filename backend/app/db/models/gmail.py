@@ -49,6 +49,7 @@ class GmailConnection(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     provider: Mapped[str] = mapped_column(String(24), nullable=False, default="gmail")
     provider_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    account_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="connected")
     access_token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     refresh_token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)

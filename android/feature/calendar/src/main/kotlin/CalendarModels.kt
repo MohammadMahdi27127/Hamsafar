@@ -45,10 +45,29 @@ data class CalendarConnection(
     /** True only after the user explicitly opted in AND Google granted
      *  the write scope on reauthorization. */
     val writeEnabled: Boolean,
+    /** Google-verified email returned by the backend (never user-entered hint). */
+    val accountEmail: String? = null,
+    val syncStatus: String = "idle",
+    val lastSyncedAtIso: String? = null,
+    val lastErrorCode: String? = null,
+    val serverCanRead: Boolean? = null,
+    val serverCanWrite: Boolean? = null,
 ) {
+    val canRead: Boolean
+        get() = serverCanRead ?: (
+            status == CalendarConnectionStatus.CONNECTED &&
+                grantedScopes.any {
+                    it == "https://www.googleapis.com/auth/calendar.readonly" ||
+                        it == "https://www.googleapis.com/auth/calendar"
+                }
+            )
+
     val canWrite: Boolean
-        get() = writeEnabled &&
-            grantedScopes.any { it == "https://www.googleapis.com/auth/calendar" }
+        get() = serverCanWrite ?: (
+            status == CalendarConnectionStatus.CONNECTED &&
+                writeEnabled &&
+                grantedScopes.any { it == "https://www.googleapis.com/auth/calendar" }
+            )
 }
 
 data class GoogleCalendarOption(

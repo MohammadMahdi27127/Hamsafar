@@ -70,6 +70,7 @@ class CalendarConnection(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     provider: Mapped[str] = mapped_column(String(24), nullable=False, default="google")
     provider_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    account_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     # Selected calendar (architecture §35.6). Per-calendar sync cursors
     # live in calendar_sync_state.
     calendar_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

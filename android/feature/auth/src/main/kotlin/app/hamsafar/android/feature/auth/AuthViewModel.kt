@@ -2,7 +2,9 @@ package app.hamsafar.android.feature.auth
 
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.SessionManager
+import app.hamsafar.android.core.security.SecureStorageException
 import app.hamsafar.android.core.security.SecureTokenStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -128,38 +130,54 @@ class AuthViewModel(
     }
 
     private suspend fun persistSessionAndTransition(response: OtpVerifyResponse) {
-        // Persist the pair atomically from the UI's point of view: any failure
-        // clears residual partial token state so a half-written session can
-        // never be treated as authenticated later.
+        // Persist the pair atomically: a single commit prevents a half-written
+        // session from ever being treated as authenticated. Any cancellation is
+        // rethrown so we never silently wipe valid credentials.
         try {
-            tokenStore.storeAccessToken(response.accessToken)
-        } catch (_: Exception) {
-            clearTokenStateSafely()
-            _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
+            tokenStore.storeTokenPair(response.accessToken, response.refreshToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecureStorageException) {
+            _authState.value = AuthState.OtpError(
+                "ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code}). لطفاً دوباره تلاش کنید."
+            )
             return
-        }
-        try {
-            tokenStore.storeRefreshToken(response.refreshToken)
         } catch (_: Exception) {
-            clearTokenStateSafely()
             _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
             return
         }
 
-        // Read back the persisted pair; a mismatch also clears partial state.
+        // Read back the persisted pair to verify decryption & durability before
+        // publishing authenticated state anywhere in the app.
         val persistedAccess = try {
             tokenStore.loadAccessToken()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecureStorageException) {
+            clearTokenStateSafely()
+            _authState.value = AuthState.OtpError(
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code})."
+            )
+            return
         } catch (_: Exception) {
             null
         }
         val persistedRefresh = try {
             tokenStore.loadRefreshToken()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecureStorageException) {
+            clearTokenStateSafely()
+            _authState.value = AuthState.OtpError(
+                "بررسی ذخیره‌سازی امن نشست ناموفق بود (${e.reason.code})."
+            )
+            return
         } catch (_: Exception) {
             null
         }
         if (persistedAccess != response.accessToken || persistedRefresh != response.refreshToken) {
             clearTokenStateSafely()
-            _authState.value = AuthState.OtpError("ذخیره‌سازی امن توکن ناموفق بود.")
+            _authState.value = AuthState.OtpError("تأیید ذخیره‌سازی امن توکن ناموفق بود.")
             return
         }
 
@@ -189,6 +207,8 @@ class AuthViewModel(
     private suspend fun clearTokenStateSafely() {
         try {
             tokenStore.clearAll()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Best effort; SessionManager's guarded notifyAuthenticated also
             // refuses to publish an authenticated state without a full pair.

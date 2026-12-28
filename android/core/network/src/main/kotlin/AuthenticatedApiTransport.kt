@@ -79,20 +79,32 @@ class AuthenticatedApiTransport(
             message = "Network failure during session initialization.",
             retryable = result.retryable,
         )
-        is SessionResult.BackendFailure -> AppError(
-            code = "UNAUTHENTICATED",
-            message = "Session initialization was rejected by the backend.",
-            retryable = false,
-        )
+        is SessionResult.BackendFailure -> when {
+            result.statusCode == 429 -> AppError(
+                code = "RATE_LIMITED",
+                message = "Too many session refresh attempts. Please retry shortly.",
+                retryable = true,
+            )
+            result.statusCode >= 500 -> AppError(
+                code = "SERVER_ERROR",
+                message = "Backend temporarily unavailable during session refresh.",
+                retryable = true,
+            )
+            else -> AppError(
+                code = "UNAUTHENTICATED",
+                message = "Session initialization was rejected by the backend.",
+                retryable = false,
+            )
+        }
         is SessionResult.StorageFailure -> AppError(
             code = "STORAGE_ERROR",
-            message = "Secure token storage failed during session initialization.",
+            message = "Secure token storage failed (${result.stage}).",
             retryable = false,
         )
         is SessionResult.MalformedResponse -> AppError(
-            code = "UNAUTHENTICATED",
+            code = "SERVER_ERROR",
             message = "Session initialization returned an invalid response.",
-            retryable = false,
+            retryable = true,
         )
         SessionResult.InvalidRefreshToken -> AppError(
             code = "UNAUTHENTICATED",
@@ -100,13 +112,13 @@ class AuthenticatedApiTransport(
             retryable = false,
         )
         SessionResult.Cancelled -> AppError(
-            code = "UNAUTHENTICATED",
+            code = "CANCELLED",
             message = "Session initialization was cancelled.",
             retryable = true,
         )
         is SessionResult.UnexpectedFailure -> AppError(
-            code = "UNAUTHENTICATED",
-            message = "Session initialization failed.",
+            code = "STORAGE_ERROR",
+            message = "Session initialization failed (${result.stage}).",
             retryable = false,
         )
     }

@@ -34,11 +34,16 @@ class CalendarRepository(
         }
 
     /** Returns the authorization URL for the caller to open. */
-    suspend fun beginConnect(): AppResult<String> =
-        request("POST", "/api/v1/calendar/oauth/start", emptyMap()) { body ->
-            body["authorization_url"] as? String
+    suspend fun beginConnect(loginHint: String? = null): AppResult<String> {
+        val body = buildMap<String, Any?> {
+            val hint = loginHint?.trim()?.takeIf { it.isNotEmpty() }
+            if (hint != null) put("login_hint", hint)
+        }
+        return request("POST", "/api/v1/calendar/oauth/start", body) { parsed ->
+            parsed["authorization_url"] as? String
                 ?: throw IllegalStateException("missing authorization_url")
         }
+    }
 
     suspend fun completeConnect(code: String, state: String): AppResult<CalendarConnection> =
         request(
@@ -194,8 +199,9 @@ class CalendarRepository(
         return raw.filterIsInstance<Map<String, Any?>>()
     }
 
-    private fun connectionFrom(body: Map<String, Any?>): CalendarConnection =
-        CalendarConnection(
+    private fun connectionFrom(body: Map<String, Any?>): CalendarConnection {
+        val capabilities = body["capabilities"] as? Map<*, *>
+        return CalendarConnection(
             id = body["id"] as String,
             provider = body["provider"] as? String ?: "google",
             status = CalendarConnectionStatus.fromWire(body["status"] as? String),
@@ -204,7 +210,14 @@ class CalendarRepository(
             connectedAtEpochMs = (body["connected_at"] as? String)?.let { parseIsoToEpochMs(it) },
             calendarId = body["calendar_id"] as? String,
             writeEnabled = body["write_enabled"] == true,
+            accountEmail = (body["account_email"] as? String)?.takeIf { it.isNotBlank() },
+            syncStatus = (body["sync_status"] as? String)?.takeIf { it.isNotBlank() } ?: "idle",
+            lastSyncedAtIso = (body["last_synced_at"] as? String)?.takeIf { it.isNotBlank() },
+            lastErrorCode = (body["last_error_code"] as? String)?.takeIf { it.isNotBlank() },
+            serverCanRead = capabilities?.get("read") as? Boolean,
+            serverCanWrite = capabilities?.get("write") as? Boolean,
         )
+    }
 
     /** RFC3339 -> epoch ms without java.time (minSdk-safe); null on failure. */
     private fun parseIsoToEpochMs(value: String): Long? {

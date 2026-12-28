@@ -60,6 +60,7 @@ from app.db.models.planner import IdempotencyRecord
 import app.db.repositories.gmail as gmail_repo
 from app.providers.gmail.client import (
     GOOGLE_GMAIL_AUTH_URL,
+    SCOPE_EMAIL,
     SCOPE_GMAIL_MODIFY,
     SCOPE_GMAIL_READONLY,
     SCOPE_OPENID,
@@ -106,17 +107,61 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
-def _serialize_connection(conn: GmailConnection) -> dict:
-    """OPENAPI GmailConnection shape. Token material is never serialized."""
+def _normalize_login_hint(raw: str | None) -> str | None:
+    """Validate an optional user-entered Google email hint.
+
+    Used ONLY to pre-select the account in Google's official UI and to detect
+    account mismatch after Google returns the verified identity. Never used
+    as authentication proof.
+    """
+    if raw is None:
+        return None
+    hint = str(raw).strip().lower()
+    if not hint:
+        return None
+    if len(hint) > 320 or " " in hint or hint.count("@") != 1:
+        raise ValidationAppError(
+            "login_hint must be a valid email address.",
+            details=[{"field": "login_hint", "type": "format"}],
+        )
+    local, domain = hint.split("@", 1)
+    if not local or not domain or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        raise ValidationAppError(
+            "login_hint must be a valid email address.",
+            details=[{"field": "login_hint", "type": "format"}],
+        )
+    return hint
+
+
+def _serialize_connection(conn: GmailConnection, *, sync_status: str = "idle") -> dict:
+    """OPENAPI GmailConnection shape (+ additive account_email / sync_status /
+    last_error_code / capabilities). Token material is never serialized."""
+    scopes = list(conn.granted_scopes or [])
+    can_read = conn.status == "connected" and (
+        SCOPE_GMAIL_READONLY in scopes or SCOPE_GMAIL_MODIFY in scopes
+    )
+    can_write = (
+        conn.status == "connected"
+        and bool(conn.write_enabled)
+        and SCOPE_GMAIL_MODIFY in scopes
+    )
     return {
         "id": str(conn.id),
         "provider": conn.provider,
         "status": conn.status,
-        "granted_scopes": list(conn.granted_scopes or []),
+        "account_email": conn.account_email,
+        "granted_scopes": scopes,
         "connected_at": conn.connected_at.isoformat() if conn.connected_at else None,
         "history_id": conn.history_id,
         "last_synced_at": conn.last_synced_at.isoformat() if conn.last_synced_at else None,
+        "last_error_code": conn.last_error_code,
+        "sync_status": sync_status,
         "write_enabled": bool(conn.write_enabled),
+        "capabilities": {
+            "read": can_read,
+            "write": can_write,
+            "send": False,  # gmail.send is not configured/requested
+        },
     }
 
 
@@ -147,13 +192,15 @@ class GmailService:
 
     # -- OAuth state (CSRF) -----------------------------------------------------
     def _encode_state(self, user_id, *, write: bool, connection_id: str | None,
-                      code_verifier: str) -> str:
+                      code_verifier: str, expected_email: str | None = None) -> str:
         payload = {
             "uid": str(user_id), "write": write, "provider": _STATE_PROVIDER,
             "conn": connection_id, "verifier": code_verifier,
             "exp": int((_now() + _STATE_TTL).timestamp()),
             "nonce": secrets.token_hex(16),
         }
+        if expected_email:
+            payload["expected_email"] = expected_email
         blob = self._crypto.encrypt_kek(json.dumps(payload).encode("utf-8"))
         return _b64url(blob)
 
@@ -207,8 +254,10 @@ class GmailService:
 
     # -- OAuth entry points -----------------------------------------------------
     async def start_oauth(self, user_id, *, write: bool = False,
-                          connection_id: str | None = None) -> dict:
+                          connection_id: str | None = None,
+                          login_hint: str | None = None) -> dict:
         self._require_configured()
+        expected_email = _normalize_login_hint(login_hint)
         if write and not connection_id:
             raise ValidationAppError(
                 "Write scope is only requested by reauthorizing an existing "
@@ -218,6 +267,8 @@ class GmailService:
                 conn = await gmail_repo.get_connection(session, user_id, connection_id)
                 if conn is None:
                     raise NotFoundAppError("Gmail connection not found.")
+                if expected_email is None and conn.account_email:
+                    expected_email = conn.account_email.lower()
         code_verifier = secrets.token_urlsafe(48)
         challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
         scope = SCOPE_GMAIL_MODIFY if write else SCOPE_GMAIL_READONLY
@@ -225,16 +276,19 @@ class GmailService:
             "client_id": self._settings.google_client_id,
             "redirect_uri": self._settings.gmail_redirect_uri,
             "response_type": "code",
-            "scope": f"{SCOPE_OPENID} {scope}",
+            "scope": f"{SCOPE_OPENID} {SCOPE_EMAIL} {scope}",
             "access_type": "offline",
             "prompt": "consent",
             "include_granted_scopes": "true",
             "state": self._encode_state(user_id, write=write,
                                         connection_id=connection_id,
-                                        code_verifier=code_verifier),
+                                        code_verifier=code_verifier,
+                                        expected_email=expected_email),
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
+        if expected_email:
+            params["login_hint"] = expected_email
         return {"authorization_url": f"{GOOGLE_GMAIL_AUTH_URL}?{urlencode(params)}"}
 
     async def enable_write(self, user_id, connection_id) -> dict:
@@ -303,30 +357,50 @@ class GmailService:
         # Google identity verification: possession of a token/state does not
         # prove the account. The userinfo subject binds the connection.
         account_id = None
+        verified_email = None
         try:
             info = await client.get_userinfo(access_token=tokens.access_token)
             account_id = info.get("sub") or info.get("email")
+            raw_email = info.get("email")
+            if raw_email and info.get("email_verified") is not False:
+                verified_email = str(raw_email).strip().lower()[:320] or None
         except GoogleApiError:
             account_id = None  # hint only; never required for custody
+        expected_email = str(payload.get("expected_email") or "").strip().lower() or None
+        account_mismatch = bool(
+            expected_email and verified_email and verified_email != expected_email
+        )
         granted_write = SCOPE_GMAIL_MODIFY in (tokens.scopes or [])
-        requested = [SCOPE_OPENID, SCOPE_GMAIL_MODIFY if payload.get("write") else SCOPE_GMAIL_READONLY]
+        requested = [SCOPE_OPENID, SCOPE_EMAIL, SCOPE_GMAIL_MODIFY if payload.get("write") else SCOPE_GMAIL_READONLY]
         async with self._factory() as session:
             conn = None
             if payload.get("conn"):
                 conn = await gmail_repo.get_connection(session, user_id, payload["conn"])
                 if conn is None:
                     raise NotFoundAppError("Gmail connection not found.")
+                if (
+                    conn.provider_account_id
+                    and account_id
+                    and str(conn.provider_account_id) != str(account_id)
+                ):
+                    raise ConflictAppError(
+                        "Selected Google account does not match the existing connection.",
+                        code="ACCOUNT_MISMATCH",
+                    )
             elif account_id:
                 conn = await gmail_repo.find_connection_by_account(session, user_id, str(account_id))
             if conn is None:
                 conn = GmailConnection(
                     user_id=_uid(user_id), provider="gmail",
                     provider_account_id=str(account_id) if account_id else None,
+                    account_email=verified_email,
                     status="connected", granted_scopes=[], connected_at=_now())
                 session.add(conn)
                 await session.flush()
             if account_id:
                 conn.provider_account_id = str(account_id)
+            if verified_email:
+                conn.account_email = verified_email
             prior_write_enabled = bool(conn.write_enabled)
             self._store_tokens(conn, tokens, requested_scopes=requested)
             conn.status = "connected"
@@ -338,6 +412,9 @@ class GmailService:
             await session.commit()
             await session.refresh(conn)
             serialized = _serialize_connection(conn)
+            if account_mismatch:
+                serialized["account_mismatch"] = True
+                serialized["expected_email"] = expected_email
         if self._job_service is not None:
             # Schedule initial durable sync through the existing JobService/Outbox.
             stamp = serialized.get("connected_at") or _now().isoformat()
@@ -384,7 +461,16 @@ class GmailService:
     async def list_connections(self, user_id) -> dict:
         async with self._factory() as session:
             conns = await gmail_repo.list_connections(session, user_id)
-            return {"items": [_serialize_connection(c) for c in conns]}
+            items = []
+            for c in conns:
+                sync_state = await gmail_repo.get_sync_state(
+                    session, user_id, c.id, _SYNC_PARTITION
+                )
+                items.append(_serialize_connection(
+                    c,
+                    sync_status=sync_state.status if sync_state is not None else "idle",
+                ))
+            return {"items": items}
 
     # -- read-only Agent tools (Phase B) --------------------------------------
     async def get_connection_status(self, user_id) -> dict:

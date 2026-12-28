@@ -233,7 +233,6 @@ class IdentityService:
             raise ForbiddenError("User account is not active.")
 
         device = await repo.get_device_by_installation(user.id, installation_id)
-        device = await repo.get_device_by_installation(user.id, installation_id)
         if device is None:
             device = await repo.create_device(
                 user_id=user.id,
@@ -388,26 +387,31 @@ class IdentityService:
             ):
                 invalid = True
             else:
-                new_refresh = generate_refresh_token()
-                new_hash = hash_token(new_refresh)
-                await repo.add_token_history(
-                    user_id=session.user_id,
-                    session_id=session.id,
-                    token_family_id=session.token_family_id,
-                    token_hash=presented_hash,
-                    replaced_by_hash=new_hash,
-                    now=now,
-                )
-                session.refresh_token_hash = new_hash
-                session.last_used_at = now
-                await db.flush()
-                result = self._issue_pair(
-                    session_id=session.id,
-                    user_id=session.user_id,
-                    device_id=session.device_id,
-                    refresh_token=new_refresh,
-                    now=now,
-                )
+                if session.device_id is not None:
+                    device = await repo.get_device(session.user_id, session.device_id)
+                    if device is None or device.status != "active":
+                        invalid = True
+                if not invalid:
+                    new_refresh = generate_refresh_token()
+                    new_hash = hash_token(new_refresh)
+                    await repo.add_token_history(
+                        user_id=session.user_id,
+                        session_id=session.id,
+                        token_family_id=session.token_family_id,
+                        token_hash=presented_hash,
+                        replaced_by_hash=new_hash,
+                        now=now,
+                    )
+                    session.refresh_token_hash = new_hash
+                    session.last_used_at = now
+                    await db.flush()
+                    result = self._issue_pair(
+                        session_id=session.id,
+                        user_id=session.user_id,
+                        device_id=session.device_id,
+                        refresh_token=new_refresh,
+                        now=now,
+                    )
 
         if reuse:
             raise UnauthenticatedError(

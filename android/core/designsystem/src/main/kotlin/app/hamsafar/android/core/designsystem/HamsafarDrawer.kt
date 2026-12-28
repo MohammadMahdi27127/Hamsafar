@@ -26,9 +26,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
@@ -160,6 +162,8 @@ fun HamsafarDrawerSheet(
             DrawerItem(3, "sms",      Icons.Default.Sms,         "رصد پیامک",     GradSmsStart,    GradSmsEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "search",   Icons.Default.Search,      "جستجو و تحقیق", GradSmsStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(5, "gmail",    Icons.Default.Email,         "جیمیل",       GradMsgStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(6, "connected_accounts", Icons.Default.Link, "حساب‌های متصل", GradTasksStart, GradMsgEnd, currentRoute, onNavigate, waveTick, isOpen)
 
             HorizontalDivider(
                 modifier  = Modifier.padding(vertical = 8.dp),
@@ -167,10 +171,10 @@ fun HamsafarDrawerSheet(
                 thickness = 1.dp,
             )
 
-            DrawerItem(5, "plugins", Icons.Default.Extension,     "افزونه‌ها",        GradPluginStart, GradPluginEnd, currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(6, "scanner", Icons.Default.QrCodeScanner, "اسکن",             GradScanStart,   GradScanEnd,   currentRoute, onNavigate, waveTick, isOpen, scanLaser = true)
-            DrawerItem(7, "history", Icons.Default.History,       "تاریخچه گفتگوها",  GradHistStart,   GradHistEnd,   currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(8, "settings", Icons.Default.Settings,     "تنظیمات",          GradSetStart,    GradSetEnd,    currentRoute, onNavigate, waveTick, isOpen, gearTurn = true)
+            DrawerItem(7, "plugins", Icons.Default.Extension,     "افزونه‌ها",        GradPluginStart, GradPluginEnd, currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(8, "scanner", Icons.Default.QrCodeScanner, "اسکن",             GradScanStart,   GradScanEnd,   currentRoute, onNavigate, waveTick, isOpen, scanLaser = true)
+            DrawerItem(9, "history", Icons.Default.History,       "تاریخچه گفتگوها",  GradHistStart,   GradHistEnd,   currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(10, "settings", Icons.Default.Settings,    "تنظیمات",          GradSetStart,    GradSetEnd,    currentRoute, onNavigate, waveTick, isOpen, gearTurn = true)
 
             Spacer(Modifier.weight(1f))
 

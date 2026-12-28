@@ -202,12 +202,27 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         )
 
     /** Backend-mediated Google Calendar client over the authenticated transport. */
+    private val unavailableTransport: HamsafarApiTransport = object : HamsafarApiTransport {
+        override suspend fun execute(request: ApiRequest): AppResult<app.hamsafar.android.core.network.ApiResponse> =
+            AppResult.Failure(AppError("remote_unavailable", "No authenticated backend transport configured. Nothing was sent."))
+    }
+
     val googleCalendarRepository: CalendarRepository = CalendarRepository(
-        transport = apiTransport ?: object : HamsafarApiTransport {
-            override suspend fun execute(request: ApiRequest): AppResult<app.hamsafar.android.core.network.ApiResponse> =
-                AppResult.Failure(AppError("remote_unavailable", "No authenticated backend transport configured. Nothing was sent."))
-        },
+        transport = apiTransport ?: unavailableTransport,
     )
+
+    /** Backend-mediated Gmail client over the authenticated transport. */
+    val gmailRepository: app.hamsafar.android.google.GmailRepository =
+        app.hamsafar.android.google.GmailRepository(
+            transport = apiTransport ?: unavailableTransport,
+        )
+
+    /** Shared single source of truth for Google, Gmail, and Calendar status. */
+    val googleAccountsController: app.hamsafar.android.google.GoogleAccountsController =
+        app.hamsafar.android.google.GoogleAccountsController(
+            calendarRepository = googleCalendarRepository,
+            gmailRepository = gmailRepository,
+        )
 
     // Local attachment metadata (URI-only; no byte copies, no upload).
     val attachmentRepository: AttachmentRepository =
@@ -266,6 +281,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         val switchedOrSignedOut = previousOwnerKey != null && previousOwnerKey != currentOwnerKey
         if (switchedOrSignedOut) {
             agentRunStore.clearAll()
+            googleAccountsController.resetOnSignOut()
         }
     }
 
