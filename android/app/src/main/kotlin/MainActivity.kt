@@ -696,6 +696,13 @@ private fun HistoryRouteHost(
     container: DefaultHamsafarAppContainer,
     navigator: StatefulTopLevelNavigator,
 ) {
+    // Load the set of conversations with outstanding Agent runs so the
+    // History screen can show a visual indicator. This is a local-only
+    // read (no network call); each conversation is refreshed when opened.
+    val outstandingIds by produceState(initialValue = emptySet<String>()) {
+        value = runCatching { container.outstandingRunConversationIds().toSet() }
+            .getOrDefault(emptySet())
+    }
     ConversationHistoryScreen(
         repository = container.conversationRepository,
         onBack = { navigator.goHome() },
@@ -706,6 +713,7 @@ private fun HistoryRouteHost(
             }
         },
         onNewChat = { navigator.newChat() },
+        outstandingRunConversationIds = outstandingIds,
     )
 }
 

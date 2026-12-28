@@ -51,6 +51,18 @@ class HamsafarApplication : Application(), Configuration.Provider {
                     runCatching {
                         container.onAgentRunAccountScopeChanged(previousOwnerKey, currentOwnerKey)
                     }
+                    // After account scope settles, log outstanding runs at debug level so the
+                    // next UI render (History) can surface them. No network call here; each
+                    // conversation triggers recovery when opened or when ChatScreen resumes.
+                    runCatching {
+                        val outstanding = container.outstandingRunConversationIds()
+                        if (outstanding.isNotEmpty()) {
+                            android.util.Log.d(
+                                "HamsafarAgent",
+                                "outstanding_runs_at_scope_change count=${outstanding.size}"
+                            )
+                        }
+                    }
                 }
             }
             applicationScope.launch {

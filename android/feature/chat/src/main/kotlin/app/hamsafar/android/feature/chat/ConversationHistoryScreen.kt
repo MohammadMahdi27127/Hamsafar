@@ -76,6 +76,12 @@ private sealed interface HistoryUiState {
  * Conversation history: grouped list, debounced local search, rename,
  * delete-with-confirmation, and a distinct (subtle) Planner treatment.
  * The screen owns loading so callers only react to user intent.
+ *
+ * [outstandingRunConversationIds] is a set of conversation IDs that have a
+ * persisted outstanding Agent run (in-progress or waiting for confirmation).
+ * A small visual indicator is shown on matching conversation cards so the
+ * user knows which conversations have pending activity and can open them to
+ * trigger recovery.
  */
 @Composable
 fun ConversationHistoryScreen(
@@ -83,6 +89,7 @@ fun ConversationHistoryScreen(
     onBack: () -> Unit,
     onOpenConversation: (StoredConversation) -> Unit,
     onNewChat: () -> Unit,
+    outstandingRunConversationIds: Set<String> = emptySet(),
 ) {
     val colors = LocalAppColors.current
     val scope = rememberCoroutineScope()
@@ -203,6 +210,7 @@ fun ConversationHistoryScreen(
                                     ConversationCard(
                                         conversation = conversation,
                                         timeLabel = ConversationDates.timeLabel(conversation.updatedAtEpochMs, now),
+                                        hasOutstandingRun = conversation.id in outstandingRunConversationIds,
                                         onClick = { onOpenConversation(conversation) },
                                         onMenu = { rect -> menuAnchor = rect; menuTarget = conversation },
                                     )
@@ -274,6 +282,7 @@ private fun ConversationCard(
     timeLabel: String,
     onClick: () -> Unit,
     onMenu: (Rect) -> Unit,
+    hasOutstandingRun: Boolean = false,
 ) {
     val colors = LocalAppColors.current
     val isPlanner = conversation.type == ConversationType.PLANNER
@@ -281,21 +290,35 @@ private fun ConversationCard(
 
     GlassCard(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        glowColor = if (isPlanner) colors.accent2 else colors.accent1,
+        glowColor = if (hasOutstandingRun) colors.accent1 else if (isPlanner) colors.accent2 else colors.accent1,
     ) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
-            Box(
-                modifier = Modifier.size(40.dp).clip(HamsafarShape.sm)
-                    .background(accent.copy(alpha = 0.16f))
-                    .border(1.dp, accent.copy(alpha = 0.35f), HamsafarShape.sm),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (isPlanner) Icons.Default.History else Icons.Default.ChatBubbleOutline,
-                    null,
-                    tint = accent,
-                    modifier = Modifier.size(18.dp),
-                )
+            Box(contentAlignment = Alignment.TopEnd) {
+                Box(
+                    modifier = Modifier.size(40.dp).clip(HamsafarShape.sm)
+                        .background(accent.copy(alpha = 0.16f))
+                        .border(1.dp, accent.copy(alpha = 0.35f), HamsafarShape.sm),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (isPlanner) Icons.Default.History else Icons.Default.ChatBubbleOutline,
+                        null,
+                        tint = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                // Outstanding-run indicator: small pulsing dot in the top-left corner
+                // of the icon tile. Shown when there is a pending Agent run for this
+                // conversation (in-progress or awaiting user confirmation).
+                if (hasOutstandingRun) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(HamsafarShape.full)
+                            .background(colors.accent1)
+                            .border(1.5.dp, colors.card, HamsafarShape.full),
+                    )
+                }
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
