@@ -22,7 +22,7 @@ from app.providers.base import (
 from app.providers.gateway import ProviderGateway
 
 BASE = "https://api.arvancloudai.ir/v1"
-MODEL = "Gemini-2.5-Flash"
+MODEL = "deepseek-v4.1-test"  # synthetic test label; never hardcode production slug
 KEY = "test-key-not-real"
 
 
@@ -101,10 +101,11 @@ def test_complete_text_request_shape_and_headers():
 def test_complete_tool_call_parsing_when_enabled():
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        assert body["tools"][0]["function"]["name"] == "echo@1"
+        # Provider-safe name must match ^[a-zA-Z0-9_-]{1,64}$ (no '.' or '@').
+        assert body["tools"][0]["function"]["name"] == "echo__v1"
         return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
             {"id": "c1", "type": "function",
-             "function": {"name": "echo@1", "arguments": '{"text": "ping"}'}}]}}]})
+             "function": {"name": "echo__v1", "arguments": '{"text": "ping"}'}}]}}]})
 
     async def scenario():
         provider = _provider(handler, native_tool_calling=True)
@@ -115,19 +116,24 @@ def test_complete_tool_call_parsing_when_enabled():
         ))
         assert response.primary_outcome() == "tool_calls"
         call = response.tool_calls[0]
-        assert (call.tool_name, call.tool_version, call.arguments) == ("echo", "1", {"text": "ping"})
+        assert (call.tool_name, call.tool_version, call.arguments, call.call_id) == (
+            "echo", "1", {"text": "ping"}, "c1"
+        )
     _run(scenario())
 
 
 def test_malformed_bodies_are_protocol_errors():
+    tools = [{"tool_name": "echo", "tool_version": "1", "input_schema": {"type": "object"}}]
     cases = [
         httpx.Response(200, content=b"not json"),
         httpx.Response(200, json={"choices": []}),
         httpx.Response(200, json={"choices": [{"message": {"content": ""}}]}),
         httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
-            {"function": {"name": "echo", "arguments": "{}"}}]}}]}),  # no @version
+            {"function": {"name": "echo", "arguments": "{}"}}]}}]}),  # unmapped name
         httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
-            {"function": {"name": "echo@1", "arguments": "not-json"}}]}}]}),
+            {"function": {"name": "echo@1", "arguments": "{}"}}]}}]}),  # raw name not allowed
+        httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
+            {"function": {"name": "echo__v1", "arguments": "not-json"}}]}}]}),
     ]
     for resp in cases:
         def handler(request, _resp=resp):
@@ -135,7 +141,9 @@ def test_malformed_bodies_are_protocol_errors():
 
         async def scenario():
             with pytest.raises(ProviderProtocolError):
-                await _provider(handler).complete(ProviderRequest())
+                await _provider(handler, native_tool_calling=True).complete(
+                    ProviderRequest(tools=tools)
+                )
         _run(scenario())
 
 
@@ -340,5 +348,111 @@ def test_tool_result_wrapped_as_untrusted_data_block():
         assert "BEGIN_UNTRUSTED_TOOL_RESULT_JSON" in tool_msg["content"]
         assert "<system>" not in tool_msg["content"]
         assert "\\u003csystem\\u003e" in tool_msg["content"]
+
+    _run(scenario())
+
+
+def test_provider_safe_tool_name_mapping_and_length_cap():
+    import re
+    from app.providers.arvan.client import build_tool_name_maps, encode_provider_tool_name
+
+    manifests = [
+        {"tool_name": "calendar.get_events", "tool_version": "1.0.0"},
+        {"tool_name": "calendar.create_events_from_approved_plan", "tool_version": "1.0.0"},
+        {"tool_name": "gmail.modify_labels", "tool_version": "1.0.0"},
+        {"tool_name": "very.long.namespace." + "x" * 60, "tool_version": "1.0.0"},
+    ]
+    fwd, rev = build_tool_name_maps(manifests)
+    assert len(fwd) == len(rev) == len(manifests)
+    for m in manifests:
+        key = (m["tool_name"], m["tool_version"])
+        safe = fwd[key]
+        assert re.match(r"^[a-zA-Z0-9_-]{1,64}$", safe), f"invalid safe name: {safe}"
+        assert rev[safe] == key
+    assert encode_provider_tool_name("calendar.get_events", "1.0.0") == "calendar_get_events__v1_0_0"
+
+
+def test_unexpected_tool_calls_rejected_when_native_disabled():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+            {"id": "x1", "type": "function", "function": {"name": "echo__v1", "arguments": "{}"}}
+        ]}}]})
+
+    async def scenario():
+        with pytest.raises(ProviderProtocolError):
+            await _provider(handler, native_tool_calling=False).complete(ProviderRequest())
+
+    _run(scenario())
+
+
+def test_multiturn_paired_assistant_tool_call_and_tool_result():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_text_body("final answer"))
+
+    async def scenario():
+        provider = _provider(handler, native_tool_calling=True)
+        resp = await provider.complete(ProviderRequest(
+            messages=[
+                {"role": "user", "content": "check calendar"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call-42",
+                        "type": "function",
+                        "function": {
+                            "name": "calendar.get_events",
+                            "version": "1.0.0",
+                            "arguments": {"range": "tomorrow"},
+                        },
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-42",
+                    "content": {"status": "ok", "events": []},
+                },
+            ],
+            tools=[{"tool_name": "calendar.get_events", "tool_version": "1.0.0", "input_schema": {"type": "object"}}],
+        ))
+        assert resp.text == "final answer"
+        msgs = seen["body"]["messages"]
+        assert msgs[1]["role"] == "assistant"
+        assert msgs[1]["tool_calls"][0]["id"] == "call-42"
+        assert msgs[1]["tool_calls"][0]["function"]["name"] == "calendar_get_events__v1_0_0"
+        assert msgs[2]["role"] == "tool"
+        assert msgs[2]["tool_call_id"] == "call-42"
+
+    _run(scenario())
+
+
+def test_arvan_tool_probe_script_mocked():
+    from tools.arvan_tool_probe import run_probe
+
+    step = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        step["n"] += 1
+        body = json.loads(request.content)
+        if step["n"] == 1:
+            return httpx.Response(200, json=_text_body("OK"))
+        if step["n"] == 2:
+            assert body["tools"][0]["function"]["name"] == "probe_echo__v1_0_0"
+            return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+                {"id": "p1", "type": "function",
+                 "function": {"name": "probe_echo__v1_0_0", "arguments": '{"marker":"hamsafar-check"}'}}
+            ]}}]})
+        assert body["messages"][-1]["role"] == "tool"
+        assert body["messages"][-1]["tool_call_id"] == "p1"
+        return httpx.Response(200, json=_text_body("Probe succeeded with hamsafar-check"))
+
+    async def scenario():
+        res = await run_probe(_provider(handler, native_tool_calling=True))
+        assert res["ok"] is True, res
+        assert res["steps"]["tool_call"]["has_call_id"] is True
+        assert res["steps"]["tool_continuation"]["ok"] is True
 
     _run(scenario())

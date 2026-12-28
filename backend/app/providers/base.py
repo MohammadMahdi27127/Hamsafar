@@ -57,6 +57,7 @@ class ToolCallProposal:
     tool_name: str
     tool_version: str
     arguments: dict
+    call_id: str | None = None
 
 
 @dataclass

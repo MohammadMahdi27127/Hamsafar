@@ -101,7 +101,25 @@ class ContextBuilder:
             messages.append({"role": role, "content": str(item.get("content", ""))})
         messages.append({"role": "user", "content": user_message})
         for result in context.tool_results:
-            messages.append({"role": "tool", "content": result})
+            if isinstance(result, dict) and result.get("_tool_call_id") and result.get("_assistant_tool_call"):
+                call_id = str(result["_tool_call_id"])
+                tool_call_meta = result["_assistant_tool_call"]
+                clean_result = {
+                    k: v for k, v in result.items()
+                    if not k.startswith("_")
+                }
+                messages.append({
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [tool_call_meta],
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": clean_result,
+                })
+            else:
+                messages.append({"role": "tool", "content": result})
         return ProviderRequest(
             messages=messages,
             tools=[m.to_provider_dict() for m in manifests],

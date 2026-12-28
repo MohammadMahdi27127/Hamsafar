@@ -574,7 +574,7 @@ REQUIRED_ENVIRONMENT_VARIABLES = {
     "HAMSAFAR_ENV": "local|production (production requires DATABASE_URL).",
     "LOG_LEVEL": "DEBUG|INFO|WARNING|ERROR|CRITICAL.",
     "AI_BASE_URL": "Arvan Chat Completions base URL (server env only; confirmed https://api.arvancloudai.ir/v1).",
-    "AI_MODEL": "Arvan model identifier (server env only; confirmed Gemini-2.5-Flash).",
+    "AI_MODEL": "Arvan model identifier for the configured DeepSeek V4.1 model (server env only; set exact slug from Arvan dashboard).",
     "AI_API_KEY": "SECRET: Arvan API key, server environment only — never commit/log/Android.",
     "AI_TIMEOUT_SECONDS": "Provider request timeout, minimum 60 (default 60).",
     "AI_MAX_RETRIES": "Bounded retries for 429/5xx/network failures (default 2).",

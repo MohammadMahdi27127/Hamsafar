@@ -110,7 +110,7 @@
 |------|--------------------------|
 | **Python** | `>=3.12` (system or venv). |
 | **Runtime packages** | `fastapi`, `uvicorn`, `pydantic`, `sqlalchemy`, `greenlet`, `alembic`, `tzdata`, `cryptography`, `httpx`. |
-| **Environment variables** (export before starting) | ```bash\n export HAMSAFAR_ENV=local\n export HAMSAFAR_SERVICE_NAME=hamsafar-api\n export LOG_LEVEL=INFO\n export DATABASE_URL=postgresql+asyncpg://user:pw@host:5432/hamsafar\n export AI_BASE_URL=https://api.arvancloudai.ir/v1\n export AI_MODEL=Gemini-2.5-Flash\n export AI_TIMEOUT_SECONDS=60\n export AI_MAX_RETRIES=2\n export AI_NATIVE_TOOL_CALLING_ENABLED=false\n ``` |
+| **Environment variables** (export before starting) | ```bash\n export HAMSAFAR_ENV=local\n export HAMSAFAR_SERVICE_NAME=hamsafar-api\n export LOG_LEVEL=INFO\n export DATABASE_URL=postgresql+asyncpg://user:pw@host:5432/hamsafar\n export AI_BASE_URL=https://api.arvancloudai.ir/v1\n export AI_MODEL=<DEEPSEEK_V4_1_MODEL_SLUG>\n export AI_TIMEOUT_SECONDS=60\n export AI_MAX_RETRIES=2\n export AI_NATIVE_TOOL_CALLING_ENABLED=false\n ``` |
 | **Start command** | `uvicorn app.main:app --host 127.0.0.1 --port 8000` (or `python -m app.main`). |
 | **Health check** | `curl http://127.0.0.1:8000/health/live` → `{"status":"alive","service":"hamsafar-api"}`.<br>`curl http://127.0.0.1:8000/health/ready` → `503` until external PostgreSQL is reachable. |
 | **Optional** | Set `HAMSAFAR_DB_HEALTH_TIMEOUT_SECONDS=5` (default). No Redis, no Celery, no MinIO needed for scenario A. |

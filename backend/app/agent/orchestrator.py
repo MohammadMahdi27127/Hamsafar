@@ -328,7 +328,19 @@ class CentralAgent:
                 content=None, structured_content=self._envelope_dict(envelope))
             await self._transition(run, "processing_tool_result", "run.progress",
                                    {"status": "processing_tool_result"})
-            results = [self._envelope_dict(envelope)]
+            result_entry = self._envelope_dict(envelope)
+            if proposal.call_id:
+                result_entry["_tool_call_id"] = proposal.call_id
+                result_entry["_assistant_tool_call"] = {
+                    "id": proposal.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": manifest.tool_name,
+                        "version": manifest.tool_version,
+                        "arguments": dict(proposal.arguments),
+                    },
+                }
+            results = [result_entry]
         run = await self._must_get_run(run["id"], user_id)
         if not is_terminal(run["status"]):
             await self._fail_run(run, "failed", "MAX_MODEL_ROUNDS_EXCEEDED", "run.failed")
