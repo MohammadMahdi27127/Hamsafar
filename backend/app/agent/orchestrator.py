@@ -209,7 +209,6 @@ class CentralAgent:
             if model_calls >= self._max_rounds:
                 await self._fail_run(run, "failed", "MAX_MODEL_ROUNDS_EXCEEDED", "run.failed")
                 return await self._must_get_run(run["id"], user_id)
-            model_calls += 1
             history = await self._history_for(run)
             trigger_text = await self._trigger_text(run)
             request = self._context_builder.build(
@@ -220,6 +219,7 @@ class CentralAgent:
             )
             results = []
             try:
+                model_calls += 1
                 response = await self._gateway.complete(request)
             except ProviderError as exc:
                 await self._fail_run(run, "failed", exc.code, "run.failed", message=exc.message)
