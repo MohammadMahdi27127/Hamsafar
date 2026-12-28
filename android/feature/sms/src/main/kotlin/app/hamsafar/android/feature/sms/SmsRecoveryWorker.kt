@@ -22,10 +22,22 @@ class SmsRecoveryWorker(
         val ownerKey = inputOwner ?: currentOwner
         return try {
             if (dependencies.currentOwnerKey() != ownerKey) return Result.success()
-            SmsRuleSync(dependencies, applicationContext).pullAndApply()
+            val syncOutcome = SmsRuleSync(dependencies, applicationContext).pullAndApply()
+            // Local recovery is independent of rule sync and must still run so
+            // stalled processing/notification records are recovered even when
+            // the sync batch is incomplete.
             val coordinator = SmsRecoveryCoordinator(dependencies, applicationContext, ownerKey)
             coordinator.recover()
-            Result.success()
+            when {
+                // Incomplete batch (blocked change) or transport failure: the
+                // cursor was intentionally not advanced, so surface a retryable
+                // outcome instead of reporting success. WorkManager re-runs this
+                // worker with its configured exponential backoff (1 minute for
+                // one-shot recovery requests), redelivering the same batch.
+                syncOutcome == SmsRuleSyncOutcome.PENDING_RETRY &&
+                    dependencies.currentOwnerKey() == ownerKey -> Result.retry()
+                else -> Result.success()
+            }
         } catch (e: Exception) {
             Log.e("SmsRecoveryWorker", "SMS recovery failed", e)
             if (dependencies.currentOwnerKey() == ownerKey) Result.retry() else Result.success()

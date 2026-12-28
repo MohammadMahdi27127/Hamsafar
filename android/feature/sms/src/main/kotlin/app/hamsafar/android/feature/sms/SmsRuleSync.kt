@@ -1,68 +1,155 @@
 package app.hamsafar.android.feature.sms
 
 import android.content.Context
+import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.ApiRequest
+import app.hamsafar.android.core.network.HamsafarApiTransport
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
+/**
+ * Outcome of one SMS rule sync pull, consumed by [SmsRecoveryWorker].
+ *
+ * [COMPLETED] means the batch was fully processed (empty batch, all changes
+ * applied, or all changes safely ignored) and the per-account cursor was
+ * advanced. [PENDING_RETRY] means the batch was incomplete or the transport
+ * failed; the cursor is intentionally left untouched so the same batch is
+ * redelivered by the existing WorkManager retry path. Applied changes remain
+ * applied: redelivery is idempotent because version checks and rule-id
+ * upserts make repeated batches converge instead of duplicating.
+ */
+enum class SmsRuleSyncOutcome { COMPLETED, PENDING_RETRY }
+
+/** Narrow rule write surface the sync applier needs (JVM-testable). */
+interface SmsRuleSyncTarget {
+    suspend fun ruleById(ruleId: String): SmsRuleRecord?
+    suspend fun upsertRule(rule: SmsRuleRecord)
+    suspend fun deleteRule(ruleId: String)
+}
+
+/** Per-account cursor persistence boundary (owner-key isolated). */
+interface SmsRuleCursorStore {
+    fun cursor(ownerKey: String): String?
+    fun advance(ownerKey: String, nextCursor: String)
+}
+
+private class SmsLocalStoreSyncTarget(private val store: SmsLocalStore) : SmsRuleSyncTarget {
+    override suspend fun ruleById(ruleId: String): SmsRuleRecord? = store.ruleById(ruleId)
+    override suspend fun upsertRule(rule: SmsRuleRecord) = store.upsertRule(rule)
+    override suspend fun deleteRule(ruleId: String) = store.deleteRule(ruleId)
+}
+
+private class SmsPrefsCursorStore(context: Context) : SmsRuleCursorStore {
+    private val prefs = context.getSharedPreferences("sms_rule_sync", Context.MODE_PRIVATE)
+    override fun cursor(ownerKey: String): String? = prefs.getString("cursor:$ownerKey", null)
+    override fun advance(ownerKey: String, nextCursor: String) {
+        prefs.edit().putString("cursor:$ownerKey", nextCursor).apply()
+    }
+}
+
 /** Applies only backend-issued, privacy-safe sms_rule changes; never SMS content. */
-class SmsRuleSync(private val dependencies: SmsDependencies, private val context: Context) {
-    suspend fun pullAndApply(): Boolean {
-        val transport = dependencies.remoteTransport ?: return false
-        val prefs = context.getSharedPreferences("sms_rule_sync", Context.MODE_PRIVATE)
-        val cursorKey = "cursor:${dependencies.currentOwnerKey()}"
-        val cursor = prefs.getString(cursorKey, null)
+class SmsRuleSync internal constructor(
+    private val transport: HamsafarApiTransport?,
+    private val target: SmsRuleSyncTarget,
+    private val cursors: SmsRuleCursorStore,
+    private val ownerKey: () -> String,
+    private val clockMs: () -> Long,
+) {
+    constructor(dependencies: SmsDependencies, context: Context) : this(
+        dependencies.remoteTransport,
+        SmsLocalStoreSyncTarget(dependencies.store()),
+        SmsPrefsCursorStore(context),
+        { dependencies.currentOwnerKey() },
+        dependencies.clockMs,
+    )
+
+    suspend fun pullAndApply(): SmsRuleSyncOutcome {
+        val transport = transport ?: return SmsRuleSyncOutcome.PENDING_RETRY
+        val owner = ownerKey()
+        val cursor = cursors.cursor(owner)
         val body = buildString { append("{\"limit\":100"); if (cursor != null) append(",\"cursor\":\"").append(cursor).append("\""); append('}') }
         val response = transport.execute(ApiRequest("POST", "/api/v1/sync/pull", bodyJson = body))
-        val payload = (response as? app.hamsafar.android.core.common.AppResult.Success)?.value?.bodyJson ?: return false
-        val root = runCatching { Json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return false
-        val store = dependencies.store()
+        val payload = (response as? AppResult.Success)?.value?.bodyJson
+            ?: return SmsRuleSyncOutcome.PENDING_RETRY
+        val root = runCatching { Json.parseToJsonElement(payload).jsonObject }.getOrNull()
+            ?: return SmsRuleSyncOutcome.PENDING_RETRY
 
-        // A change we cannot fully process (malformed or unsupported) must NOT
-        // advance the cursor, otherwise a valid rule that appears later in the
-        // same batch would be permanently skipped. Applied changes and safe
-        // no-ops (already current, delete of an absent rule, other entity types)
-        // do not block advancement.
-        var blocked = false
+        val changes = root["changes"] as? JsonArray ?: JsonArray(emptyList())
+        val blocked = applyRuleChanges(changes, target, clockMs)
+        if (blocked) {
+            // An incomplete batch must never report success: the worker then
+            // returns Result.retry() and WorkManager redelivers the same batch
+            // (cursor unchanged) with its configured backoff.
+            return SmsRuleSyncOutcome.PENDING_RETRY
+        }
+        root["next_cursor"]?.jsonPrimitive?.content?.let { cursors.advance(owner, it) }
+        return SmsRuleSyncOutcome.COMPLETED
+    }
 
-        for (change in root["changes"]?.let { it as? kotlinx.serialization.json.JsonArray }.orEmpty()) {
-            val item = change.jsonObject
-            if (item["entity_type"]?.jsonPrimitive?.content != "sms_rule") continue
-            val version = item["entity_version"]?.jsonPrimitive?.longOrNull
-            val operation = item["operation"]?.jsonPrimitive?.content
-            val command = item["payload"]?.jsonObject?.get("command")?.jsonObject
-            val id = command?.get("rule_id")?.jsonPrimitive?.content
-            if (version == null || operation == null || id.isNullOrBlank()) {
-                blocked = true
-                continue
+    companion object {
+        /**
+         * Applies the sms_rule changes of one pulled batch.
+         *
+         * Returns true when at least one change could NOT be fully processed
+         * (malformed / unsupported rule version). Such a change must not
+         * advance the cursor, otherwise a valid rule that appears later in
+         * the same batch would be permanently skipped. Changes that were
+         * applied before the blocker stay applied; safe no-ops (already
+         * current, stale revision, delete of an absent rule, other entity
+         * types) never block advancement.
+         */
+        private suspend fun applyRuleChanges(
+            changes: JsonArray,
+            target: SmsRuleSyncTarget,
+            clockMs: () -> Long,
+        ): Boolean {
+            var blocked = false
+            for (change in changes) {
+                val item = change as? JsonObject
+                if (item == null) {
+                    blocked = true
+                    continue
+                }
+                val entityType = item.primitiveString("entity_type")
+                if (entityType != "sms_rule") continue
+                val version = item["entity_version"]?.let { runCatching { it.jsonPrimitive.longOrNull }.getOrNull() }
+                val operation = item.primitiveString("operation")
+                val command = runCatching { item["payload"]?.jsonObject?.get("command")?.jsonObject }.getOrNull()
+                val id = command?.primitiveString("rule_id")
+                if (version == null || operation == null || command == null || id.isNullOrBlank()) {
+                    blocked = true
+                    continue
+                }
+                val existing = target.ruleById(id)
+                // Already current (or a duplicate delivery): safe no-op.
+                if (existing != null && existing.version >= version) continue
+                val commandStatus = command.primitiveString("status")
+                if (operation == "delete" || commandStatus == "deleted") {
+                    if (existing != null) target.deleteRule(id)
+                    continue
+                }
+                val specJson = command["spec"]?.toString()?.takeUnless { it == "null" }
+                val spec = specJson?.let { runCatching { SmsRuleCodec.decodeOrNull(it) }.getOrNull() }
+                if (spec == null || spec.version.toLong() != version) {
+                    // Malformed / unsupported rule version: retry later instead of
+                    // silently losing the change.
+                    blocked = true
+                    continue
+                }
+                target.upsertRule(SmsRuleRecord(
+                    ruleId = id, name = spec.name, status = spec.status.name, specJson = specJson!!,
+                    version = version.toInt(), createdInstruction = null, approvedAtEpochMs = null,
+                    createdAtEpochMs = existing?.createdAtEpochMs ?: clockMs(), updatedAtEpochMs = clockMs(),
+                ))
             }
-            val existing = store.ruleById(id)
-            // Already current (or a duplicate delivery): safe no-op.
-            if (existing != null && existing.version >= version) continue
-            if (operation == "delete" || command["status"]?.jsonPrimitive?.content == "deleted") {
-                if (existing != null) store.deleteRule(id)
-                continue
-            }
-            val specJson = command["spec"]?.toString()?.takeUnless { it == "null" }
-            val spec = specJson?.let { SmsRuleCodec.decodeOrNull(it) }
-            if (spec == null || spec.version.toLong() != version) {
-                // Malformed / unsupported rule version: retry later instead of
-                // silently losing the change.
-                blocked = true
-                continue
-            }
-            store.upsertRule(SmsRuleRecord(
-                ruleId = id, name = spec.name, status = spec.status.name, specJson = specJson,
-                version = version.toInt(), createdInstruction = null, approvedAtEpochMs = null,
-                createdAtEpochMs = existing?.createdAtEpochMs ?: dependencies.clockMs(), updatedAtEpochMs = dependencies.clockMs(),
-            ))
+            return blocked
         }
 
-        if (!blocked) {
-            root["next_cursor"]?.jsonPrimitive?.content?.let { prefs.edit().putString(cursorKey, it).apply() }
-        }
-        return true
+        private fun JsonObject.primitiveString(key: String): String? =
+            this[key]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
     }
 }
