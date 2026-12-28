@@ -7,6 +7,7 @@ import app.hamsafar.android.core.network.HamsafarApiTransport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -78,7 +79,16 @@ class SmsRuleSync internal constructor(
         val root = runCatching { Json.parseToJsonElement(payload).jsonObject }.getOrNull()
             ?: return SmsRuleSyncOutcome.PENDING_RETRY
 
-        val changes = root["changes"] as? JsonArray ?: JsonArray(emptyList())
+        // Envelope validation per the backend pull contract: the response
+        // always carries a JSON-array "changes" (possibly empty) and a string
+        // "next_cursor". A missing, null or non-array "changes", or a missing
+        // or malformed "next_cursor", is an invalid response: never apply the
+        // batch and never advance the persisted cursor.
+        val changes = root["changes"] as? JsonArray
+            ?: return SmsRuleSyncOutcome.PENDING_RETRY
+        val nextCursor = root["next_cursor"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+        if (nextCursor.isNullOrBlank()) return SmsRuleSyncOutcome.PENDING_RETRY
+
         val blocked = applyRuleChanges(changes, target, clockMs)
         if (blocked) {
             // An incomplete batch must never report success: the worker then
@@ -86,21 +96,31 @@ class SmsRuleSync internal constructor(
             // (cursor unchanged) with its configured backoff.
             return SmsRuleSyncOutcome.PENDING_RETRY
         }
-        root["next_cursor"]?.jsonPrimitive?.content?.let { cursors.advance(owner, it) }
+        cursors.advance(owner, nextCursor)
         return SmsRuleSyncOutcome.COMPLETED
     }
 
     companion object {
         /**
+         * The only operations the backend ever emits for an `sms_rule` sync
+         * change (see SmsService._append_rule_change: rule create/update and
+         * status transitions produce "upsert"; deletion produces "delete").
+         * Any other operation value is unsupported and blocks the batch; it
+         * is never re-interpreted as an upsert.
+         */
+        private const val OPERATION_UPSERT = "upsert"
+        private const val OPERATION_DELETE = "delete"
+
+        /**
          * Applies the sms_rule changes of one pulled batch.
          *
          * Returns true when at least one change could NOT be fully processed
-         * (malformed / unsupported rule version). Such a change must not
-         * advance the cursor, otherwise a valid rule that appears later in
-         * the same batch would be permanently skipped. Changes that were
-         * applied before the blocker stay applied; safe no-ops (already
-         * current, stale revision, delete of an absent rule, other entity
-         * types) never block advancement.
+         * (malformed, unsupported operation, or invalid entity version).
+         * Such a change must not advance the cursor, otherwise a valid rule
+         * that appears later in the same batch would be permanently skipped.
+         * Changes that were applied before the blocker stay applied; safe
+         * no-ops (already current, stale revision, delete of an absent rule,
+         * other entity types) never block advancement.
          */
         private suspend fun applyRuleChanges(
             changes: JsonArray,
@@ -116,11 +136,28 @@ class SmsRuleSync internal constructor(
                 }
                 val entityType = item.primitiveString("entity_type")
                 if (entityType != "sms_rule") continue
-                val version = item["entity_version"]?.let { runCatching { it.jsonPrimitive.longOrNull }.getOrNull() }
+                // entity_version must be a positive numeric JSON literal
+                // (not a quoted string) within the Kotlin Int range; zero,
+                // negative, non-numeric or overflowing values are rejected
+                // before any toInt() conversion can truncate.
+                val versionElement = item["entity_version"] as? JsonPrimitive
+                val version = when {
+                    versionElement == null || versionElement.isString -> null
+                    else -> runCatching { versionElement.longOrNull }.getOrNull()
+                }
+                if (version == null || version <= 0L || version > Int.MAX_VALUE.toLong()) {
+                    blocked = true
+                    continue
+                }
                 val operation = item.primitiveString("operation")
+                if (operation != OPERATION_UPSERT && operation != OPERATION_DELETE) {
+                    // Unknown or unsupported operation: blocked, never an upsert.
+                    blocked = true
+                    continue
+                }
                 val command = runCatching { item["payload"]?.jsonObject?.get("command")?.jsonObject }.getOrNull()
                 val id = command?.primitiveString("rule_id")
-                if (version == null || operation == null || command == null || id.isNullOrBlank()) {
+                if (command == null || id.isNullOrBlank()) {
                     blocked = true
                     continue
                 }
@@ -128,7 +165,7 @@ class SmsRuleSync internal constructor(
                 // Already current (or a duplicate delivery): safe no-op.
                 if (existing != null && existing.version >= version) continue
                 val commandStatus = command.primitiveString("status")
-                if (operation == "delete" || commandStatus == "deleted") {
+                if (operation == OPERATION_DELETE || commandStatus == "deleted") {
                     if (existing != null) target.deleteRule(id)
                     continue
                 }

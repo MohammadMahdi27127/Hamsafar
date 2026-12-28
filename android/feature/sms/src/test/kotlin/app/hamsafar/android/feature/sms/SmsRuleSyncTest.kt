@@ -202,4 +202,80 @@ class SmsRuleSyncTest {
         assertNull(target.rules["r1"])
         assertEquals("cursor-2", cursors.map["account:u1"])
     }
+
+    @Test
+    fun unknownOperationIsBlockedAndNeverBecomesAnUpsert() = runBlocking {
+        // "pause"/"create" exist as backend push/tool verbs, but the pull
+        // contract for sms_rule only ever emits "upsert"/"delete".
+        for (op in listOf("pause", "create", "update", "activate", "")) {
+            val target = FakeTarget()
+            val cursors = FakeCursors()
+            val payload = pullPayload(
+                listOf(
+                    validChange("r1", entityVersion = 1).replace("\"operation\":\"upsert\"", "\"operation\":\"$op\""),
+                ),
+            )
+            assertEquals(
+                "operation '$op' must block the batch",
+                SmsRuleSyncOutcome.PENDING_RETRY,
+                sync(success(payload), target, cursors).pullAndApply(),
+            )
+            assertNull("operation '$op' must not create a rule", target.rules["r1"])
+            assertNull(cursors.map["account:u1"])
+        }
+    }
+
+    @Test
+    fun invalidChangesEnvelopeIsPendingWithoutCursorAdvance() = runBlocking {
+        val invalidPayloads = listOf(
+            """{"next_cursor":"cursor-2"}""",                            // missing changes
+            """{"changes":null,"next_cursor":"cursor-2"}""",
+            """{"changes":{"entity_type":"sms_rule"},"next_cursor":"cursor-2"}""",
+            """{"changes":"not-an-array","next_cursor":"cursor-2"}""",
+            """{"changes":[]}""",                                        // missing next_cursor
+        )
+        for (payload in invalidPayloads) {
+            val target = FakeTarget()
+            val cursors = FakeCursors()
+            assertEquals(
+                "payload must be rejected: $payload",
+                SmsRuleSyncOutcome.PENDING_RETRY,
+                sync(success(payload), target, cursors).pullAndApply(),
+            )
+            assertTrue(cursors.map.isEmpty())
+            assertTrue(target.rules.isEmpty())
+        }
+    }
+
+    @Test
+    fun explicitlyEmptyChangesArrayCompletesAndAdvancesCursor() = runBlocking {
+        val target = FakeTarget()
+        val cursors = FakeCursors()
+        assertEquals(
+            SmsRuleSyncOutcome.COMPLETED,
+            sync(success("""{"changes":[],"next_cursor":"cursor-empty"}"""), target, cursors).pullAndApply(),
+        )
+        assertEquals("cursor-empty", cursors.map["account:u1"])
+        assertTrue(target.rules.isEmpty())
+    }
+
+    @Test
+    fun invalidEntityVersionsAreBlockedWithoutCursorAdvance() = runBlocking {
+        // Zero, negative, non-numeric and beyond-Int-range entity versions.
+        val badVersions = listOf("0", "-1", "\"1\"", "3000000000", "9223372036854775808")
+        for (bad in badVersions) {
+            val target = FakeTarget()
+            val cursors = FakeCursors()
+            val change = validChange("r1", entityVersion = 1)
+                .replace("\"entity_version\":1", "\"entity_version\":$bad")
+            val payload = pullPayload(listOf(change))
+            assertEquals(
+                "entity_version $bad must block the batch",
+                SmsRuleSyncOutcome.PENDING_RETRY,
+                sync(success(payload), target, cursors).pullAndApply(),
+            )
+            assertNull(target.rules["r1"])
+            assertNull(cursors.map["account:u1"])
+        }
+    }
 }
