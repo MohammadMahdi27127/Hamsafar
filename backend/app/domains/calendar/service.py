@@ -324,6 +324,9 @@ class CalendarService:
         if self._crypto is None:
             raise DependencyUnavailableError(
                 "Token encryption is not configured (set HAMSAFAR_TOKEN_KEK).")
+        if self._settings.google_client_id_malformed:
+            raise DependencyUnavailableError(
+                "GOOGLE_CLIENT_ID is malformed (must not contain angle brackets, quotes, or whitespace).")
         if not self._settings.calendar_configured:
             raise DependencyUnavailableError(
                 "Google Calendar is not configured (GOOGLE_CLIENT_ID / "

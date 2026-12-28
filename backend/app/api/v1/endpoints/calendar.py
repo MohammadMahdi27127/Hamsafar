@@ -28,6 +28,7 @@ from app.core.errors import AppError, ConflictAppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 
 router = APIRouter(prefix="/calendar", tags=["calendar"])
+public_router = APIRouter(prefix="/calendar", tags=["calendar"])
 
 
 def _user_id(identity) -> str:
@@ -112,6 +113,17 @@ async def oauth_callback_get(code: str | None = Query(default=None),
         return _redirect("error")
     status = "account_mismatch" if conn.get("account_mismatch") else "connected"
     return _redirect(status, conn.get("id"))
+
+
+# Public unprefixed alias matching the registered Google Cloud Console redirect
+# URI (https://hamsafar.aigrant.ir/calendar/oauth/callback). Reuses the exact
+# same handler and dependencies without duplicating any OAuth or security logic.
+public_router.add_api_route(
+    "/oauth/callback",
+    oauth_callback_get,
+    methods=["GET"],
+    include_in_schema=False,
+)
 
 
 @router.post("/connections/{connection_id}/sync")

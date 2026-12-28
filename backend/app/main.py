@@ -18,6 +18,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.v1.endpoints.calendar import public_router as calendar_public_callback_router
+from app.api.v1.endpoints.gmail import public_router as gmail_public_callback_router
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings
 from app.core.errors import NotFoundAppError, UnauthenticatedError, register_error_handlers
@@ -179,6 +181,12 @@ def create_app(settings: Settings | None = None, db_runtime: DatabaseRuntime | N
     app.add_middleware(RequestCorrelationMiddleware)
     register_error_handlers(app)
     app.include_router(api_v1_router, prefix="/api/v1")
+    # Backward-compatible unprefixed Google OAuth callback aliases so the
+    # configured public redirect URIs (/calendar/oauth/callback and
+    # /gmail/oauth/callback) invoke the exact same callback handlers as
+    # /api/v1/... without changing env vars or Google Cloud Console settings.
+    app.include_router(calendar_public_callback_router)
+    app.include_router(gmail_public_callback_router)
     app.state.settings = settings
     app.state.db_runtime = db_runtime
     app.state.identity_service = None

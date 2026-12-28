@@ -344,16 +344,50 @@ class Settings:
         return bool(self.ai_base_url and self.ai_model and self.ai_api_key)
 
     @property
+    def google_client_id_malformed(self) -> bool:
+        """True if GOOGLE_CLIENT_ID is set with disallowed characters.
+
+        Does NOT strip or normalize the value; rejects angle brackets
+        (e.g. ``<client-id>``), quotes, or any whitespace before sending
+        a client_id to Google. Never exposes the raw value.
+        """
+        val = self.google_client_id
+        if not val:
+            return False
+        return (
+            any(ch.isspace() for ch in val)
+            or "<" in val
+            or ">" in val
+            or '"' in val
+            or "'" in val
+        )
+
+    @property
     def google_configured(self) -> bool:
-        return bool(self.google_client_id and self.google_client_secret and self._google_redirect())
+        return bool(
+            self.google_client_id
+            and not self.google_client_id_malformed
+            and self.google_client_secret
+            and self._google_redirect()
+        )
 
     @property
     def calendar_configured(self) -> bool:
-        return bool(self.google_client_id and self.google_client_secret and self.calendar_redirect_uri)
+        return bool(
+            self.google_client_id
+            and not self.google_client_id_malformed
+            and self.google_client_secret
+            and self.calendar_redirect_uri
+        )
 
     @property
     def gmail_configured(self) -> bool:
-        return bool(self.google_client_id and self.google_client_secret and self.gmail_redirect_uri)
+        return bool(
+            self.google_client_id
+            and not self.google_client_id_malformed
+            and self.google_client_secret
+            and self.gmail_redirect_uri
+        )
 
     @property
     def calendar_redirect_uri(self) -> str | None:
@@ -537,6 +571,10 @@ class Settings:
                 raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must be base64.") from exc
             if len(auth_raw) != 32:
                 raise ConfigurationError("HAMSAFAR_AUTH_SIGNING_KEY must decode to exactly 32 bytes.")
+        if self.google_client_id_malformed:
+            raise ConfigurationError(
+                "GOOGLE_CLIENT_ID is malformed (must not contain angle brackets, quotes, or whitespace)."
+            )
         if self.environment == "production" and self.google_configured and not self.token_kek:
             raise ConfigurationError(
                 "HAMSAFAR_TOKEN_KEK is required when Google Calendar/Gmail is configured in production."
