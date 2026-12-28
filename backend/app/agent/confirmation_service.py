@@ -38,6 +38,21 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _norm_id(value: str) -> str:
+    """Return a normalised UUID string for safe equality comparison.
+
+    Both UUIDs coming from the database row (which may be a uuid.UUID object
+    serialised to string) and from the caller (a plain str) need to be in
+    the same canonical form before comparing.  Using str(uuid.UUID(v)) handles
+    both "xxxxxxxx-xxxx-..." and plain hex forms consistently.
+    """
+    import uuid as _uuid_mod
+    try:
+        return str(_uuid_mod.UUID(str(value)))
+    except (ValueError, AttributeError):
+        return str(value)
+
+
 class ConfirmationError(ConflictAppError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -118,14 +133,14 @@ class ConfirmationManager:
         if row is None:
             # Missing vs another user's confirmation are indistinguishable.
             raise NotFoundAppError("Confirmation not found.")
+        if _norm_id(row["invocation_id"]) != _norm_id(invocation_id):
+            raise ConfirmationError(
+                "CONFIRMATION_INVOCATION_MISMATCH",
+                "Confirmation belongs to a different invocation and cannot be recovered here.")
         await self._repo.expire_confirmation_if_due(confirmation_id, now=_now())
         row = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
         if row is None:
             raise NotFoundAppError("Confirmation not found.")
-        if str(row["invocation_id"]) != str(invocation_id):
-            raise ConfirmationError(
-                "CONFIRMATION_INVOCATION_MISMATCH",
-                "Confirmation belongs to a different invocation and cannot be recovered here.")
 
         status = str(row["status"])
         expires_at = _as_datetime(row["expires_at"])
@@ -139,7 +154,12 @@ class ConfirmationManager:
 
         token = secrets.token_urlsafe(32)
         moved = await self._repo.cas_rotate_confirmation_token(
-            confirmation_id, new_token_hash=_hash_token(token), now=_now())
+            confirmation_id,
+            new_token_hash=_hash_token(token),
+            now=_now(),
+            user_id=user_id,
+            invocation_id=invocation_id,
+        )
         if not moved:
             # Lost the race to an expiry/consumption: report the real state.
             latest = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
@@ -178,16 +198,25 @@ class ConfirmationManager:
             raise NotFoundAppError("Confirmation not found.")
         return row
 
-    async def approve(self, *, user_id: str, confirmation_id: str, presented_token: str,
-                      presented_input_hash: str) -> dict:
+    async def approve(self, *, user_id: str, confirmation_id: str, invocation_id: str,
+                      presented_token: str, presented_input_hash: str,
+                      require_invocation_status: str | None = None) -> dict:
         """Approve a pending confirmation atomically.
 
-        All validation predicates (ownership, status=pending, token hash,
-        input hash, expiry) are enforced inside a single conditional UPDATE
-        via ``cas_decision_atomic``.  This eliminates the race between token
-        validation and status transition: a concurrent token rotation that
-        replaces the hash before the UPDATE executes causes the predicate to
-        fail, so a stale token can never authorize a decision.
+        All validation predicates (ownership, invocation binding, status=pending,
+        token hash, input hash, expiry) are enforced inside a single conditional
+        UPDATE via ``cas_decision_atomic``.
+
+        Adding ``invocation_id`` to the atomic predicate closes the
+        cross-invocation binding gap: a confirmation issued for invocation A
+        cannot authorize a decision against invocation B, even if the token and
+        input hash match, because the ``invocation_id`` column in the row will
+        not match the presented path parameter.
+
+        This eliminates the race between token validation and status transition:
+        a concurrent token rotation that replaces the hash before the UPDATE
+        executes causes the predicate to fail, so a stale token can never
+        authorize a decision.
         """
         if not presented_token or not presented_input_hash:
             raise ValidationAppError("Token and input hash are required.")
@@ -195,10 +224,12 @@ class ConfirmationManager:
         moved = await self._repo.cas_decision_atomic(
             confirmation_id,
             user_id=user_id,
+            invocation_id=invocation_id,
             expected_token_hash=_hash_token(presented_token),
             expected_bound_input_hash=presented_input_hash,
             new_status="approved",
             now=now,
+            require_invocation_status=require_invocation_status,
         )
         if moved:
             result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
@@ -218,20 +249,38 @@ class ConfirmationManager:
             raise ConfirmationError("CONFIRMATION_REPLAYED",
                                     "This confirmation has already been used and cannot be reused.")
         # Status is still pending but the atomic update failed — the token was
-        # rotated or the input hash does not match.  We must not reveal which.
+        # rotated, the input hash does not match, or the invocation binding
+        # is wrong.  Distinguish token vs invocation/hash mismatch without
+        # revealing which specific predicate caused the failure.
         if not hmac.compare_digest(_hash_token(presented_token), row["confirmation_token_hash"]):
             raise ForbiddenError("Confirmation token does not match.")
+        if _norm_id(row.get("invocation_id", "")) != _norm_id(invocation_id):
+            raise ConfirmationError(
+                "CONFIRMATION_INVOCATION_MISMATCH",
+                "Confirmation is bound to a different invocation.",
+            )
+        if require_invocation_status is not None:
+            inv = await self._repo.get_invocation(invocation_id, user_id=user_id)
+            if inv is None:
+                raise NotFoundAppError("Invocation not found.")
+            if inv["status"] != require_invocation_status:
+                raise ConfirmationError(
+                    "INVOCATION_NOT_AWAITING_CONFIRMATION",
+                    f"Invocation is not awaiting confirmation (status={inv['status']!r}).",
+                )
         raise ConfirmationError(
             "CONFIRMATION_HASH_MISMATCH",
             "Confirmation is bound to a different tool input and cannot authorize this action.",
         )
 
-    async def reject(self, *, user_id: str, confirmation_id: str, presented_token: str,
-                     presented_input_hash: str) -> dict:
+    async def reject(self, *, user_id: str, confirmation_id: str, invocation_id: str,
+                     presented_token: str, presented_input_hash: str,
+                     require_invocation_status: str | None = None) -> dict:
         """Reject a pending confirmation atomically.
 
-        Uses the same atomic conditional UPDATE as ``approve`` so the same
-        race-safety guarantees apply.
+        Uses the same atomic conditional UPDATE as ``approve`` (including the
+        invocation binding predicate) so the same race-safety and cross-
+        invocation guarantees apply.
         """
         if not presented_token or not presented_input_hash:
             raise ValidationAppError("Token and input hash are required.")
@@ -239,10 +288,12 @@ class ConfirmationManager:
         moved = await self._repo.cas_decision_atomic(
             confirmation_id,
             user_id=user_id,
+            invocation_id=invocation_id,
             expected_token_hash=_hash_token(presented_token),
             expected_bound_input_hash=presented_input_hash,
             new_status="rejected",
             now=now,
+            require_invocation_status=require_invocation_status,
         )
         if moved:
             result = await self._repo.get_confirmation(confirmation_id, user_id=user_id)
@@ -260,6 +311,20 @@ class ConfirmationManager:
                                     "This confirmation has already been used and cannot be reused.")
         if not hmac.compare_digest(_hash_token(presented_token), row["confirmation_token_hash"]):
             raise ForbiddenError("Confirmation token does not match.")
+        if _norm_id(row.get("invocation_id", "")) != _norm_id(invocation_id):
+            raise ConfirmationError(
+                "CONFIRMATION_INVOCATION_MISMATCH",
+                "Confirmation is bound to a different invocation.",
+            )
+        if require_invocation_status is not None:
+            inv = await self._repo.get_invocation(invocation_id, user_id=user_id)
+            if inv is None:
+                raise NotFoundAppError("Invocation not found.")
+            if inv["status"] != require_invocation_status:
+                raise ConfirmationError(
+                    "INVOCATION_NOT_AWAITING_CONFIRMATION",
+                    f"Invocation is not awaiting confirmation (status={inv['status']!r}).",
+                )
         raise ConfirmationError(
             "CONFIRMATION_HASH_MISMATCH",
             "Confirmation is bound to a different tool input and cannot authorize this action.",

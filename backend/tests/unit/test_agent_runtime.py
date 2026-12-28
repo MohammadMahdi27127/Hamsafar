@@ -413,16 +413,19 @@ def test_confirmation_flow_hash_binding_and_replay(tmp_path):
         # wrong hash cannot approve (and must not transfer to another input)
         with pytest.raises(ConfirmationError) as exc:
             await c["confirmations"].approve(user_id=USER, confirmation_id=issued["confirmation_id"],
+                                             invocation_id=invocation_id,
                                              presented_token=issued["token"],
                                              presented_input_hash=hash_tool_input({"text": "other"}))
         assert exc.value.code == "CONFIRMATION_HASH_MISMATCH"
         approved = await c["confirmations"].approve(
             user_id=USER, confirmation_id=issued["confirmation_id"],
+            invocation_id=invocation_id,
             presented_token=issued["token"], presented_input_hash=good_hash)
         assert approved["status"] == "approved"
         # replay: second approve is refused
         with pytest.raises(ConfirmationError) as exc:
             await c["confirmations"].approve(user_id=USER, confirmation_id=issued["confirmation_id"],
+                                             invocation_id=invocation_id,
                                              presented_token=issued["token"], presented_input_hash=good_hash)
         assert exc.value.code == "CONFIRMATION_REPLAYED"
         finished = await agent.resume_after_confirmation(
@@ -456,6 +459,7 @@ def test_confirmation_cannot_transfer_to_other_invocation(tmp_path):
         issued = await manager.create(user_id=USER, invocation_id=inv_a["id"],
                                       input_hash=inv_a["input_hash"], display_summary="A")
         await manager.approve(user_id=USER, confirmation_id=issued.confirmation_id,
+                              invocation_id=inv_a["id"],
                               presented_token=issued.token, presented_input_hash=inv_a["input_hash"])
         with pytest.raises(ConfirmationError) as exc:
             await manager.verify_approved_for_execution(
@@ -468,6 +472,7 @@ def test_confirmation_cannot_transfer_to_other_invocation(tmp_path):
                                        ttl_seconds=-10)
         with pytest.raises(ConfirmationError) as exc:
             await manager.approve(user_id=USER, confirmation_id=expired.confirmation_id,
+                                  invocation_id=inv_b["id"],
                                   presented_token=expired.token, presented_input_hash=inv_b["input_hash"])
         assert exc.value.code == "CONFIRMATION_EXPIRED"
         return c

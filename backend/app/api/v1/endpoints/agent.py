@@ -311,8 +311,10 @@ async def confirm_invocation(invocation_id: str, body: ConfirmBody,
     user_id = _user_id(identity)
     await components["confirmations"].approve(
         user_id=user_id, confirmation_id=body.confirmation_id,
+        invocation_id=invocation_id,
         presented_token=x_confirmation_token or body.token or "",
-        presented_input_hash=body.input_hash)
+        presented_input_hash=body.input_hash,
+        require_invocation_status="awaiting_confirmation")
     run = await components["orchestrator"].resume_after_confirmation(
         user_id=user_id, invocation_id=invocation_id, granted_permissions=_permissions(identity))
     return {"run_id": run["id"], "status": run["status"]}
@@ -326,8 +328,10 @@ async def reject_invocation(invocation_id: str, body: ConfirmBody,
     user_id = _user_id(identity)
     await components["confirmations"].reject(
         user_id=user_id, confirmation_id=body.confirmation_id,
+        invocation_id=invocation_id,
         presented_token=x_confirmation_token or body.token or "",
-        presented_input_hash=body.input_hash)
+        presented_input_hash=body.input_hash,
+        require_invocation_status="awaiting_confirmation")
     run = await components["orchestrator"].reject_invocation(user_id=user_id, invocation_id=invocation_id)
     return {"run_id": run["id"], "status": run["status"]}
 

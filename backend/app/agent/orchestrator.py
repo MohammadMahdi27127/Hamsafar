@@ -345,7 +345,10 @@ class CentralAgent:
             return run
         if run["status"] != "awaiting_confirmation":
             return run  # already resumed (idempotent)
-        confirmation = await self._repo.get_confirmation_by_invocation(invocation_id)
+        if invocation["status"] != "awaiting_confirmation":
+            return run  # invocation already transitioned (idempotent / fail-closed)
+        confirmation = await self._repo.get_confirmation_by_invocation(
+            invocation_id, user_id=user_id)
         if confirmation is None:
             raise NotFoundAppError("Confirmation not found.")
         await self._confirmations.verify_approved_for_execution(
@@ -391,11 +394,13 @@ class CentralAgent:
         if invocation is None:
             raise NotFoundAppError("Invocation not found.")
         run = await self._must_get_run(invocation["run_id"], user_id)
-        if is_terminal(run["status"]):
+        if is_terminal(run["status"]) or run["status"] != "awaiting_confirmation":
             return run
-        await self._repo.cas_invocation_status(
+        moved = await self._repo.cas_invocation_status(
             invocation_id, expected={"awaiting_confirmation"}, new_status="denied",
             fields={"finished_at": _now(), "error_code": "CONFIRMATION_REJECTED"})
+        if not moved:
+            return await self._must_get_run(run["id"], user_id)
         await self._emit(run, "tool.failed", {"invocation_id": invocation_id, "status": "denied",
                                               "error_code": "CONFIRMATION_REJECTED"})
         await self._transition(run, "rejected", None, {},
@@ -460,7 +465,16 @@ class CentralAgent:
         run = await self._must_get_run(run_id, user_id)
         if is_terminal(run["status"]):
             return run
-        if run["status"] in ("awaiting_confirmation", "awaiting_device"):
+        if run["status"] == "awaiting_confirmation":
+            for invocation in await self._repo.list_invocations_for_run(user_id=user_id, run_id=run_id):
+                if invocation["status"] == "awaiting_confirmation":
+                    conf = await self._repo.get_confirmation_by_invocation(
+                        invocation["id"], user_id=user_id)
+                    if conf is not None and conf["status"] == "rejected":
+                        return await self.reject_invocation(
+                            user_id=user_id, invocation_id=invocation["id"])
+            return run
+        if run["status"] == "awaiting_device":
             return run
         if run["status"] in ("queued", "loading_context", "processing_tool_result"):
             return await self._drive(run, granted_permissions=granted_permissions)

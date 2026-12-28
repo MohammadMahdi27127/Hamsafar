@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -509,9 +509,14 @@ class SqlAlchemyAgentRepository:
             return _dict(row)
 
     async def get_invocation(self, invocation_id: str, *, user_id: str | None = None) -> dict | None:
+        try:
+            iid = _uid(invocation_id)
+            uid = _uid(user_id) if user_id is not None else None
+        except (ValueError, AttributeError):
+            return None
         async with self._factory() as session:
-            row = await session.get(ToolInvocation, _uid(invocation_id))
-            if row is None or (user_id is not None and str(row.user_id) != str(_uid(user_id))):
+            row = await session.get(ToolInvocation, iid)
+            if row is None or (uid is not None and str(row.user_id) != str(uid)):
                 return None
             return _dict(row)
 
@@ -608,9 +613,14 @@ class SqlAlchemyAgentRepository:
             return _dict(row)
 
     async def get_confirmation(self, confirmation_id: str, *, user_id: str | None = None) -> dict | None:
+        try:
+            cid = _uid(confirmation_id)
+            uid = _uid(user_id) if user_id is not None else None
+        except (ValueError, AttributeError):
+            return None
         async with self._factory() as session:
-            row = await session.get(PendingConfirmation, _uid(confirmation_id))
-            if row is None or (user_id is not None and str(row.user_id) != str(_uid(user_id))):
+            row = await session.get(PendingConfirmation, cid)
+            if row is None or (uid is not None and str(row.user_id) != str(uid)):
                 return None
             return _dict(row)
 
@@ -651,22 +661,44 @@ class SqlAlchemyAgentRepository:
             await session.commit()
             return result.rowcount == 1
 
-    async def cas_rotate_confirmation_token(self, confirmation_id: str, *, new_token_hash: str,
-                                            now: datetime) -> bool:
+    async def cas_rotate_confirmation_token(
+        self,
+        confirmation_id: str,
+        *,
+        new_token_hash: str,
+        now: datetime,
+        user_id: str | None = None,
+        invocation_id: str | None = None,
+    ) -> bool:
         """Atomically replace a still-pending, unexpired confirmation's token hash.
 
         The ``status = pending`` and ``expires_at > now`` guards make rotation
         race-safe: an expired or already-consumed confirmation can never be
         re-armed, and concurrent rotations serialize on the single-row UPDATE
         (the last committed hash wins; earlier returned tokens fail closed).
+        When ``user_id`` and/or ``invocation_id`` are provided they are
+        enforced in the same UPDATE predicate as defense-in-depth.
         """
+        try:
+            cid = _uid(confirmation_id)
+            uid = _uid(user_id) if user_id is not None else None
+            iid = _uid(invocation_id) if invocation_id is not None else None
+        except (ValueError, AttributeError):
+            return False
+        conditions = [
+            PendingConfirmation.id == cid,
+            PendingConfirmation.status == "pending",
+            PendingConfirmation.expires_at > now,
+        ]
+        if uid is not None:
+            conditions.append(PendingConfirmation.user_id == uid)
+        if iid is not None:
+            conditions.append(PendingConfirmation.invocation_id == iid)
         async with self._factory() as session:
             result = await session.execute(
-                update(PendingConfirmation).where(
-                    PendingConfirmation.id == _uid(confirmation_id),
-                    PendingConfirmation.status == "pending",
-                    PendingConfirmation.expires_at > now,
-                ).values(confirmation_token_hash=new_token_hash)
+                update(PendingConfirmation)
+                .where(*conditions)
+                .values(confirmation_token_hash=new_token_hash)
             )
             await session.commit()
             return result.rowcount == 1
@@ -676,47 +708,69 @@ class SqlAlchemyAgentRepository:
         confirmation_id: str,
         *,
         user_id: str,
+        invocation_id: str,
         expected_token_hash: str,
         expected_bound_input_hash: str,
         new_status: str,
         now: datetime,
+        require_invocation_status: str | None = None,
     ) -> bool:
         """Atomically decide a pending confirmation in a single conditional UPDATE.
 
-        All validation predicates — ownership, pending status, token hash,
-        bound input hash, and expiry — are evaluated inside the same database
-        statement as the status transition. This eliminates the check-then-update
-        race between token validation (in Python) and the status change: a
-        concurrent rotation that replaces the token hash before this statement
-        executes will cause the predicate to fail (rowcount == 0), correctly
-        rejecting a decision that relied on a superseded token.
+        All validation predicates — ownership, invocation binding, pending
+        status, token hash, bound input hash, and expiry — are evaluated
+        inside the same database statement as the status transition. When
+        ``require_invocation_status`` is provided, the correlated EXISTS check
+        also ensures the bound invocation is still in that status before the
+        confirmation is consumed.
 
         Preconditions encoded in the WHERE clause (all must hold simultaneously):
-        - ``id = confirmation_id``  — correct row
-        - ``user_id = user_id``     — ownership (same guard as get_confirmation)
-        - ``status = 'pending'``    — not yet consumed, expired, rejected, or cancelled
+        - ``id = confirmation_id``           — correct confirmation row
+        - ``user_id = user_id``              — ownership (same guard as get_confirmation)
+        - ``invocation_id = invocation_id``  — confirmation is bound to this exact invocation
+        - ``status = 'pending'``             — not yet consumed, expired, rejected, or cancelled
         - ``confirmation_token_hash = expected_token_hash`` — presented token still current
         - ``bound_input_hash = expected_bound_input_hash``  — input hash matches binding
-        - ``expires_at > now``      — not expired
+        - ``expires_at > now``               — not expired
+        - optional ``EXISTS`` on ``tool_invocations.status``
 
         Returns True iff exactly one row was updated (decision committed).
-        Returns False on any predicate mismatch — including a rotated token,
-        a consumed confirmation, an expired confirmation, or an ownership
-        violation — without distinguishing the specific cause (fail-closed).
-        The caller is responsible for fetching the current row to determine
-        and report the actual reason.
+        Returns False on any predicate mismatch — including a cross-invocation
+        attempt, a rotated token, a consumed confirmation, an expired
+        confirmation, or an ownership violation — without distinguishing the
+        specific cause (fail-closed).
         """
+        if new_status not in ("approved", "rejected"):
+            raise ValueError(f"Unsupported confirmation decision status: {new_status!r}")
+        try:
+            cid = _uid(confirmation_id)
+            uid = _uid(user_id)
+            iid = _uid(invocation_id)
+        except (ValueError, AttributeError):
+            return False
+        conditions = [
+            PendingConfirmation.id == cid,
+            PendingConfirmation.user_id == uid,
+            PendingConfirmation.invocation_id == iid,
+            PendingConfirmation.status == "pending",
+            PendingConfirmation.confirmation_token_hash == expected_token_hash,
+            PendingConfirmation.bound_input_hash == expected_bound_input_hash,
+            PendingConfirmation.expires_at > now,
+        ]
+        if require_invocation_status is not None:
+            conditions.append(
+                exists(
+                    select(1).where(
+                        ToolInvocation.id == PendingConfirmation.invocation_id,
+                        ToolInvocation.user_id == PendingConfirmation.user_id,
+                        ToolInvocation.status == require_invocation_status,
+                    )
+                )
+            )
         values: dict = {"status": new_status, "responded_at": now}
         async with self._factory() as session:
             result = await session.execute(
-                update(PendingConfirmation).where(
-                    PendingConfirmation.id == _uid(confirmation_id),
-                    PendingConfirmation.user_id == _uid(user_id),
-                    PendingConfirmation.status == "pending",
-                    PendingConfirmation.confirmation_token_hash == expected_token_hash,
-                    PendingConfirmation.bound_input_hash == expected_bound_input_hash,
-                    PendingConfirmation.expires_at > now,
-                ).values(**values)
+                update(PendingConfirmation).where(*conditions).values(**values)
             )
             await session.commit()
             return result.rowcount == 1
