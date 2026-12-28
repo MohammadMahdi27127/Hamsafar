@@ -103,7 +103,7 @@ class FakeDeviceDelivery:
 
 
 async def _make_runtime(tmp_path, script, *, executors=None, delivery=None, manifests=None,
-                        gateway_timeout=5.0):
+                        gateway_timeout=5.0, max_model_rounds=8):
     url = f"sqlite+aiosqlite:///{tmp_path}/agent.db"
     engine = create_async_engine(url, poolclass=NullPool)
     async with engine.begin() as conn:
@@ -130,7 +130,7 @@ async def _make_runtime(tmp_path, script, *, executors=None, delivery=None, mani
     components = build_central_agent(
         repository=repo, provider=provider, registry=registry,
         backend_executors=all_executors, device_delivery=delivery or FakeDeviceDelivery(),
-        provider_timeout_seconds=gateway_timeout)
+        provider_timeout_seconds=gateway_timeout, max_model_rounds=max_model_rounds)
     components["calls"] = calls
     components["provider"] = provider
     components["engine"] = engine
@@ -531,6 +531,62 @@ def test_permission_requiring_tool_denied_on_unknown_grants_at_runtime(tmp_path)
         assert failed and "permissions_unknown" in failed[-1]["payload"]["reasons"]
         invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
         assert invocations[0]["status"] == "denied"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_four_successful_tools_then_text_use_exactly_five_model_calls(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": f"tool-{i}"})])
+            for i in range(4)
+        ] + [ProviderResponse(text="all done")]
+        c = await _make_runtime(tmp_path, script, max_model_rounds=5)
+        agent = c["orchestrator"]
+        run = await agent.start_run(user_id=USER, user_text="run four tools")
+        finished = await agent.execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        assert c["calls"]["echo"] == 4
+        assert len(c["provider"].requests) == 5
+        invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
+        assert len(invocations) == 4
+        assert all(inv["status"] == "succeeded" for inv in invocations)
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        assert [e["sequence_no"] for e in events] == list(range(1, len(events) + 1))
+        assert events[-1]["event_type"] == "run.completed"
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_state_transitions_do_not_consume_model_call_budget(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        c = await _make_runtime(tmp_path, [ProviderResponse(text="done")], max_model_rounds=1)
+        run = await c["orchestrator"].start_run(user_id=USER, user_text="hello")
+        finished = await c["orchestrator"].execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "completed"
+        assert len(c["provider"].requests) == 1
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_model_call_limit_is_exact_and_terminal(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        script = [
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": f"loop-{i}"})])
+            for i in range(5)
+        ]
+        c = await _make_runtime(tmp_path, script, max_model_rounds=3)
+        run = await c["orchestrator"].start_run(user_id=USER, user_text="loop forever")
+        finished = await c["orchestrator"].execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert finished["status"] == "failed"
+        assert finished["error_code"] == "MAX_MODEL_ROUNDS_EXCEEDED"
+        assert len(c["provider"].requests) == 3
+        assert c["calls"]["echo"] == 3
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        assert events[-1]["event_type"] == "run.failed"
         return c
     _scenario(tmp_path, scenario)
 

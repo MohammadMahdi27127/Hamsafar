@@ -177,7 +177,8 @@ class CentralAgent:
         cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
         deadline = _now() + timedelta(seconds=self._run_timeout)
         results: list[dict] = list(tool_results or [])
-        for _round in range(self._max_rounds + 1):
+        model_calls = 0
+        while True:
             run = await self._must_get_run(run["id"], user_id)
             if is_terminal(run["status"]):
                 return run
@@ -203,6 +204,12 @@ class CentralAgent:
                 await self._fail_run(run, "failed", "EXECUTION_INTERRUPTED", "run.failed")
                 return await self._must_get_run(run["id"], user_id)
             # --- model round ---
+            # Count only actual provider calls. Lifecycle transitions and tool
+            # result processing must not consume the model-call budget.
+            if model_calls >= self._max_rounds:
+                await self._fail_run(run, "failed", "MAX_MODEL_ROUNDS_EXCEEDED", "run.failed")
+                return await self._must_get_run(run["id"], user_id)
+            model_calls += 1
             history = await self._history_for(run)
             trigger_text = await self._trigger_text(run)
             request = self._context_builder.build(
@@ -365,9 +372,8 @@ class CentralAgent:
                     },
                 }
             results = [result_entry]
-        run = await self._must_get_run(run["id"], user_id)
-        if not is_terminal(run["status"]):
-            await self._fail_run(run, "failed", "MAX_MODEL_ROUNDS_EXCEEDED", "run.failed")
+        # Every path in the loop returns a terminal or waiting result; this is
+        # unreachable, but keep a defensive return for type-checkers.
         return await self._must_get_run(run["id"], user_id)
 
     # -- confirmation / device resumes ------------------------------------------
@@ -750,4 +756,3 @@ def build_central_agent(*, repository, provider, registry: ToolRegistry,
         "policy": policy,
         "gateway": gateway,
     }
-
