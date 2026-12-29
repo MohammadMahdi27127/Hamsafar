@@ -25,6 +25,7 @@ object AppRoutes {
     const val HISTORY   = "history"
     const val SMS       = "sms"
     const val SEARCH    = "search"
+    const val VOICE     = "voice"
 }
 
 interface TopLevelNavigator {

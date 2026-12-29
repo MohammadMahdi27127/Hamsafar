@@ -2,6 +2,7 @@ package app.hamsafar.android
 import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.network.ChatCompletionProvider
 import app.hamsafar.android.feature.chat.ChatRepository
+import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
@@ -46,4 +47,7 @@ interface HamsafarAppContainer {
 
     /** Chat repository over the provider-neutral chat completion boundary. */
     val chatRepository: ChatRepository
+
+    /** Voice input adapter over the same Central Agent flow. */
+    val voiceConversationGateway: VoiceConversationGateway
 }

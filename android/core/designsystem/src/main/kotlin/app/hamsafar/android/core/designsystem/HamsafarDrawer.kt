@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sms
@@ -162,6 +163,7 @@ fun HamsafarDrawerSheet(
             DrawerItem(3, "sms",      Icons.Default.Sms,         "رصد پیامک",     GradSmsStart,    GradSmsEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "search",   Icons.Default.Search,      "جستجو و تحقیق", GradSmsStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(5, "voice",    Icons.Default.RecordVoiceOver, "همراه صوتی", GradPluginStart, GradMsgEnd,   currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(5, "gmail",    Icons.Default.Email,         "جیمیل",       GradMsgStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(6, "connected_accounts", Icons.Default.Link, "حساب‌های متصل", GradTasksStart, GradMsgEnd, currentRoute, onNavigate, waveTick, isOpen)
 

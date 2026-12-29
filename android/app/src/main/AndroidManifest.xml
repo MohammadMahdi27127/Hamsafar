@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Scanner media access (MediaStore discovery, requested on the
          first-run permissions page): granular media permissions on
@@ -97,6 +99,11 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <service
+            android:name="app.hamsafar.android.feature.voice.VoiceCompanionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- WorkManager: custom Configuration.Provider in
              HamsafarApplication supplies ScannerWorkerFactory with real

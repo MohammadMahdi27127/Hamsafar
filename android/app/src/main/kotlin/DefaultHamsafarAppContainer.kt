@@ -29,6 +29,8 @@ import app.hamsafar.android.core.security.SharedPreferencesDeviceIdentityStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
+import app.hamsafar.android.feature.voice.ChatRepositoryVoiceGateway
+import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
@@ -194,6 +196,9 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         } ?: UnavailableChatCompletionProvider
 
     override val chatRepository: ChatRepository = ChatRepository(chatCompletionProvider)
+
+    override val voiceConversationGateway: VoiceConversationGateway =
+        ChatRepositoryVoiceGateway(chatRepository)
 
     // Local-first conversation history over the same production database.
     val conversationRepository: ConversationRepository =

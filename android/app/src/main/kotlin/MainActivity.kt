@@ -131,6 +131,8 @@ import app.hamsafar.android.feature.search.SearchRepository
 import app.hamsafar.android.feature.search.SearchScreen
 import app.hamsafar.android.feature.sms.SmsDashboardScreen
 import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
+import app.hamsafar.android.feature.voice.VoiceCompanionController
+import app.hamsafar.android.feature.voice.VoiceCompanionScreen
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -723,6 +725,7 @@ private fun HamsafarAppHost(
                         onBack     = { navigator.goHome() },
                     )
                     AppRoutes.SEARCH   -> SearchRouteHost(container, navigator)
+                    AppRoutes.VOICE    -> VoiceCompanionRouteHost(container, navigator)
                     else               -> WorkspaceRouteHost(container, navigator)
                 }
             }
@@ -730,6 +733,34 @@ private fun HamsafarAppHost(
     }
 }
 
+@Composable
+private fun VoiceCompanionRouteHost(
+    container: DefaultHamsafarAppContainer,
+    navigator: StatefulTopLevelNavigator,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val controller = remember(container) {
+        VoiceCompanionController(
+            context = context,
+            scope = scope,
+            gateway = container.voiceConversationGateway,
+        )
+    }
+    val requestMic = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+    DisposableEffect(controller) {
+        onDispose { controller.destroy() }
+    }
+    VoiceCompanionScreen(
+        controller = controller,
+        onRequestMicrophonePermission = {
+            requestMic.launch(android.Manifest.permission.RECORD_AUDIO)
+        },
+        onBack = { navigator.goHome() },
+    )
+}
 @Composable
 private fun SearchRouteHost(
     container: DefaultHamsafarAppContainer,
@@ -1296,4 +1327,3 @@ private fun PlannerTask.toTaskItem(): TaskItem {
         reminderTime = null,
     )
 }
-

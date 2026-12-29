@@ -101,6 +101,7 @@ dependencies {
     implementation(project(":feature:sms"))
     implementation(project(":feature:search"))
     implementation(project(":feature:auth"))
+    implementation(project(":feature:voice-companion"))
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.work.runtime.ktx)
