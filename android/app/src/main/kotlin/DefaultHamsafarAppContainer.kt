@@ -29,7 +29,6 @@ import app.hamsafar.android.core.security.SharedPreferencesDeviceIdentityStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.AttachmentRepository
 import app.hamsafar.android.feature.chat.ConversationRepository
-import app.hamsafar.android.feature.voice.ChatRepositoryVoiceGateway
 import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.planner.PlannerController
 import app.hamsafar.android.core.common.AppError

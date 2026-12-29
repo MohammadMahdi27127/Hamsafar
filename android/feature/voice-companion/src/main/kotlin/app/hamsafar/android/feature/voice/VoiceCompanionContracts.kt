@@ -1,5 +1,23 @@
 package app.hamsafar.android.feature.voice
 
+import android.app.KeyguardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+
 /** Authoritative lifecycle states for one Voice Companion instance. */
 enum class VoiceCompanionPhase {
     DISABLED, ELIGIBILITY_CHECK, ARMED, WAKE_CANDIDATE, SPEAKER_VERIFY,
@@ -16,48 +34,131 @@ data class VoiceCompanionState(
     val error: String? = null,
     val sessionId: Long = 0L,
     val confirmationPrompt: String? = null,
+    val audioLevel: Float = 0f,
     val presenceMessage: String = "تشخیص بیدارباش و احراز هویت صوتی محلی هنوز در دسترس نیست.",
 )
 
-/** Pure, deterministic state machine; Android callbacks must be fenced through its generation. */
+/**
+ * The only owner of Voice Companion lifecycle state and generation fencing.
+ * Callers may not mutate the published state directly; every mutation is
+ * performed by a command or a generation-checked transition below.
+ */
 class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionState()) {
-    var state: VoiceCompanionState = initial
-        private set
+    private val _state = MutableStateFlow(initial)
+    val state: StateFlow<VoiceCompanionState> = _state.asStateFlow()
+
     private var generationValue: Long = initial.sessionId
     val generation: Long get() = generationValue
 
-    fun transition(to: VoiceCompanionPhase): Boolean {
-        if (to !in (LEGAL_TRANSITIONS[state.phase] ?: emptySet())) return false
-        state = state.copy(phase = to)
+    fun transition(to: VoiceCompanionPhase): Boolean = transition(to) { it }
+
+    fun transition(to: VoiceCompanionPhase, reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
+        if (to !in (LEGAL_TRANSITIONS[_state.value.phase] ?: emptySet())) return false
+        publish(reducer(_state.value).copy(phase = to))
         return true
     }
 
-    fun beginSession(): Long {
+    fun update(reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
+        if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
+        publish(reducer(_state.value))
+        return true
+    }
+
+    fun beginEnable(): Boolean = transition(VoiceCompanionPhase.ELIGIBILITY_CHECK) { it.copy(enabled = true, error = null) }
+
+    fun enableSucceeded(presenceMessage: String): Boolean =
+        transition(VoiceCompanionPhase.STANDBY) { it.copy(enabled = true, error = null, presenceMessage = presenceMessage) }
+
+    fun enableFailed(message: String, keepEnabled: Boolean): Boolean {
+        if (_state.value.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK) return false
+        publish(_state.value.copy(enabled = keepEnabled, phase = VoiceCompanionPhase.ERROR, error = message))
+        return true
+    }
+
+    /** Starts a new session and invalidates every callback from prior sessions. */
+    fun beginSession(): Long? {
+        if (_state.value.phase !in setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR) || !_state.value.enabled) return null
         generationValue += 1
-        state = state.copy(sessionId = generationValue)
+        if (!transition(VoiceCompanionPhase.SESSION_STARTING) { it.copy(sessionId = generationValue, error = null, confirmationPrompt = null) }) {
+            return null
+        }
         return generationValue
     }
 
-    fun accepts(callbackGeneration: Long): Boolean = callbackGeneration == generationValue
+    fun accepts(callbackGeneration: Long): Boolean =
+        callbackGeneration == generationValue && _state.value.phase != VoiceCompanionPhase.CLOSED
 
-    fun cancel(): Boolean {
+    fun transitionForGeneration(callbackGeneration: Long, to: VoiceCompanionPhase, reducer: (VoiceCompanionState) -> VoiceCompanionState = { it }): Boolean {
+        if (!accepts(callbackGeneration)) return false
+        return transition(to, reducer)
+    }
+
+    fun updateForGeneration(callbackGeneration: Long, reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
+        if (!accepts(callbackGeneration)) return false
+        return update(reducer)
+    }
+
+    /** Cancels the active session and invalidates all pending asynchronous work. */
+    fun cancel(targetPhase: VoiceCompanionPhase = if (_state.value.enabled) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.DISABLED, clearError: Boolean = true): Boolean {
+        if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
+        require(targetPhase == VoiceCompanionPhase.ARMED || targetPhase == VoiceCompanionPhase.ERROR || targetPhase == VoiceCompanionPhase.DISABLED || targetPhase == VoiceCompanionPhase.STANDBY)
         generationValue += 1
-        val target = if (state.enabled) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.DISABLED
-        state = state.copy(phase = target, sessionId = generationValue, confirmationPrompt = null)
+        publish(
+            _state.value.copy(
+                phase = targetPhase,
+                sessionId = generationValue,
+                transcript = "",
+                assistantText = "",
+                confirmationPrompt = null,
+                audioLevel = 0f,
+                error = if (clearError) null else _state.value.error,
+            ),
+        )
         return true
     }
 
-    fun terminate(): Boolean {
-        if (state.phase == VoiceCompanionPhase.CLOSED) return true
+    fun disable(): Boolean {
+        if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
         generationValue += 1
-        state = state.copy(phase = VoiceCompanionPhase.CLOSED, sessionId = generationValue)
+        publish(
+            _state.value.copy(
+                phase = VoiceCompanionPhase.DISABLED,
+                enabled = false,
+                sessionId = generationValue,
+                transcript = "",
+                assistantText = "",
+                confirmationPrompt = null,
+                audioLevel = 0f,
+                error = null,
+            ),
+        )
         return true
+    }
+
+    fun fail(message: String, callbackGeneration: Long? = null): Boolean {
+        if (callbackGeneration != null && !accepts(callbackGeneration)) return false
+        if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
+        publish(_state.value.copy(phase = VoiceCompanionPhase.ERROR, error = message))
+        return true
+    }
+
+    /** Idempotent terminal shutdown. CLOSED has no outgoing transitions. */
+    fun terminate(): Boolean {
+        if (_state.value.phase == VoiceCompanionPhase.CLOSED) return true
+        generationValue += 1
+        publish(_state.value.copy(phase = VoiceCompanionPhase.CLOSED, enabled = false, sessionId = generationValue))
+        return true
+    }
+
+    private fun publish(next: VoiceCompanionState) {
+        check(next.sessionId <= generationValue) { "State session generation cannot exceed the machine generation." }
+        _state.value = next
     }
 
     companion object {
         private val LEGAL_TRANSITIONS = mapOf(
             VoiceCompanionPhase.DISABLED to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.CLOSED),
-            VoiceCompanionPhase.ELIGIBILITY_CHECK to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ELIGIBILITY_CHECK to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.ARMED to setOf(VoiceCompanionPhase.WAKE_CANDIDATE, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.WAKE_CANDIDATE to setOf(VoiceCompanionPhase.SPEAKER_VERIFY, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKER_VERIFY to setOf(VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
@@ -71,7 +172,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
             VoiceCompanionPhase.EXECUTING to setOf(VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.RECOVERING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
-            VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.ENDING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.DISABLED, VoiceCompanionPhase.CLOSED),
             VoiceCompanionPhase.CLOSED to emptySet(),
         )
@@ -110,6 +211,60 @@ interface VoiceConversationGateway {
     suspend fun resolveConfirmation(approve: Boolean): Boolean
 }
 
+interface VoiceSpeechRecognizer {
+    var onListening: () -> Unit
+    var onAudioLevel: (Float) -> Unit
+    var onPartialResult: (String) -> Unit
+    var onFinalResult: (String) -> Unit
+    var onError: (String) -> Unit
+    fun start(): Boolean
+    fun cancel()
+    fun release()
+}
+
+interface VoiceSpeechSynthesizer {
+    var onDone: () -> Unit
+    var onError: () -> Unit
+    fun speak(text: String): Boolean
+    fun stop()
+    fun release()
+}
+
+interface VoiceCompanionServiceController {
+    var onStopRequested: () -> Unit
+    var onServiceUnavailable: (String) -> Unit
+    var onFrameCancelRequested: () -> Unit
+    var onFrameDismissRequested: () -> Unit
+    suspend fun start(): Result<Unit>
+    fun showFrame(state: VoiceCompanionState): Result<Unit> = Result.success(Unit)
+    fun updateFrameState(state: VoiceCompanionState)
+    fun dismissFrame()
+    fun beginAudioCapture(): Result<Unit>
+    fun endAudioCapture()
+    fun stop()
+}
+
+interface VoiceCompanionEligibility {
+    fun hasMicrophonePermission(): Boolean
+    fun hasNotificationPermission(): Boolean
+    fun hasOverlayPermission(): Boolean
+    fun isDeviceUnlocked(): Boolean
+}
+
+class AndroidVoiceCompanionEligibility(private val context: Context) : VoiceCompanionEligibility {
+    override fun hasMicrophonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    override fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    override fun hasOverlayPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(context)
+
+    override fun isDeviceUnlocked(): Boolean = context.isDeviceUnlocked()
+}
+
 sealed interface VoiceConversationEvent {
     data class Delta(val text: String) : VoiceConversationEvent
     data object Completed : VoiceConversationEvent
@@ -130,13 +285,123 @@ class UnavailableSpeakerVerificationEngine : SpeakerVerificationEngine {
     override suspend fun verify(audio: ByteArray): SpeakerVerificationResult = SpeakerVerificationResult.ModelUnavailable
 }
 
-fun android.content.Context.isDeviceUnlocked(): Boolean =
-    (getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive == true &&
-        !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+fun Context.isDeviceUnlocked(): Boolean =
+    (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true &&
+        !getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
-fun android.content.Context.startVoiceCompanionService() {
-    val intent = android.content.Intent(this, VoiceCompanionService::class.java).setAction(VoiceCompanionService.ACTION_ENABLE)
-    if (android.os.Build.VERSION.SDK_INT >= 26) androidx.core.content.ContextCompat.startForegroundService(this, intent) else startService(intent)
+class AndroidVoiceCompanionServiceController(private val context: Context) : VoiceCompanionServiceController {
+    private val lock = Any()
+    private var connection: ServiceConnection? = null
+    private var connectedBinder: VoiceCompanionService.LocalBinder? = null
+    private var bound = false
+    private var stopping = false
+    private val startMutex = Mutex()
+
+    override var onStopRequested: () -> Unit = {}
+    override var onServiceUnavailable: (String) -> Unit = {}
+    override var onFrameCancelRequested: () -> Unit = {}
+    override var onFrameDismissRequested: () -> Unit = {}
+
+    override suspend fun start(): Result<Unit> = startMutex.withLock {
+        synchronized(lock) {
+            if (connectedBinder?.isForegroundStarted == true) return@withLock Result.success(Unit)
+        }
+
+        val connected = CompletableDeferred<VoiceCompanionService.LocalBinder>()
+        val serviceIntent = Intent(context, VoiceCompanionService::class.java).setAction(VoiceCompanionService.ACTION_ENABLE)
+        val newConnection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val binder = service as? VoiceCompanionService.LocalBinder
+                if (binder == null) {
+                    connected.completeExceptionally(IllegalStateException("Voice Companion service binding was invalid."))
+                    return
+                }
+                synchronized(lock) {
+                    connectedBinder = binder
+                    stopping = false
+                }
+                binder.setCallbacks(
+                    onStop = { onStopRequested() },
+                    onInterruption = { onServiceUnavailable("Voice Companion audio was interrupted.") },
+                    onFrameCancel = { onFrameCancelRequested() },
+                    onFrameDismiss = { onFrameDismissRequested() },
+                )
+                connected.complete(binder)
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                synchronized(lock) { connectedBinder = null }
+                if (!stopping) onServiceUnavailable("Voice Companion service stopped unexpectedly.")
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                synchronized(lock) { connectedBinder = null }
+                if (!stopping) onServiceUnavailable("Voice Companion service binding was lost.")
+            }
+        }
+
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                ContextCompat.startForegroundService(context, serviceIntent)
+            } else {
+                context.startService(serviceIntent)
+            }
+            val didBind = context.bindService(serviceIntent, newConnection, Context.BIND_AUTO_CREATE)
+            if (!didBind) return@withLock Result.failure(IllegalStateException("Android refused to bind Voice Companion service."))
+            synchronized(lock) {
+                connection = newConnection
+                bound = true
+            }
+            val binder = withTimeoutOrNull(5_000) { connected.await() }
+                ?: throw IllegalStateException("Voice Companion service did not confirm startup in time.")
+            binder.startupFailure?.let { throw IllegalStateException(it) }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            stop()
+            throw cancelled
+        } catch (failure: Exception) {
+            stop()
+            Result.failure(failure)
+        }
+    }
+
+    override fun showFrame(state: VoiceCompanionState): Result<Unit> = runCatching {
+        val binder = synchronized(lock) { connectedBinder } ?: error("Voice Companion service is not connected.")
+        if (!binder.showFrame(state)) error("Android denied the floating frame.")
+    }
+
+    override fun updateFrameState(state: VoiceCompanionState) {
+        synchronized(lock) { connectedBinder }?.updateFrameState(state)
+    }
+
+    override fun dismissFrame() {
+        synchronized(lock) { connectedBinder }?.dismissFrame()
+    }
+
+    override fun beginAudioCapture(): Result<Unit> = runCatching {
+        val binder = synchronized(lock) { connectedBinder }
+            ?: throw IllegalStateException("Voice Companion service is not connected.")
+        if (!binder.beginAudioCapture()) throw IllegalStateException("Android audio focus is unavailable.")
+    }
+
+    override fun endAudioCapture() {
+        synchronized(lock) { connectedBinder }?.endAudioCapture()
+    }
+
+    override fun stop() {
+        val previousConnection: ServiceConnection?
+        val wasBound: Boolean
+        synchronized(lock) {
+            stopping = true
+            previousConnection = connection
+            wasBound = bound
+            connection = null
+            bound = false
+            connectedBinder = null
+        }
+        if (wasBound && previousConnection != null) runCatching { context.unbindService(previousConnection) }
+        context.stopService(Intent(context, VoiceCompanionService::class.java))
+    }
 }
-
-fun android.content.Context.stopVoiceCompanionService() = startService(android.content.Intent(this, VoiceCompanionService::class.java).setAction(VoiceCompanionService.ACTION_DISABLE))
+suspend fun Context.startVoiceCompanionService() = AndroidVoiceCompanionServiceController(this).start()
+fun Context.stopVoiceCompanionService() = AndroidVoiceCompanionServiceController(this).stop()

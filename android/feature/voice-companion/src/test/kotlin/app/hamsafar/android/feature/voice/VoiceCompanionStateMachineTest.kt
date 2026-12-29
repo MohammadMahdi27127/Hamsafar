@@ -16,19 +16,51 @@ class VoiceCompanionStateMachineTest {
         assertTrue(machine.transition(VoiceCompanionPhase.SPEAKING))
         assertTrue(machine.transition(VoiceCompanionPhase.STANDBY))
     }
+    @Test fun everyApprovedLifecycleEdgeIsAcceptedAndEveryOtherEdgeIsRejected() {
+        val expected = mapOf(
+            VoiceCompanionPhase.DISABLED to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.CLOSED),
+            VoiceCompanionPhase.ELIGIBILITY_CHECK to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ARMED to setOf(VoiceCompanionPhase.WAKE_CANDIDATE, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.WAKE_CANDIDATE to setOf(VoiceCompanionPhase.SPEAKER_VERIFY, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.SPEAKER_VERIFY to setOf(VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.SESSION_STARTING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
+            VoiceCompanionPhase.STANDBY to setOf(VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.LISTENING to setOf(VoiceCompanionPhase.TRANSCRIBING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.TRANSCRIBING to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.AGENT_PROCESSING to setOf(VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.WAITING_PERMISSION to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.WAITING_CONFIRMATION to setOf(VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.EXECUTING to setOf(VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.SPEAKING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.RECOVERING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
+            VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ENDING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.DISABLED, VoiceCompanionPhase.CLOSED),
+            VoiceCompanionPhase.CLOSED to emptySet(),
+        )
+
+        for (from in VoiceCompanionPhase.entries) {
+            for (to in VoiceCompanionPhase.entries) {
+                val machine = VoiceCompanionStateMachine(VoiceCompanionState(phase = from))
+                assertEquals("$from -> $to", to in expected.getValue(from), machine.transition(to))
+                if (to in expected.getValue(from)) assertEquals(to, machine.state.value.phase)
+                else assertEquals(from, machine.state.value.phase)
+            }
+        }
+    }
+
     @Test fun generationRejectsStaleCallbacksAndCancelIsIdempotent() {
         val machine = VoiceCompanionStateMachine(VoiceCompanionState(enabled = true, phase = VoiceCompanionPhase.ARMED))
-        val first = machine.beginSession()
+        val first = requireNotNull(machine.beginSession())
         assertTrue(machine.accepts(first))
         machine.cancel()
         assertFalse(machine.accepts(first))
         assertTrue(machine.cancel())
-        assertEquals(VoiceCompanionPhase.ARMED, machine.state.phase)
+        assertEquals(VoiceCompanionPhase.ARMED, machine.state.value.phase)
     }
     @Test fun terminationIsIdempotentAndClosesFutureTransitions() {
         val machine = VoiceCompanionStateMachine()
         assertTrue(machine.terminate()); assertTrue(machine.terminate())
-        assertEquals(VoiceCompanionPhase.CLOSED, machine.state.phase)
+        assertEquals(VoiceCompanionPhase.CLOSED, machine.state.value.phase)
         assertFalse(machine.transition(VoiceCompanionPhase.DISABLED))
     }
     @Test fun recoveryAndConfirmationPathsAreExplicit() {

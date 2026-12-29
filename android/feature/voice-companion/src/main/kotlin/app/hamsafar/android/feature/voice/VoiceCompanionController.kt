@@ -1,199 +1,254 @@
 package app.hamsafar.android.feature.voice
 
-import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
-import android.os.PowerManager
 import androidx.core.content.ContextCompat
-import app.hamsafar.android.feature.chat.PersianTextToSpeech
-import app.hamsafar.android.feature.chat.SpeechRecognitionController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Coordinates one voice session and delegates language understanding to the
- * existing Central Agent gateway. Session ids fence stale callbacks from a
- * previous recognizer or response.
- */
+/** Coordinates one voice session through the single authoritative state machine. */
 class VoiceCompanionController(
     context: Context,
     private val scope: CoroutineScope,
     private val gateway: VoiceConversationGateway,
     private val wakeWordEngine: WakeWordEngine = UnavailableWakeWordEngine(),
     private val speakerVerificationEngine: SpeakerVerificationEngine = UnavailableSpeakerVerificationEngine(),
+    private val recognizer: VoiceSpeechRecognizer,
+    private val speech: VoiceSpeechSynthesizer,
+    private val service: VoiceCompanionServiceController = AndroidVoiceCompanionServiceController(context.applicationContext),
+    private val eligibility: VoiceCompanionEligibility = AndroidVoiceCompanionEligibility(context.applicationContext),
+    private val machine: VoiceCompanionStateMachine = VoiceCompanionStateMachine(),
 ) {
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val generation = AtomicLong(0L)
-    private val _state = MutableStateFlow(initialState())
-    val state: StateFlow<VoiceCompanionState> = _state.asStateFlow()
-
-    private val recognizer = SpeechRecognitionController(appContext)
-    private val speech = PersianTextToSpeech(appContext)
     private var responseJob: Job? = null
+    private val frameStateJob: Job = scope.launch { machine.state.collect(service::updateFrameState) }
+    val state: StateFlow<VoiceCompanionState> = machine.state
 
     init {
-        recognizer.onPartialResult = { partial ->
-            if (_state.value.phase == VoiceCompanionPhase.LISTENING) {
-                _state.value = _state.value.copy(transcript = partial)
-            }
-        }
-        recognizer.onFinalResult = { final ->
-            appContext.stopVoiceCompanionService()
-            val id = _state.value.sessionId
-            _state.value = _state.value.copy(
-                phase = VoiceCompanionPhase.TRANSCRIBING,
-                transcript = final,
-            )
-            submit(final, id)
-        }
-        recognizer.onError = { error ->
-            appContext.stopVoiceCompanionService()
-            if (_state.value.phase != VoiceCompanionPhase.DISABLED) {
-                _state.value = _state.value.copy(
-                    phase = VoiceCompanionPhase.ERROR,
-                    error = error.message,
-                )
-            }
-        }
-        speech.onDone = {
-            if (_state.value.phase == VoiceCompanionPhase.SPEAKING) {
-                _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED, error = null)
-            }
-        }
-        speech.onError = {
-            _state.value = _state.value.copy(
-                phase = VoiceCompanionPhase.ERROR,
-                error = "پخش پاسخ صوتی روی دستگاه انجام نشد.",
-            )
-        }
+        speech.onDone = {}
+        speech.onError = {}
+        service.onStopRequested = ::disable
+        service.onServiceUnavailable = ::handleServiceFailure
+        service.onFrameCancelRequested = ::stop
+        service.onFrameDismissRequested = ::stop
     }
 
     fun enable() {
-        preferences.edit().putBoolean(KEY_ENABLED, true).commit()
-
-
-        _state.value = _state.value.copy(
-            enabled = true,
-            phase = VoiceCompanionPhase.ARMED,
-            error = null,
-            presenceMessage = presenceMessage(),
-        )
+        if (!machine.beginEnable()) return
+        when {
+            !eligibility.hasMicrophonePermission() -> failEnable("اجازهٔ میکروفون داده نشده است.")
+            !eligibility.hasNotificationPermission() -> failEnable("برای نمایش وضعیت صوتی، اجازهٔ اعلان لازم است.")
+            !eligibility.hasOverlayPermission() -> failEnable("برای نمایش فریم شناور، اجازهٔ نمایش روی برنامه‌ها را فعال کنید.")
+            !eligibility.isDeviceUnlocked() -> failEnable("Voice Companion فقط وقتی دستگاه باز است فعال می‌شود.")
+            else -> {
+                val enableGeneration = machine.generation
+                responseJob = scope.launch {
+                    val started = service.start()
+                    if (machine.generation != enableGeneration || state.value.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK) {
+                        service.stop()
+                        return@launch
+                    }
+                    if (started.isFailure) {
+                        failEnable(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.")
+                    } else {
+                        preferences.edit().putBoolean(KEY_ENABLED, true).commit()
+                        machine.enableSucceeded("Manual mode enabled; wake-word listening is unavailable.")
+                        registerLockReceiver()
+                    }
+                }
+            }
+        }
     }
 
     fun disable() {
-        val id = generation.incrementAndGet()
         responseJob?.cancel()
         responseJob = null
         recognizer.cancel()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        service.stop()
         preferences.edit().putBoolean(KEY_ENABLED, false).commit()
-        appContext.stopVoiceCompanionService()
-        _state.value = VoiceCompanionState(
-            phase = VoiceCompanionPhase.DISABLED,
-            enabled = false,
-            sessionId = id,
-            presenceMessage = presenceMessage(),
-        )
+        machine.disable()
     }
 
     fun destroy() {
         disable()
+        frameStateJob.cancel()
+        recognizer.release()
         speech.release()
+        machine.terminate()
     }
 
-    /** Manual, explicit turn entry point. Wake-word activation remains blocked until a real local model is supplied. */
-    fun startExplicitTurn() {
-        if (!_state.value.enabled) return
-        if (!isDeviceUnlocked()) {
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ERROR, error = "برای استفاده از Voice Companion ابتدا قفل دستگاه را باز کنید.")
+    /** Enables the feature and starts a manual turn after service startup has completed. */
+    fun activateManually() {
+        if (state.value.enabled) {
+            startExplicitTurn()
             return
         }
-        if (!hasMicrophonePermission()) {
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ERROR, error = "اجازه میکروفون لازم است.")
+        enable()
+        scope.launch {
+            val enabledState = state.first { it.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK }
+            if (enabledState.enabled && enabledState.phase == VoiceCompanionPhase.STANDBY) startExplicitTurn()
+        }
+    }
+
+    /** Manual activation is available while local wake/speaker models are blocked. */
+    fun startExplicitTurn() {
+        val current = state.value
+        if (!current.enabled || current.phase == VoiceCompanionPhase.CLOSED) return
+        val failure = when {
+            !eligibility.isDeviceUnlocked() -> "برای شروع گفت‌وگو، ابتدا قفل دستگاه را باز کنید."
+            !eligibility.hasMicrophonePermission() -> "اجازهٔ میکروفون داده نشده است."
+            !eligibility.hasNotificationPermission() -> "برای نمایش وضعیت صوتی، اجازهٔ اعلان لازم است."
+            !eligibility.hasOverlayPermission() -> "برای نمایش فریم شناور، اجازهٔ نمایش روی برنامه‌ها را فعال کنید."
+            else -> null
+        }
+        if (failure != null) {
+            machine.fail(failure)
             return
         }
         responseJob?.cancel()
         speech.stop()
-        val id = generation.incrementAndGet()
-        _state.value = _state.value.copy(
-            phase = VoiceCompanionPhase.LISTENING,
-            transcript = "",
-            assistantText = "",
-            error = null,
-            sessionId = id,
-            presenceMessage = presenceMessage(),
-        )
-        appContext.startVoiceCompanionService()
-        registerLockReceiver()
-        recognizer.start()
+        val id = machine.beginSession() ?: return
+        responseJob = scope.launch {
+            val started = service.start()
+            if (!machine.accepts(id)) {
+                service.stop()
+                return@launch
+            }
+            if (started.isFailure) {
+                machine.fail(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.", id)
+                service.stop()
+                return@launch
+            }
+            val frame = service.showFrame(state.value)
+            if (frame.isFailure) {
+                machine.fail(frame.exceptionOrNull()?.message ?: "نمای شناور در دسترس نیست.", id)
+                service.stop()
+                return@launch
+            }
+            val audioFocus = service.beginAudioCapture()
+            if (audioFocus.isFailure) {
+                machine.fail("دسترسی صوتی از Android دریافت نشد.", id)
+                service.stop()
+                return@launch
+            }
+            registerLockReceiver()
+            configureRecognizerCallbacks(id)
+            if (!recognizer.start()) {
+                machine.fail("تشخیص گفتار روی این دستگاه شروع نشد.", id)
+                stopCaptureOnly()
+            }
+        }
+    }
+
+    /** Stops active capture promptly when Android permission or unlock eligibility changed. */
+    fun recheckEligibility() {
+        val current = state.value
+        if (!current.enabled || current.phase == VoiceCompanionPhase.CLOSED || current.phase == VoiceCompanionPhase.DISABLED) return
+        val failure = when {
+            !eligibility.hasMicrophonePermission() -> "اجازه میکروفون لغو شده است."
+            !eligibility.isDeviceUnlocked() -> "دستگاه قفل شده است."
+            else -> null
+        } ?: return
+
+        responseJob?.cancel()
+        responseJob = null
+        recognizer.cancel()
+        service.endAudioCapture()
+        service.stop()
+        speech.stop()
+        wakeWordEngine.stop()
+        unregisterLockReceiver()
+        service.stop()
+        machine.cancel(VoiceCompanionPhase.ERROR, clearError = false)
+        machine.fail(failure)
     }
 
     fun stop() {
-        generation.incrementAndGet()
-        recognizer.cancel()
-        speech.stop()
         responseJob?.cancel()
+        responseJob = null
+        recognizer.cancel()
+        service.endAudioCapture()
+        service.stop()
+        speech.stop()
+        wakeWordEngine.stop()
         unregisterLockReceiver()
-        appContext.stopVoiceCompanionService()
-        if (_state.value.enabled) _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED)
+        service.stop()
+        val target = when {
+            !state.value.enabled -> VoiceCompanionPhase.DISABLED
+            wakeWordEngine.isAvailable && speakerVerificationEngine.isAvailable -> VoiceCompanionPhase.ARMED
+            else -> VoiceCompanionPhase.ERROR
+        }
+        machine.cancel(targetPhase = target, clearError = target != VoiceCompanionPhase.ERROR)
     }
 
-    /**
-     * Approves the pending Agent confirmation surfaced by the gateway. The
-     * decision is applied on Android and the Agent is told; the exact action,
-     * target and payload stay bound to the backend invocation (input hash +
-     * one-time token), so a changed payload invalidates the old authorization.
-     */
     fun confirmPendingAction() {
-        val id = _state.value.sessionId
-        _state.value = _state.value.copy(phase = VoiceCompanionPhase.AGENT_PROCESSING, confirmationPrompt = null)
+        val id = state.value.sessionId
+        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING) { it.copy(confirmationPrompt = null) }) return
         responseJob = scope.launch {
             val resolved = gateway.resolveConfirmation(true)
-            if (id != _state.value.sessionId) return@launch
-            _state.value = _state.value.copy(
-                phase = VoiceCompanionPhase.ARMED,
-                error = if (resolved) null else "تأیید عملیات از سوی Central Agent پذیرفته نشد.",
-            )
+            if (!machine.accepts(id)) return@launch
+            if (resolved) machine.cancel(idlePhase(), clearError = true)
+            else machine.fail("تأیید عملیات از سوی Central Agent پذیرفته نشد.", id)
         }
     }
 
     fun rejectPendingAction() {
-        val id = _state.value.sessionId
-        _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED, confirmationPrompt = null)
+        val id = state.value.sessionId
+        if (!machine.accepts(id)) return
         responseJob = scope.launch {
             gateway.resolveConfirmation(false)
-            if (id != _state.value.sessionId) return@launch
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED)
+            if (!machine.accepts(id)) return@launch
+            machine.cancel(idlePhase(), clearError = true)
+        }
+    }
+
+    private fun configureRecognizerCallbacks(id: Long) {
+        recognizer.onListening = {
+            machine.transitionForGeneration(id, VoiceCompanionPhase.LISTENING) {
+                it.copy(transcript = "", assistantText = "", error = null, presenceMessage = presenceMessage())
+            }
+        }
+        recognizer.onAudioLevel = { level ->
+            machine.updateForGeneration(id) { it.copy(audioLevel = level.coerceIn(0f, 1f)) }
+        }
+        recognizer.onPartialResult = { partial ->
+            machine.updateForGeneration(id) { it.copy(transcript = partial) }
+        }
+        recognizer.onFinalResult = { final ->
+            service.endAudioCapture()
+            service.stop()
+            unregisterLockReceiver()
+            if (machine.transitionForGeneration(id, VoiceCompanionPhase.TRANSCRIBING) { it.copy(transcript = final) }) {
+                submit(final, id)
+            }
+        }
+        recognizer.onError = { message ->
+            service.endAudioCapture()
+            service.stop()
+            unregisterLockReceiver()
+            machine.fail(message, id)
         }
     }
 
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            // Lock/screen-off must stop wake-word listening and capture.
             if (intent?.action == Intent.ACTION_SCREEN_OFF) stop()
         }
     }
 
     private fun registerLockReceiver() {
         runCatching {
-            ContextCompat.registerReceiver(
-                appContext,
-                lockReceiver,
-                IntentFilter(Intent.ACTION_SCREEN_OFF),
-                ContextCompat.RECEIVER_NOT_EXPORTED,
-            )
+            ContextCompat.registerReceiver(appContext, lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         }
     }
 
@@ -202,59 +257,63 @@ class VoiceCompanionController(
     }
 
     private fun submit(text: String, id: Long) {
-        if (text.isBlank()) return
+        if (text.isBlank()) {
+            machine.fail("متن گفتار خالی بود.", id)
+            return
+        }
         responseJob?.cancel()
         responseJob = scope.launch {
-            if (id != _state.value.sessionId) return@launch
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.AGENT_PROCESSING, error = null)
+            if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING)) return@launch
             val result = StringBuilder()
             gateway.streamResponse(text).collect { event ->
-                if (id != _state.value.sessionId) return@collect
+                if (!machine.accepts(id)) return@collect
                 when (event) {
-                    is VoiceConversationEvent.Delta -> {
-                        result.append(event.text)
-                        _state.value = _state.value.copy(assistantText = result.toString())
-                    }
+                    is VoiceConversationEvent.Delta -> machine.updateForGeneration(id) { it.copy(assistantText = result.append(event.text).toString()) }
                     VoiceConversationEvent.Completed -> {
                         val answer = result.toString().trim()
                         if (answer.isBlank()) {
-                            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ERROR, error = "پاسخ خالی از Central Agent دریافت شد.")
-                        } else if (!speech.speak(answer)) {
-                            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ERROR, error = "گویش فارسی روی این دستگاه در دسترس نیست.")
+                            machine.fail("Empty response from Central Agent.", id)
                         } else {
-                            _state.value = _state.value.copy(phase = VoiceCompanionPhase.SPEAKING)
+                            speech.onDone = { machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) } }
+                            speech.onError = { machine.fail("Speech playback failed on this device.", id) }
+                            if (machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING)) {
+                                if (!speech.speak(answer)) machine.fail("Persian speech is unavailable on this device.", id)
+                            }
                         }
                     }
-                    is VoiceConversationEvent.ConfirmationRequired -> {
-                        _state.value = _state.value.copy(
-                            phase = VoiceCompanionPhase.WAITING_CONFIRMATION,
-                            confirmationPrompt = event.summary,
-                            error = null,
-                        )
-                    }
-                    is VoiceConversationEvent.Failed -> {
-                        _state.value = _state.value.copy(phase = VoiceCompanionPhase.ERROR, error = event.message)
-                    }
+                    is VoiceConversationEvent.ConfirmationRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) { it.copy(confirmationPrompt = event.summary, error = null) }
+                    is VoiceConversationEvent.Failed -> machine.fail(event.message, id)
                 }
             }
         }
     }
 
-    private fun hasMicrophonePermission(): Boolean =
-        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
-    private fun isDeviceUnlocked(): Boolean =
-        (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true &&
-            !appContext.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
-
-    private fun initialState(): VoiceCompanionState {
-        val enabled = preferences.getBoolean(KEY_ENABLED, false)
-        return VoiceCompanionState(
-            phase = if (enabled) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.DISABLED,
-            enabled = enabled,
-            presenceMessage = presenceMessage(),
-        )
+    private fun stopCaptureOnly() {
+        recognizer.cancel()
+        service.endAudioCapture()
+        unregisterLockReceiver()
+        service.stop()
     }
+
+    private fun handleServiceFailure(message: String) {
+        responseJob?.cancel()
+        responseJob = null
+        recognizer.cancel()
+        service.endAudioCapture()
+        service.stop()
+        speech.stop()
+        wakeWordEngine.stop()
+        unregisterLockReceiver()
+        machine.fail(message, state.value.sessionId)
+    }
+
+    private fun failEnable(message: String) {
+        preferences.edit().putBoolean(KEY_ENABLED, true).commit()
+        machine.enableFailed(message, keepEnabled = true)
+        machine.update { it.copy(presenceMessage = presenceMessage()) }
+    }
+
+    private fun idlePhase(): VoiceCompanionPhase = VoiceCompanionPhase.STANDBY
 
     private fun presenceMessage(): String = when {
         !wakeWordEngine.isAvailable -> wakeWordEngine.availabilityMessage

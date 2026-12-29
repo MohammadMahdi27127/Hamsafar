@@ -132,6 +132,7 @@ import app.hamsafar.android.feature.search.SearchScreen
 import app.hamsafar.android.feature.sms.SmsDashboardScreen
 import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
 import app.hamsafar.android.feature.voice.VoiceCompanionController
+import app.hamsafar.android.feature.voice.VoiceCompanionFloatingLauncher
 import app.hamsafar.android.feature.voice.VoiceCompanionScreen
 import java.time.Instant
 import java.time.ZoneId
@@ -560,6 +561,28 @@ private fun HamsafarAppHost(
 ) {
     val navigator   = remember { StatefulTopLevelNavigator() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val context = LocalContext.current
+    val voiceScope = rememberCoroutineScope()
+    val voiceController = remember(container) {
+        VoiceCompanionController(
+            context = context.applicationContext,
+            scope = voiceScope,
+            gateway = container.voiceConversationGateway,
+            recognizer = AndroidVoiceSpeechRecognizer(context.applicationContext),
+            speech = AndroidVoiceSpeechSynthesizer(context.applicationContext),
+        )
+    }
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(voiceController, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) voiceController.recheckEligibility() }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            voiceController.destroy()
+        }
+    }
+    val requestMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { voiceController.recheckEligibility() }
+    val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { voiceController.recheckEligibility() }
 
     // Cold-start & warm-start Google OAuth return handling: navigate straight
     // to Connected Accounts and verify the actual state against the backend.
@@ -725,41 +748,29 @@ private fun HamsafarAppHost(
                         onBack     = { navigator.goHome() },
                     )
                     AppRoutes.SEARCH   -> SearchRouteHost(container, navigator)
-                    AppRoutes.VOICE    -> VoiceCompanionRouteHost(container, navigator)
+                    AppRoutes.VOICE    -> VoiceCompanionRouteHost(voiceController, navigator, onRequestMic = { requestMic.launch(Manifest.permission.RECORD_AUDIO) })
                     else               -> WorkspaceRouteHost(container, navigator)
                 }
             }
+            VoiceCompanionFloatingLauncher(
+                controller = voiceController,
+                onRequestMicrophone = { requestMic.launch(Manifest.permission.RECORD_AUDIO) },
+                onRequestNotifications = { if (Build.VERSION.SDK_INT >= 33) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                onOpenOverlaySettings = {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:${context.packageName}")))
+                },
+            )
         }
     }
 }
 
 @Composable
 private fun VoiceCompanionRouteHost(
-    container: DefaultHamsafarAppContainer,
+    controller: VoiceCompanionController,
     navigator: StatefulTopLevelNavigator,
+    onRequestMic: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val controller = remember(container) {
-        VoiceCompanionController(
-            context = context,
-            scope = scope,
-            gateway = container.voiceConversationGateway,
-        )
-    }
-    val requestMic = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { }
-    DisposableEffect(controller) {
-        onDispose { controller.destroy() }
-    }
-    VoiceCompanionScreen(
-        controller = controller,
-        onRequestMicrophonePermission = {
-            requestMic.launch(android.Manifest.permission.RECORD_AUDIO)
-        },
-        onBack = { navigator.goHome() },
-    )
+    VoiceCompanionScreen(controller = controller, onRequestMicrophonePermission = onRequestMic, onBack = { navigator.goHome() })
 }
 @Composable
 private fun SearchRouteHost(

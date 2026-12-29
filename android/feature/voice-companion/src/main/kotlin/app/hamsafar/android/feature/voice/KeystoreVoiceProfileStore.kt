@@ -25,17 +25,23 @@ class KeystoreVoiceProfileStore(
     )
 
     override suspend fun loadEncryptedProfile(): ByteArray? = withContext(Dispatchers.IO) {
-        val encoded = prefs.getString(KEY_PROFILE, null) ?: return@withContext null
-        decrypt(encoded)
+        synchronized(PROFILE_LOCK) {
+            val encoded = prefs.getString(KEY_PROFILE, null) ?: return@synchronized null
+            decrypt(encoded)
+        }
     }
 
     override suspend fun saveEncryptedProfile(profile: ByteArray) = withContext(Dispatchers.IO) {
         require(profile.isNotEmpty()) { "voice profile must not be empty" }
-        check(prefs.edit().putString(KEY_PROFILE, encrypt(profile)).commit())
+        synchronized(PROFILE_LOCK) {
+            check(prefs.edit().putString(KEY_PROFILE, encrypt(profile)).commit())
+        }
     }
 
     override suspend fun clear() = withContext(Dispatchers.IO) {
-        check(prefs.edit().remove(KEY_PROFILE).commit())
+        synchronized(PROFILE_LOCK) {
+            check(prefs.edit().remove(KEY_PROFILE).commit())
+        }
     }
 
     private fun encrypt(value: ByteArray): String {
@@ -82,6 +88,7 @@ class KeystoreVoiceProfileStore(
     }
 
     private companion object {
+        val PROFILE_LOCK = Any()
         const val KEY_PROFILE = "encrypted_profile"
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

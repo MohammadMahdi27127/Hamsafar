@@ -1,0 +1,322 @@
+package app.hamsafar.android.feature.voice
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class VoiceCompanionControllerAndroidTest {
+    private lateinit var controller: VoiceCompanionController
+    private lateinit var recognizer: FakeRecognizer
+    private lateinit var speech: FakeSpeech
+    private lateinit var gateway: FakeGateway
+    private lateinit var machine: VoiceCompanionStateMachine
+    private lateinit var eligibility: AlwaysEligible
+    private lateinit var service: FakeService
+
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        recognizer = FakeRecognizer()
+        speech = FakeSpeech()
+        gateway = FakeGateway()
+        machine = VoiceCompanionStateMachine()
+        eligibility = AlwaysEligible()
+        service = FakeService()
+        controller = VoiceCompanionController(
+            context = context,
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            gateway = gateway,
+            wakeWordEngine = AvailableWakeEngine(),
+            speakerVerificationEngine = AvailableSpeakerEngine(),
+            recognizer = recognizer,
+            speech = speech,
+            service = service,
+            eligibility = eligibility,
+            machine = machine,
+        )
+    }
+
+    @After
+    fun tearDown() = controller.destroy()
+
+    @Test
+    fun controllerPublishesOnlyMachineState_andMultipleSessionsFenceCallbacks() = runBlocking {
+        controller.enable()
+        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+        assertTrue(controller.state.value.enabled)
+
+        controller.startExplicitTurn()
+        val firstSession = controller.state.value.sessionId
+        assertEquals(VoiceCompanionPhase.LISTENING, controller.state.value.phase)
+        recognizer.emitPartial("???? ???")
+        assertEquals("???? ???", controller.state.value.transcript)
+        recognizer.emitFinal("??????? ???")
+        assertEquals(VoiceCompanionPhase.AGENT_PROCESSING, controller.state.value.phase)
+        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
+        assertEquals("???? ???", controller.state.value.assistantText)
+
+        controller.stop()
+        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+        assertFalse(machine.accepts(firstSession))
+
+        controller.startExplicitTurn()
+        val secondSession = controller.state.value.sessionId
+        assertTrue(secondSession > firstSession)
+        gateway.emit(VoiceConversationEvent.Delta("?????"))
+        assertEquals("", controller.state.value.assistantText)
+    }
+
+    @Test
+    fun manualActivationWorksWhenWakeAndSpeakerModelsAreUnavailable() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manualService = FakeService()
+        val manualRecognizer = FakeRecognizer()
+        val manualController = VoiceCompanionController(
+            context = context,
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            gateway = FakeGateway(),
+            recognizer = manualRecognizer,
+            speech = FakeSpeech(),
+            service = manualService,
+            eligibility = AlwaysEligible(),
+        )
+
+        try {
+            manualController.activateManually()
+            assertEquals(VoiceCompanionPhase.LISTENING, manualController.state.value.phase)
+            assertTrue(manualService.active)
+            assertTrue(manualRecognizer.active)
+        } finally {
+            manualController.destroy()
+        }
+    }
+
+    @Test
+    fun cancellationDuringAgentProcessingInvalidatesPendingEvents() = runBlocking {
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("??????")
+        val session = controller.state.value.sessionId
+        controller.stop()
+        gateway.emit(VoiceConversationEvent.Delta("????? ????? ???? ???"))
+        assertFalse(machine.accepts(session))
+        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+        assertEquals("", controller.state.value.assistantText)
+    }
+
+    @Test
+    fun synchronousSpeechCompletionReturnsControllerToStandby() = runBlocking {
+        speech.completeSynchronously = true
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("???")
+        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
+        gateway.emit(VoiceConversationEvent.Completed)
+
+        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+        assertEquals("???? ???", controller.state.value.assistantText)
+    }
+
+    @Test
+    fun cancellationDuringSpeechInvalidatesCompletionCallback() = runBlocking {
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("???")
+        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
+        gateway.emit(VoiceConversationEvent.Completed)
+        assertEquals(VoiceCompanionPhase.SPEAKING, controller.state.value.phase)
+
+        val speakingSession = controller.state.value.sessionId
+        controller.stop()
+        speech.finish()
+
+        assertFalse(machine.accepts(speakingSession))
+        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+    }
+
+    @Test
+    fun revokingMicrophonePermissionStopsCaptureAndFailsClosed() {
+        controller.enable()
+        controller.startExplicitTurn()
+        assertEquals(VoiceCompanionPhase.LISTENING, controller.state.value.phase)
+
+        eligibility.microphonePermission = false
+        controller.recheckEligibility()
+
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(recognizer.active)
+        assertFalse(service.active)
+        assertEquals("اجازه میکروفون لغو شده است.", controller.state.value.error)
+    }
+
+    @Test
+    fun stoppingBeforeEnableKeepsControllerDisabled() {
+        controller.stop()
+        assertEquals(VoiceCompanionPhase.DISABLED, controller.state.value.phase)
+        assertFalse(controller.state.value.enabled)
+    }
+
+    @Test
+    fun disableAndDestroyAreIdempotentAndCannotRearmClosedMachine() {
+        controller.enable()
+        controller.disable()
+        controller.disable()
+        controller.destroy()
+        assertEquals(VoiceCompanionPhase.CLOSED, controller.state.value.phase)
+        assertFalse(controller.state.value.enabled)
+        controller.startExplicitTurn()
+        assertEquals(VoiceCompanionPhase.CLOSED, controller.state.value.phase)
+    }
+
+
+    @Test
+    fun permissionAndDeviceChecksFailBeforeServiceStartup() {
+        eligibility.microphonePermission = false
+        controller.enable()
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(service.active)
+
+        controller.disable()
+        eligibility.microphonePermission = true
+        eligibility.overlayPermission = false
+        controller.enable()
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(service.active)
+    }
+
+    @Test
+    fun serviceStartupAndAudioFocusFailuresNeverPublishListening() {
+        controller.enable()
+        service.startFailure = IllegalStateException("startup denied")
+        controller.startExplicitTurn()
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(recognizer.active)
+
+        service.startFailure = null
+        controller.enable()
+        service.captureFailure = IllegalStateException("focus denied")
+        controller.startExplicitTurn()
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(recognizer.active)
+        assertFalse(service.active)
+    }
+
+    @Test
+    fun actualAudioLevelFlowsThroughControllerAndCancellationClearsIt() {
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitLevel(0.82f)
+        assertEquals(0.82f, controller.state.value.audioLevel, 0.001f)
+        controller.stop()
+        assertEquals(0f, controller.state.value.audioLevel, 0f)
+        assertFalse(service.captureActive)
+    }
+
+    @Test
+    fun serviceStopActionAndInterruptionReachControllerCleanup() {
+        controller.enable()
+        controller.startExplicitTurn()
+        service.onServiceUnavailable("audio interrupted")
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+        assertFalse(recognizer.active)
+        assertFalse(service.captureActive)
+        assertFalse(service.active)
+    }
+
+    private class AlwaysEligible : VoiceCompanionEligibility {
+        var microphonePermission = true
+        var notificationPermission = true
+        var overlayPermission = true
+        var unlocked = true
+        override fun hasMicrophonePermission() = microphonePermission
+        override fun hasNotificationPermission() = notificationPermission
+        override fun hasOverlayPermission() = overlayPermission
+        override fun isDeviceUnlocked() = unlocked
+    }
+
+    private class AvailableWakeEngine : WakeWordEngine {
+        override val isAvailable = true
+        override val availabilityMessage = "available"
+        override suspend fun start(wakeName: String, onDetected: suspend (ByteArray) -> Unit) = Result.success(Unit)
+        override fun stop() = Unit
+    }
+
+    private class AvailableSpeakerEngine : SpeakerVerificationEngine {
+        override val isAvailable = true
+        override val availabilityMessage = "available"
+        override suspend fun verify(audio: ByteArray) = SpeakerVerificationResult.Verified
+    }
+
+    private class FakeRecognizer : VoiceSpeechRecognizer {
+        var active = false
+        override var onListening: () -> Unit = {}
+        override var onAudioLevel: (Float) -> Unit = {}
+        override var onPartialResult: (String) -> Unit = {}
+        override var onFinalResult: (String) -> Unit = {}
+        override var onError: (String) -> Unit = {}
+        override fun start(): Boolean { active = true; onListening(); return true }
+        override fun cancel() { active = false }
+        override fun release() = Unit
+        fun emitPartial(value: String) = onPartialResult(value)
+        fun emitLevel(value: Float) = onAudioLevel(value)
+        fun emitFinal(value: String) = onFinalResult(value)
+    }
+
+    private class FakeSpeech : VoiceSpeechSynthesizer {
+        override var onDone: () -> Unit = {}
+        override var onError: () -> Unit = {}
+        var completeSynchronously = false
+        override fun speak(text: String): Boolean {
+            if (completeSynchronously) onDone()
+            return true
+        }
+        fun finish() = onDone()
+        override fun stop() = Unit
+        override fun release() = Unit
+    }
+
+    private class FakeService : VoiceCompanionServiceController {
+        var active = false
+        var captureActive = false
+        var startFailure: Throwable? = null
+        var captureFailure: Throwable? = null
+        override var onStopRequested: () -> Unit = {}
+        override var onServiceUnavailable: (String) -> Unit = {}
+        override var onFrameCancelRequested: () -> Unit = {}
+        override var onFrameDismissRequested: () -> Unit = {}
+        override suspend fun start(): Result<Unit> {
+            startFailure?.let { return Result.failure(it) }
+            active = true
+            return Result.success(Unit)
+        }
+        override fun showFrame(state: VoiceCompanionState) = Result.success(Unit)
+        override fun updateFrameState(state: VoiceCompanionState) = Unit
+        override fun dismissFrame() = Unit
+        override fun beginAudioCapture(): Result<Unit> {
+            captureFailure?.let { return Result.failure(it) }
+            captureActive = true
+            return Result.success(Unit)
+        }
+        override fun endAudioCapture() { captureActive = false }
+        override fun stop() { active = false; captureActive = false }
+    }
+
+    private class FakeGateway : VoiceConversationGateway {
+        private val events = MutableSharedFlow<VoiceConversationEvent>(extraBufferCapacity = 16)
+        override fun streamResponse(transcript: String) = events
+        override suspend fun resolveConfirmation(approve: Boolean) = true
+        fun emit(event: VoiceConversationEvent) { events.tryEmit(event) }
+    }
+}

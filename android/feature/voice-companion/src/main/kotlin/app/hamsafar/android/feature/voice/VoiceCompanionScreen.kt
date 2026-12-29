@@ -50,6 +50,48 @@ fun VoiceCompanionScreen(controller: VoiceCompanionController, onRequestMicropho
     }
 }
 
+
+@Composable
+fun VoiceCompanionFloatingLauncher(
+    controller: VoiceCompanionController,
+    onRequestMicrophone: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val state by controller.state.collectAsState()
+    var explainOverlay by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize()) {
+        androidx.compose.material3.FloatingActionButton(
+            onClick = {
+                when {
+                    androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED -> onRequestMicrophone()
+                    android.os.Build.VERSION.SDK_INT >= 33 && androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED -> onRequestNotifications()
+                    android.os.Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(context) -> explainOverlay = true
+                    else -> {
+                        controller.activateManually()
+                    }
+                }
+            },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = 22.dp).size(58.dp),
+            containerColor = androidx.compose.ui.graphics.Color(0xFFFF725E),
+            contentColor = androidx.compose.ui.graphics.Color.White,
+        ) {
+            Icon(Icons.Default.Mic, contentDescription = "شروع گفت‌وگوی صوتی")
+        }
+        if (explainOverlay) {
+            AlertDialog(
+                onDismissRequest = { explainOverlay = false },
+                title = { Text("نمای شناور Voice Companion") },
+                text = { Text("برای نمایش فریم روی برنامه‌های دیگر، Android اجازهٔ نمایش روی برنامه‌ها را می‌خواهد. این دسترسی فقط برای فریم گفت‌وگوی صوتی استفاده می‌شود.") },
+                confirmButton = {
+                    TextButton(onClick = { explainOverlay = false; onOpenOverlaySettings() }) { Text("رفتن به تنظیمات") }
+                },
+                dismissButton = { TextButton(onClick = { explainOverlay = false }) { Text("فعلاً نه") } },
+            )
+        }
+    }
+}
 private fun phaseLabel(phase: VoiceCompanionPhase): String = when (phase) {
     VoiceCompanionPhase.DISABLED -> "خاموش"
     VoiceCompanionPhase.ELIGIBILITY_CHECK -> "بررسی شرایط"

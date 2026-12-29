@@ -35,6 +35,7 @@ internal enum class SttTarget { NONE, COMPOSER, VOICE }
 class SpeechRecognitionController(private val context: Context) {
 
     var onReadyForSpeech: () -> Unit = {}
+    var onAudioLevel: (Float) -> Unit = {}
     var onEndOfSpeech: () -> Unit = {}
     var onPartialResult: (String) -> Unit = {}
     var onFinalResult: (String) -> Unit = {}
@@ -122,7 +123,13 @@ class SpeechRecognitionController(private val context: Context) {
 
         override fun onBeginningOfSpeech() = Unit
 
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onRmsChanged(rmsdB: Float) {
+            if (active && rmsdB.isFinite()) {
+                // Android supplies the recognizer's live RMS estimate in dB.
+                // Normalize only for presentation; no audio samples are retained.
+                onAudioLevel(((rmsdB + 2f) / 14f).coerceIn(0f, 1f))
+            }
+        }
 
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 

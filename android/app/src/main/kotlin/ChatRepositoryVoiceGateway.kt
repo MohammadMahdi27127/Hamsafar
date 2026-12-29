@@ -1,8 +1,10 @@
-package app.hamsafar.android.feature.voice
+package app.hamsafar.android
 
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.feature.chat.ChatRepository
+import app.hamsafar.android.feature.voice.VoiceConversationEvent
+import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.chat.PendingConfirmation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
