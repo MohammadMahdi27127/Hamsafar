@@ -67,7 +67,7 @@ class VoiceCompanionController(
         }
         speech.onDone = {
             if (_state.value.phase == VoiceCompanionPhase.SPEAKING) {
-                _state.value = _state.value.copy(phase = VoiceCompanionPhase.READY, error = null)
+                _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED, error = null)
             }
         }
         speech.onError = {
@@ -80,11 +80,11 @@ class VoiceCompanionController(
 
     fun enable() {
         preferences.edit().putBoolean(KEY_ENABLED, true).commit()
-        appContext.startVoiceCompanionService()
-        registerLockReceiver()
+
+
         _state.value = _state.value.copy(
             enabled = true,
-            phase = VoiceCompanionPhase.READY,
+            phase = VoiceCompanionPhase.ARMED,
             error = null,
             presenceMessage = presenceMessage(),
         )
@@ -147,7 +147,7 @@ class VoiceCompanionController(
         responseJob?.cancel()
         unregisterLockReceiver()
         appContext.stopVoiceCompanionService()
-        if (_state.value.enabled) _state.value = _state.value.copy(phase = VoiceCompanionPhase.READY)
+        if (_state.value.enabled) _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED)
     }
 
     /**
@@ -158,12 +158,12 @@ class VoiceCompanionController(
      */
     fun confirmPendingAction() {
         val id = _state.value.sessionId
-        _state.value = _state.value.copy(phase = VoiceCompanionPhase.PROCESSING, confirmationPrompt = null)
+        _state.value = _state.value.copy(phase = VoiceCompanionPhase.AGENT_PROCESSING, confirmationPrompt = null)
         responseJob = scope.launch {
             val resolved = gateway.resolveConfirmation(true)
             if (id != _state.value.sessionId) return@launch
             _state.value = _state.value.copy(
-                phase = VoiceCompanionPhase.READY,
+                phase = VoiceCompanionPhase.ARMED,
                 error = if (resolved) null else "تأیید عملیات از سوی Central Agent پذیرفته نشد.",
             )
         }
@@ -171,11 +171,11 @@ class VoiceCompanionController(
 
     fun rejectPendingAction() {
         val id = _state.value.sessionId
-        _state.value = _state.value.copy(phase = VoiceCompanionPhase.READY, confirmationPrompt = null)
+        _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED, confirmationPrompt = null)
         responseJob = scope.launch {
             gateway.resolveConfirmation(false)
             if (id != _state.value.sessionId) return@launch
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.READY)
+            _state.value = _state.value.copy(phase = VoiceCompanionPhase.ARMED)
         }
     }
 
@@ -206,7 +206,7 @@ class VoiceCompanionController(
         responseJob?.cancel()
         responseJob = scope.launch {
             if (id != _state.value.sessionId) return@launch
-            _state.value = _state.value.copy(phase = VoiceCompanionPhase.PROCESSING, error = null)
+            _state.value = _state.value.copy(phase = VoiceCompanionPhase.AGENT_PROCESSING, error = null)
             val result = StringBuilder()
             gateway.streamResponse(text).collect { event ->
                 if (id != _state.value.sessionId) return@collect
@@ -227,7 +227,7 @@ class VoiceCompanionController(
                     }
                     is VoiceConversationEvent.ConfirmationRequired -> {
                         _state.value = _state.value.copy(
-                            phase = VoiceCompanionPhase.CONFIRMATION_REQUIRED,
+                            phase = VoiceCompanionPhase.WAITING_CONFIRMATION,
                             confirmationPrompt = event.summary,
                             error = null,
                         )
@@ -250,7 +250,7 @@ class VoiceCompanionController(
     private fun initialState(): VoiceCompanionState {
         val enabled = preferences.getBoolean(KEY_ENABLED, false)
         return VoiceCompanionState(
-            phase = if (enabled) VoiceCompanionPhase.READY else VoiceCompanionPhase.DISABLED,
+            phase = if (enabled) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.DISABLED,
             enabled = enabled,
             presenceMessage = presenceMessage(),
         )
@@ -267,8 +267,3 @@ class VoiceCompanionController(
         const val KEY_ENABLED = "enabled"
     }
 }
-
-
-
-
-

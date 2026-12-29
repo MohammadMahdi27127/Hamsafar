@@ -7,16 +7,16 @@ class SimpleVoiceCompanionTest {
 
     @Test
     fun testVoiceCompanionPhaseEnum() {
-        assertEquals(9, VoiceCompanionPhase.values().size)
+        assertEquals(18, VoiceCompanionPhase.values().size)
         
         assertTrue(VoiceCompanionPhase.DISABLED.name == "DISABLED")
-        assertTrue(VoiceCompanionPhase.READY.name == "READY")
+        assertTrue(VoiceCompanionPhase.ARMED.name == "ARMED")
         assertTrue(VoiceCompanionPhase.LISTENING.name == "LISTENING")
         assertTrue(VoiceCompanionPhase.TRANSCRIBING.name == "TRANSCRIBING")
-        assertTrue(VoiceCompanionPhase.PROCESSING.name == "PROCESSING")
+        assertTrue(VoiceCompanionPhase.AGENT_PROCESSING.name == "AGENT_PROCESSING")
         assertTrue(VoiceCompanionPhase.SPEAKING.name == "SPEAKING")
-        assertTrue(VoiceCompanionPhase.CONFIRMATION_REQUIRED.name == "CONFIRMATION_REQUIRED")
-        assertTrue(VoiceCompanionPhase.RECOVERY.name == "RECOVERY")
+        assertTrue(VoiceCompanionPhase.WAITING_CONFIRMATION.name == "WAITING_CONFIRMATION")
+        assertTrue(VoiceCompanionPhase.RECOVERING.name == "RECOVERING")
         assertTrue(VoiceCompanionPhase.ERROR.name == "ERROR")
     }
 
