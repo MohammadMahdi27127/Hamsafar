@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.flowOf
  * Hamsafar Central Agent API; Android never holds an AI provider key.
  */
 interface ChatCompletionProvider {
+    /** Latest server conversation id observed by this provider, when available. */
+    val lastConversationId: String? get() = null
+
     suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome
 
     fun stream(request: ChatCompletionRequest): Flow<ChatStreamEvent>

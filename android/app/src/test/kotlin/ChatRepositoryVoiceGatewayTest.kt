@@ -42,6 +42,24 @@ class ChatRepositoryVoiceGatewayTest {
         )
     }
 
+    @Test fun consecutiveTurnsReuseServerConversationId() = runBlocking {
+        val provider = RecordingProvider(
+            events = flowOf(ChatStreamEvent.WaitingForUser(
+                status = "awaiting_device",
+                invocationId = "invocation-1",
+                runId = "run-1",
+                conversationId = "conversation-server",
+            )),
+        )
+        val gateway = ChatRepositoryVoiceGateway(ChatRepository(provider))
+        gateway.streamResponse("turn one").toList()
+        gateway.streamResponse("turn two").toList()
+
+        assertEquals(2, provider.requests.size)
+        assertEquals(null, provider.requests[0].conversationId)
+        assertEquals("conversation-server", provider.requests[1].conversationId)
+    }
+
     @Test fun confirmationResolutionKeepsInvocationAndPayloadBinding() = runBlocking {
         val provider = RecordingProvider(
             events = flowOf(
@@ -188,6 +206,7 @@ class ChatRepositoryVoiceGatewayTest {
         private val recoveryResults: ArrayDeque<ChatRecoveryResult> = ArrayDeque(),
     ) : ResumableChatCompletionProvider, ConfirmationHandler {
         var request: ChatCompletionRequest? = null
+        val requests = mutableListOf<ChatCompletionRequest>()
         var confirmationCall: ConfirmationCall? = null
         var recoveryCalls: Int = 0
 
@@ -196,6 +215,7 @@ class ChatRepositoryVoiceGatewayTest {
 
         override fun stream(request: ChatCompletionRequest): Flow<ChatStreamEvent> {
             this.request = request
+            requests += request
             return events
         }
 

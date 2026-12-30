@@ -34,6 +34,9 @@ import kotlinx.coroutines.flow.flow
 class ChatRepository(
     private val provider: ChatCompletionProvider,
 ) {
+    @Volatile
+    var lastConversationId: String? = null
+        private set
 
     sealed interface Event {
         data class Delta(val text: String) : Event
@@ -119,6 +122,7 @@ class ChatRepository(
                 }
             }
         }
+        provider.lastConversationId?.let { lastConversationId = it }
     }
 
     /**

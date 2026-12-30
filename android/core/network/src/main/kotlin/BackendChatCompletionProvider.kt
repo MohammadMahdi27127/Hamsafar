@@ -1,4 +1,4 @@
-package app.hamsafar.android.core.network
+﻿package app.hamsafar.android.core.network
 
 import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
@@ -23,7 +23,7 @@ import org.json.JSONObject
  * response arrived (the ref's `runId` is null and the request is replayed).
  *
  * **Waiting-for-user states:** `awaiting_confirmation`, `awaiting_device`,
- * and `needs_user_input` are **not** terminal failures. The run is preserved
+ * and needs_user_input` are **not** terminal failures. The run is preserved
  * in [runStore] with the pending invocation/confirmation data so the UI can
  * render a confirmation card and the user can approve or reject via
  * [confirmInvocation] / [rejectInvocation].
@@ -40,6 +40,9 @@ class BackendChatCompletionProvider(
     private val maxTransientFailures: Int = 3,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
 ) : ResumableChatCompletionProvider, ConfirmationHandler {
+
+    @Volatile
+    override var lastConversationId: String? = null
 
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome {
         val userText = request.messages
@@ -317,6 +320,7 @@ class BackendChatCompletionProvider(
             .ifBlank { ref.conversationId }
             .takeIf { it.isNotBlank() }
             ?: return failure(ChatProviderError.MalformedResponse)
+        lastConversationId = conversationId
         val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
         // Persist the accepted run id before polling so process death can't lose it.
@@ -530,6 +534,7 @@ class BackendChatCompletionProvider(
      * `/pending-confirmation` endpoint (which rotates the token) so the
      * client can confirm/reject after process death.  For other wait states
      * (`awaiting_device`, `needs_user_input`) only the run snapshot is used
+eeds_user_input`) only the run snapshot is used
      * since there is no confirmation token to rotate.
      *
      * Fields actually returned by the backend: `invocation_id`,

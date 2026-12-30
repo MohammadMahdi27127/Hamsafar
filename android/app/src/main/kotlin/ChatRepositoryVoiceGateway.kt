@@ -31,6 +31,8 @@ class ChatRepositoryVoiceGateway(
 ) : VoiceConversationGateway {
 
     private var pending: PendingConfirmation? = null
+    /** Backend conversation identity is retained across spoken turns. */
+    private var conversationId: String? = null
     /** The exact operation whose decision was accepted and is now being reconciled. */
     private var resolvedPending: PendingConfirmation? = null
 
@@ -38,12 +40,13 @@ class ChatRepositoryVoiceGateway(
         pending = null
         resolvedPending = null
         val messages = listOf(ChatProviderMessage(ChatRole.USER, transcript))
-        repository.streamConversation(messages).collect { event ->
+        repository.streamConversation(messages, conversationId = conversationId).collect { event ->
             when (event) {
                 is ChatRepository.Event.Delta -> emit(VoiceConversationEvent.Delta(event.text))
                 ChatRepository.Event.Done -> emit(VoiceConversationEvent.Completed)
                 is ChatRepository.Event.Failed -> emit(VoiceConversationEvent.Failed(event.safeMessage))
                 is ChatRepository.Event.WaitingForUser -> {
+                    conversationId = event.confirmation.conversationId
                     pending = event.confirmation
                     val voicePending = event.confirmation.toVoicePendingConfirmation()
                     when (event.confirmation.kind) {
@@ -72,6 +75,7 @@ class ChatRepositoryVoiceGateway(
                 }
             }
         }
+        conversationId = repository.lastConversationId ?: conversationId
     }
 
     override suspend fun resolveConfirmation(approve: Boolean): Boolean {
