@@ -91,9 +91,15 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
     @Synchronized
     fun beginEnable(): Boolean = transition(VoiceCompanionPhase.ELIGIBILITY_CHECK) { it.copy(enabled = true, error = null) }
 
+    /**
+     * Completes enablement. [target] is ARMED when a local wake-word engine is
+     * listening for the configured phrase, and STANDBY for manual-only mode.
+     */
     @Synchronized
-    fun enableSucceeded(presenceMessage: String): Boolean =
-        transition(VoiceCompanionPhase.STANDBY) { it.copy(enabled = true, error = null, presenceMessage = presenceMessage) }
+    fun enableSucceeded(presenceMessage: String, target: VoiceCompanionPhase = VoiceCompanionPhase.STANDBY): Boolean {
+        require(target == VoiceCompanionPhase.ARMED || target == VoiceCompanionPhase.STANDBY)
+        return transition(target) { it.copy(enabled = true, error = null, presenceMessage = presenceMessage) }
+    }
 
     @Synchronized
     fun enableFailed(message: String, keepEnabled: Boolean): Boolean {
@@ -281,6 +287,9 @@ interface VoiceSpeechRecognizer {
 }
 
 interface VoiceSpeechSynthesizer {
+    var onStarted: () -> Unit
+        get() = {}
+        set(_) = Unit
     var onDone: () -> Unit
     var onError: () -> Unit
     fun speak(text: String): Boolean

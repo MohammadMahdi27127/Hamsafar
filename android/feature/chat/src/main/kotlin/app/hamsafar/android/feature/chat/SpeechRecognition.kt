@@ -1,21 +1,22 @@
 package app.hamsafar.android.feature.chat
 
+import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.os.Bundle
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-enum class SpeechRecognitionError(val message: String) {    PERMISSION("اجازه دسترسی به میکروفون داده نشد."),
+/** User-facing errors shared by chat, dictation and Voice Companion. */
+enum class SpeechRecognitionError(val message: String) {
+    PERMISSION("اجازهٔ دسترسی به میکروفون داده نشد."),
     NO_MATCH("چیزی شنیده نشد؛ دوباره تلاش کنید."),
     SPEECH_TIMEOUT("صدایی شنیده نشد. دوباره صحبت کنید."),
-    NETWORK("برای تشخیص گفتار اتصال شبکه لازم است."),
     BUSY("تشخیص گفتار مشغول است. کمی بعد دوباره تلاش کنید."),
-    SERVER("سرویس تشخیص گفتار پاسخ نداد."),
     AUDIO("میکروفون در دسترس نیست."),
-    LANGUAGE_NOT_SUPPORTED("تشخیص گفتار فارسی روی این دستگاه نصب نیست."),
-    UNAVAILABLE("تشخیص گفتار روی این دستگاه در دسترس نیست."),
+    LANGUAGE_NOT_SUPPORTED("مدل فارسی tyni ASR در دسترس نیست."),
+    UNAVAILABLE("موتور واقعی tyni ASR روی این نصب در دسترس نیست."),
     CANCELLED("شنیدن لغو شد."),
     UNKNOWN("تشخیص گفتار انجام نشد."),
 }
@@ -24,15 +25,19 @@ enum class SpeechRecognitionError(val message: String) {    PERMISSION("اجاز
 internal enum class SttTarget { NONE, COMPOSER, VOICE }
 
 /**
- * Thin lifecycle wrapper around Android [SpeechRecognizer].
- *
- * - One capture at a time; the recognizer is created per capture and
- *   destroyed on result/error/cancel (never left listening).
- * - Persian (`fa-IR`) is requested, but platform/service support is
- *   reported through errors instead of being assumed.
- * - Raw audio is never recorded or retained by the app.
+ * Shared Android speech entry point. It deliberately owns a TyniAsrEngine and
+ * does not fall back to Android SpeechRecognizer or a network provider.
  */
-class SpeechRecognitionController(private val context: Context) {
+class SpeechRecognitionController(
+    private val context: Context,
+    // Model extraction is deliberately deferred to TyniAsrEngine's worker.  The
+    // controller is created from Compose and must never perform a 40+ MiB gzip
+    // extraction on the main thread merely to render the chat screen.
+    private val engine: SpeechToTextEngine = TyniAsrEngine(context),
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val generation = AtomicLong(0L)
+    private val captureActive = AtomicBoolean(false)
 
     var onReadyForSpeech: () -> Unit = {}
     var onAudioLevel: (Float) -> Unit = {}
@@ -41,142 +46,80 @@ class SpeechRecognitionController(private val context: Context) {
     var onFinalResult: (String) -> Unit = {}
     var onError: (SpeechRecognitionError) -> Unit = {}
 
-    private var recognizer: SpeechRecognizer? = null
-    private var active = false
-
     val isAvailable: Boolean
-        get() = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        get() = engine.status is SpeechEngineStatus.Ready
 
-    fun start(localeTag: String = PERSIAN_LOCALE) {
-        if (active) {
+    fun start(localeTag: String = "fa-IR") {
+        if (!captureActive.compareAndSet(false, true)) {
             onError(SpeechRecognitionError.BUSY)
             return
         }
+        val run = generation.incrementAndGet()
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            captureActive.set(false)
+            dispatch(run) { onError(SpeechRecognitionError.PERMISSION) }
+            return
+        }
         if (!isAvailable) {
-            onError(SpeechRecognitionError.UNAVAILABLE)
+            captureActive.set(false)
+            dispatch(run) { onError(SpeechRecognitionError.UNAVAILABLE) }
             return
         }
-        val created = runCatching {
-            SpeechRecognizer.createSpeechRecognizer(context).also { recognizer = it }
-        }.getOrNull()
-        if (created == null) {
-            onError(SpeechRecognitionError.UNAVAILABLE)
-            return
-        }
-        active = true
-        created.setRecognitionListener(listener)
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        }
-        val started = runCatching { created.startListening(intent) }.isSuccess
+        val started = engine.start(
+            localeTag,
+            AsrRecognitionCallbacks(
+                onListening = { dispatch(run) { onReadyForSpeech() } },
+                onAudioLevel = { level -> dispatch(run) { onAudioLevel(level) } },
+                onPartial = { text ->
+                    dispatch(run) { onPartialResult(PersianTextNormalizer.normalize(text)) }
+                },
+                onFinal = { text ->
+                    val normalized = PersianTextNormalizer.normalize(text)
+                    if (generation.get() == run) captureActive.set(false)
+                    if (normalized.isBlank()) dispatch(run) { onError(SpeechRecognitionError.NO_MATCH) }
+                    else dispatch(run) { onFinalResult(normalized) }
+                },
+                onError = { message ->
+                    if (generation.get() == run) captureActive.set(false)
+                    dispatch(run) { onError(mapError(message)) }
+                },
+            ),
+        )
         if (!started) {
-            finish()
-            onError(SpeechRecognitionError.UNAVAILABLE)
+            captureActive.set(false)
+            dispatch(run) { onError(SpeechRecognitionError.UNAVAILABLE) }
         }
     }
 
-    /** Stops recording but still delivers a final result when available. */
     fun stop() {
-        recognizer?.let { runCatching { it.stopListening() } }
+        engine.stop()
+        val run = generation.get()
+        dispatch(run) { onEndOfSpeech() }
     }
 
-    /** Aborts immediately; no result callbacks after this. */
     fun cancel() {
-        if (!active) return
-        active = false
-        recognizer?.let {
-            runCatching { it.cancel() }
-            runCatching { it.destroy() }
-        }
-        recognizer = null
+        generation.incrementAndGet()
+        captureActive.set(false)
+        engine.cancel()
     }
 
-    fun release() = cancel()
-
-    private fun finish() {
-        active = false
-        recognizer?.let { runCatching { it.destroy() } }
-        recognizer = null
+    fun release() {
+        generation.incrementAndGet()
+        captureActive.set(false)
+        engine.release()
     }
 
-    private fun deliverFinal(text: String) {
-        if (!active) return
-        finish()
-        if (text.isNotBlank()) onFinalResult(text.trim()) else onError(SpeechRecognitionError.NO_MATCH)
+    private fun dispatch(run: Long, action: () -> Unit) {
+        mainHandler.post {
+            if (generation.get() == run) action()
+        }
     }
 
-    private fun deliverError(error: SpeechRecognitionError) {
-        if (!active) return
-        finish()
-        onError(error)
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            if (active) this@SpeechRecognitionController.onReadyForSpeech()
-        }
-
-        override fun onBeginningOfSpeech() = Unit
-
-        override fun onRmsChanged(rmsdB: Float) {
-            if (active && rmsdB.isFinite()) {
-                // Android supplies the recognizer's live RMS estimate in dB.
-                // Normalize only for presentation; no audio samples are retained.
-                onAudioLevel(((rmsdB + 2f) / 14f).coerceIn(0f, 1f))
-            }
-        }
-
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-        override fun onEndOfSpeech() {
-            if (active) this@SpeechRecognitionController.onEndOfSpeech()
-        }
-
-        override fun onError(error: Int) {
-            deliverError(
-                when (error) {
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> SpeechRecognitionError.PERMISSION
-                    SpeechRecognizer.ERROR_NO_MATCH -> SpeechRecognitionError.NO_MATCH
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> SpeechRecognitionError.SPEECH_TIMEOUT
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> SpeechRecognitionError.NETWORK
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> SpeechRecognitionError.BUSY
-                    SpeechRecognizer.ERROR_SERVER -> SpeechRecognitionError.SERVER
-                    SpeechRecognizer.ERROR_AUDIO -> SpeechRecognitionError.AUDIO
-                    SpeechRecognizer.ERROR_CLIENT -> SpeechRecognitionError.CANCELLED
-                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> SpeechRecognitionError.LANGUAGE_NOT_SUPPORTED
-                    else -> SpeechRecognitionError.UNKNOWN
-                }
-            )
-        }
-
-        override fun onResults(results: Bundle?) {
-            val text = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                .orEmpty()
-            deliverFinal(text)
-        }
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            if (active) {
-                partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let(onPartialResult)
-            }
-        }
-
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-    }
-
-    private companion object {
-        const val PERSIAN_LOCALE = "fa-IR"
+    private fun mapError(message: String): SpeechRecognitionError = when {
+        message.contains("اجازه", ignoreCase = true) || message.contains("permission", ignoreCase = true) -> SpeechRecognitionError.PERMISSION
+        message.contains("میکروفون", ignoreCase = true) -> SpeechRecognitionError.AUDIO
+        message.contains("مشغول", ignoreCase = true) -> SpeechRecognitionError.BUSY
+        message.contains("مدل", ignoreCase = true) || message.contains("native", ignoreCase = true) -> SpeechRecognitionError.UNAVAILABLE
+        else -> SpeechRecognitionError.UNKNOWN
     }
 }

@@ -1,0 +1,377 @@
+package app.hamsafar.android.feature.chat
+
+import android.Manifest
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.os.Process
+import android.os.Handler
+import android.os.Looper
+import java.io.BufferedInputStream
+import java.io.FileNotFoundException
+import java.io.InputStream
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.GZIPInputStream
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Provider-neutral status for the locally installed speech engine. */
+sealed interface SpeechEngineStatus {
+    data object Ready : SpeechEngineStatus
+    data class Unavailable(val reason: String) : SpeechEngineStatus
+}
+
+data class AsrRecognitionCallbacks(
+    val onListening: () -> Unit = {},
+    val onAudioLevel: (Float) -> Unit = {},
+    val onPartial: (String) -> Unit = {},
+    val onFinal: (String) -> Unit = {},
+    val onError: (String) -> Unit = {},
+)
+
+/** Shared speech-to-text contract used by chat, dictation and Voice Companion. */
+interface SpeechToTextEngine {
+    val status: SpeechEngineStatus
+    fun start(localeTag: String = "fa-IR", callbacks: AsrRecognitionCallbacks): Boolean
+    fun stop()
+    fun cancel()
+    fun release()
+}
+
+/** Persian normalization that preserves user wording while unifying keyboard variants. */
+object PersianTextNormalizer {
+    fun normalize(input: String): String = input
+        .replace('\u064A', '\u06CC') // Arabic Yeh -> Persian Yeh
+        .replace('\u0649', '\u06CC') // Alef Maksura -> Persian Yeh
+        .replace('\u0643', '\u06A9') // Arabic Kaf -> Persian Kaf
+        .replace('\u200C', '\u200C') // keep ZWNJ; it carries Persian meaning
+        .replace(Regex("[ \\t]+"), " ")
+        .trim()
+}
+
+/** Presentation level calculated from real PCM samples; silence remains exactly zero. */
+internal object SpeechAudioLevel {
+    fun from(samples: FloatArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sum = 0.0
+        samples.forEach { sample ->
+            val bounded = sample.coerceIn(-1f, 1f).toDouble()
+            sum += bounded * bounded
+        }
+        return (kotlin.math.sqrt(sum / samples.size).toFloat() * 4f).coerceIn(0f, 1f)
+    }
+}
+/** JNI boundary matching tinyasr's official C API. No fallback engine is used. */
+private object TyniNativeBridge {
+    private var loaded = false
+    private var loadError: String? = null
+
+    @Synchronized
+    fun ensureLoaded(): Boolean {
+        if (loaded) return true
+        if (loadError != null) return false
+        return try {
+            System.loadLibrary("tinyasr_jni")
+            loaded = true
+            true
+        } catch (t: Throwable) {
+            loadError = t.message ?: t.javaClass.simpleName
+            false
+        }
+    }
+
+    fun error(): String = loadError ?: "کتابخانهٔ native تینی ASR بارگذاری نشده است."
+
+    external fun createModel(asrPath: String, vadPath: String, threads: Int): Long
+    external fun freeModel(model: Long)
+    external fun createSession(model: Long, language: String): Long
+    external fun freeSession(session: Long)
+    external fun push(session: Long, samples: FloatArray): String?
+    external fun finish(session: Long): String?
+}
+
+/**
+ * Real tinyasr adapter. It captures 16 kHz mono PCM with AudioRecord and feeds
+ * the official tinyasr C API through JNI. If the native bridge is not packaged,
+ * the engine reports a truthful unavailable state and never falls back to
+ * Android SpeechRecognizer or a network recognizer.
+ */
+class TyniAsrEngine(
+    private val context: Context,
+    private val modelDirectory: File = File(context.filesDir, "tinyasr"),
+) : SpeechToTextEngine {
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "hamsafar-tyni-asr").apply { priority = Thread.NORM_PRIORITY }
+    }
+    private val running = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var task: Future<*>? = null
+    private var recorder: AudioRecord? = null
+    private var modelHandle = 0L
+    private var sessionHandle = 0L
+    private var callbacks = AsrRecognitionCallbacks()
+    private val finishRequested = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+    private val nativeLock = Any()
+
+    override val status: SpeechEngineStatus
+        get() {
+            val asr = File(modelDirectory, "fa.tzf")
+            val vad = File(modelDirectory, "silero_vad.onnx")
+            return when {
+                !TyniNativeBridge.ensureLoaded() -> SpeechEngineStatus.Unavailable(
+                    "موتور واقعی tyni ASR در این بیلد native نشده است: ${TyniNativeBridge.error()}"
+                )
+                (!asr.isFile || asr.length() == 0L) && !assetExists(context, "fa.tzf") -> SpeechEngineStatus.Unavailable("مدل فارسی tyni ASR نصب نشده است.")
+                (!vad.isFile || vad.length() == 0L) && !assetExists(context, "silero_vad.onnx") -> SpeechEngineStatus.Unavailable("مدل VAD مورد نیاز tyni ASR نصب نشده است.")
+                else -> SpeechEngineStatus.Ready
+            }
+        }
+
+    override fun start(localeTag: String, callbacks: AsrRecognitionCallbacks): Boolean {
+        if (localeTag.lowercase() !in setOf("fa-ir", "fa", "fa_ir")) {
+            callbacks.onError("موتور tyni فقط برای زبان فارسی پیکربندی شده است.")
+            return false
+        }
+        if (!running.compareAndSet(false, true)) {
+            callbacks.onError("تشخیص گفتار مشغول است.")
+            return false
+        }
+        this.callbacks = callbacks
+        finishRequested.set(false)
+        if (released.get()) {
+            running.set(false)
+            return false
+        }
+        task = worker.submit { captureAndRecognize() }
+        return true
+    }
+
+    override fun stop() {
+        if (!running.get()) return
+        finishRequested.set(true)
+        runCatching { recorder?.stop() }
+    }
+
+    override fun cancel() {
+        if (!running.getAndSet(false)) return
+        finishRequested.set(false)
+        runCatching { recorder?.stop() }
+        task?.cancel(true)
+        task = null
+    }
+
+    override fun release() {
+        if (!released.compareAndSet(false, true)) return
+        cancel()
+        synchronized(nativeLock) {
+            runCatching {
+                if (modelHandle != 0L && TyniNativeBridge.ensureLoaded()) TyniNativeBridge.freeModel(modelHandle)
+            }
+            modelHandle = 0L
+        }
+        worker.shutdownNow()
+    }
+
+    private fun captureAndRecognize() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        try {
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                callbacks.onError("اجازهٔ دسترسی به میکروفون داده نشد.")
+                return
+            }
+            if (!running.get() || released.get()) return
+            installModelsFromAssets(context, modelDirectory)
+            val currentStatus = status
+            if (currentStatus !is SpeechEngineStatus.Ready) {
+                callbacks.onError((currentStatus as SpeechEngineStatus.Unavailable).reason)
+                return
+            }
+            synchronized(nativeLock) {
+                if (running.get() && !released.get() && modelHandle == 0L) {
+                    modelHandle = TyniNativeBridge.createModel(
+                        File(modelDirectory, "fa.tzf").absolutePath,
+                        File(modelDirectory, "silero_vad.onnx").absolutePath,
+                        1,
+                    )
+                }
+            }
+            if (modelHandle == 0L) {
+                callbacks.onError("مدل فارسی tyni ASR بارگذاری نشد.")
+                return
+            }
+            synchronized(nativeLock) {
+                if (!running.get() || released.get()) return
+                sessionHandle = TyniNativeBridge.createSession(modelHandle, "fa")
+            }
+            if (sessionHandle == 0L) {
+                callbacks.onError("جلسهٔ tyni ASR ایجاد نشد.")
+                return
+            }
+            val minBuffer = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBuffer <= 0) {
+                callbacks.onError("میکروفون برای tyni ASR در دسترس نیست.")
+                return
+            }
+            val bufferSize = (minBuffer * 2).coerceAtLeast(SAMPLE_RATE / 5)
+            val audio = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+            recorder = audio
+            audio.startRecording()
+            if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                callbacks.onError("ضبط صدای محلی شروع نشد.")
+                return
+            }
+            callbacks.onListening()
+            val pcm = ShortArray(bufferSize / 2)
+            val floats = FloatArray(pcm.size)
+            while (running.get() && !Thread.currentThread().isInterrupted && !finishRequested.get()) {
+                val count = audio.read(pcm, 0, pcm.size)
+                if (count <= 0) continue
+                for (i in 0 until count) {
+                    val sample = pcm[i].toFloat() / Short.MAX_VALUE
+                    floats[i] = sample
+                }
+                callbacks.onAudioLevel(SpeechAudioLevel.from(floats.copyOf(count)))
+                val events = synchronized(nativeLock) {
+                    if (sessionHandle == 0L) null else TyniNativeBridge.push(sessionHandle, floats.copyOf(count))
+                }
+                deliverEvents(events, final = false)
+                if (finishRequested.get()) break
+            }
+            if (running.get()) {
+                val finalEvents = synchronized(nativeLock) {
+                    if (sessionHandle == 0L) null else TyniNativeBridge.finish(sessionHandle)
+                }
+                deliverEvents(finalEvents, final = true)
+                callbacks.onFinal(lastCommittedText)
+            }
+        } catch (t: Throwable) {
+            if (running.get() && !finishRequested.get()) {
+                callbacks.onError(
+                    if (t is SecurityException) "اجازهٔ دسترسی به میکروفون داده نشد."
+                    else "تشخیص گفتار فارسی انجام نشد.",
+                )
+            }
+        } finally {
+            runCatching { recorder?.stop() }
+            runCatching { recorder?.release() }
+            recorder = null
+            freeSession()
+            running.set(false)
+            finishRequested.set(false)
+        }
+    }
+
+    private var lastCommittedText: String = ""
+
+    private fun deliverEvents(json: String?, final: Boolean) {
+        if (json.isNullOrBlank()) return
+        runCatching {
+            val events = JSONArray(json)
+            for (index in 0 until events.length()) {
+                val event = events.optJSONObject(index) ?: continue
+                when (event.optString("type")) {
+                    "commit", "replace" -> {
+                        val text = wordsText(event.optJSONArray("words"))
+                        if (text.isNotBlank()) lastCommittedText = PersianTextNormalizer.normalize(text)
+                    }
+                    "partial" -> {
+                        val open = wordsText(event.optJSONArray("open"))
+                        val tail = wordsText(event.optJSONArray("tail"))
+                        val text = PersianTextNormalizer.normalize("$lastCommittedText $open $tail")
+                        if (text.isNotBlank()) callbacks.onPartial(text)
+                    }
+                }
+            }
+        }.onFailure {
+            if (final) callbacks.onError("پاسخ موتور tyni ASR قابل خواندن نبود.")
+        }
+    }
+
+    private fun wordsText(words: JSONArray?): String {
+        if (words == null) return ""
+        val result = StringBuilder()
+        for (i in 0 until words.length()) {
+            val item = words.optJSONObject(i)
+            val text = item?.optString("text").orEmpty()
+            if (text.isNotBlank()) {
+                if (result.isNotEmpty() && !text.first().isPunctuation()) result.append(' ')
+                result.append(text)
+            }
+        }
+        return result.toString()
+    }
+
+    private fun Char.isPunctuation(): Boolean = this in "،؛؟.!,:;)]}»"
+
+    private fun freeSession() {
+        synchronized(nativeLock) {
+            if (sessionHandle != 0L && TyniNativeBridge.ensureLoaded()) {
+                runCatching { TyniNativeBridge.freeSession(sessionHandle) }
+            }
+            sessionHandle = 0L
+        }
+        lastCommittedText = ""
+    }
+
+    companion object {
+        const val SAMPLE_RATE = 16_000
+
+        /**
+         * Android's asset merger transparently removes the .gz suffix for gzip
+         * assets. Accept both the source-tree name and the APK name, and detect
+         * gzip by its magic bytes so model installation works in either form.
+         */
+        private fun openModelAsset(context: Context, baseName: String): InputStream? =
+            listOf("$baseName.gz", baseName).firstNotNullOfOrNull { candidate ->
+                runCatching { context.assets.open(candidate) }.getOrNull()
+            }
+
+        private fun assetExists(context: Context, baseName: String): Boolean =
+            openModelAsset(context, baseName)?.use { true } ?: false
+
+        fun installModelsFromAssets(context: Context, directory: File = File(context.filesDir, "tinyasr")): File {
+            directory.mkdirs()
+            listOf("fa.tzf", "silero_vad.onnx").forEach { name ->
+                val target = File(directory, name)
+                if (!target.isFile || target.length() == 0L) {
+                    val source = openModelAsset(context, name)
+                        ?: throw FileNotFoundException("Missing speech model asset: $name")
+                    BufferedInputStream(source).use { buffered ->
+                        buffered.mark(2)
+                        val first = buffered.read()
+                        val second = buffered.read()
+                        buffered.reset()
+                        val input = if (first == 0x1f && second == 0x8b) {
+                            GZIPInputStream(buffered)
+                        } else {
+                            buffered
+                        }
+                        input.use { decoded ->
+                            FileOutputStream(target).use { output -> decoded.copyTo(output) }
+                        }
+                    }
+                }
+            }
+            return directory
+        }
+    }
+}

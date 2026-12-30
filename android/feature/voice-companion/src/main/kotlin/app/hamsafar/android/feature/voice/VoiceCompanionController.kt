@@ -43,6 +43,8 @@ class VoiceCompanionController(
             preferences.getString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, null).orEmpty(),
         ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE
     private var responseJob: Job? = null
+    private var wakeJob: Job? = null
+    private var frameOpen = false
     private var lockReceiverRegistered = false
     private val frameStateJob: Job = scope.launch { machine.state.collect(service::updateFrameState) }
     val state: StateFlow<VoiceCompanionState> = machine.state
@@ -79,8 +81,12 @@ class VoiceCompanionController(
                         failEnable(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.")
                     } else {
                         preferences.edit().putBoolean(KEY_ENABLED, true).commit()
-                        machine.enableSucceeded(presenceMessage())
+                        machine.enableSucceeded(
+                            presenceMessage(),
+                            target = if (wakeWordEngine.isAvailable) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.STANDBY,
+                        )
                         registerLockReceiver()
+                        startWakeListening()
                     }
                 }
             }
@@ -91,6 +97,8 @@ class VoiceCompanionController(
     fun disable() {
         responseJob?.cancel()
         responseJob = null
+        wakeJob?.cancel()
+        wakeJob = null
         recognizer.cancel()
         service.endAudioCapture()
         speech.stop()
@@ -126,7 +134,11 @@ class VoiceCompanionController(
         enable()
         scope.launch {
             val enabledState = state.first { it.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK }
-            if (enabledState.enabled && enabledState.phase == VoiceCompanionPhase.STANDBY) startExplicitTurn()
+            if (enabledState.enabled &&
+                enabledState.phase in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)
+            ) {
+                startExplicitTurn()
+            }
         }
     }
 
@@ -148,6 +160,70 @@ class VoiceCompanionController(
         // beginSession only succeeds from ARMED/STANDBY/ERROR, which also
         // prevents clobbering an active turn with a second activation.
         val id = machine.beginSession() ?: return
+        // Free the microphone from wake listening before capture starts.
+        wakeWordEngine.stop()
+        launchSession(id)
+    }
+
+    /**
+     * Local wake-word loop: active only while the companion is ARMED and no
+     * session is running. A detection hands the recent audio to speaker
+     * verification before any session opens.
+     */
+    private fun startWakeListening() {
+        if (!wakeWordEngine.isAvailable) return
+        if (state.value.phase != VoiceCompanionPhase.ARMED) return
+        wakeJob?.cancel()
+        val wakeGeneration = machine.generation
+        wakeJob = scope.launch {
+            val result = wakeWordEngine.start(configuredWakePhrase) { audio ->
+                handleWakeDetection(audio)
+            }
+            result.onFailure { failure ->
+                if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.ARMED) {
+                    machine.update {
+                        it.copy(presenceMessage = failure.message ?: "گوش دادن برای کلمهٔ بیدارباش متوقف شد.")
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleWakeDetection(audio: ByteArray) {
+        val id = machine.generation
+        if (state.value.phase != VoiceCompanionPhase.ARMED || !machine.accepts(id)) return
+        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.WAKE_CANDIDATE)) return
+        wakeWordEngine.stop()
+        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKER_VERIFY)) return
+        val decision = WakeFlowPolicy.decide(speakerVerificationEngine.verify(audio))
+        if (!machine.accepts(id)) return
+        when (decision) {
+            WakeDecision.PROCEED -> {
+                if (machine.transitionForGeneration(id, VoiceCompanionPhase.SESSION_STARTING)) launchSession(id)
+            }
+            WakeDecision.PROCEED_WITHOUT_VOICE_AUTH -> {
+                if (machine.transitionForGeneration(id, VoiceCompanionPhase.SESSION_STARTING) {
+                        it.copy(presenceMessage = "احراز هویت صوتی فعال نیست؛ پاسخ‌ها پس از بررسی متن اجرا می‌شوند.")
+                    }
+                ) {
+                    launchSession(id)
+                }
+            }
+            WakeDecision.REJECT_AND_REARM -> {
+                machine.transitionForGeneration(id, VoiceCompanionPhase.ARMED) {
+                    it.copy(presenceMessage = "صدای شنیده‌شده با کاربر ثبت‌شده مطابقت نداشت؛ دوباره بگویید.")
+                }
+                startWakeListening()
+            }
+        }
+    }
+
+    /**
+     * Shared tail of every session start: the state machine is already in
+     * SESSION_STARTING; the service, frame, audio focus and recognizer start
+     * in order and any failure fails the session without publishing LISTENING.
+     */
+    private fun launchSession(id: Long) {
         responseJob?.cancel()
         speech.stop()
         responseJob = scope.launch {
@@ -167,6 +243,7 @@ class VoiceCompanionController(
                 service.stop()
                 return@launch
             }
+            frameOpen = true
             val audioFocus = service.beginAudioCapture()
             if (audioFocus.isFailure) {
                 machine.fail("دسترسی صوتی از Android دریافت نشد.", id)
@@ -194,11 +271,14 @@ class VoiceCompanionController(
 
         responseJob?.cancel()
         responseJob = null
+        wakeJob?.cancel()
+        wakeJob = null
         recognizer.cancel()
         service.endAudioCapture()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        frameOpen = false
         service.dismissFrame()
         service.stop()
         machine.cancel(VoiceCompanionPhase.ERROR, clearError = false)
@@ -208,22 +288,34 @@ class VoiceCompanionController(
     /**
      * Cancel the current conversation turn but keep the service and the
      * floating frame alive: the user can start another turn with the frame's
-     * microphone button without a new service startup. When the feature is
-     * not enabled this behaves as a full stop.
+     * microphone button without a new service startup. When no frame is open
+     * and a local wake engine exists, listening for the wake word resumes.
+     * When the feature is not enabled this behaves as a full stop.
      */
     fun stop() {
         responseJob?.cancel()
         responseJob = null
+        wakeJob?.cancel()
+        wakeJob = null
         recognizer.cancel()
         service.endAudioCapture()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
         val enabled = state.value.enabled
-        machine.cancel(targetPhase = if (enabled) VoiceCompanionPhase.STANDBY else VoiceCompanionPhase.DISABLED)
+        val target = when {
+            !enabled -> VoiceCompanionPhase.DISABLED
+            frameOpen -> VoiceCompanionPhase.STANDBY
+            wakeWordEngine.isAvailable -> VoiceCompanionPhase.ARMED
+            else -> VoiceCompanionPhase.STANDBY
+        }
+        machine.cancel(targetPhase = target)
         if (!enabled) {
+            frameOpen = false
             service.dismissFrame()
             service.stop()
+        } else if (target == VoiceCompanionPhase.ARMED) {
+            startWakeListening()
         }
     }
 
@@ -400,11 +492,10 @@ class VoiceCompanionController(
 
     /** Reports SPEAKING only once TTS accepted playback and returns to STANDBY when it finishes. */
     private fun speakAnswer(answer: String, id: Long) {
+        speech.onStarted = { machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING) }
         speech.onDone = { machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) } }
         speech.onError = { machine.fail("پخش پاسخ صوتی روی این دستگاه انجام نشد.", id) }
-        if (machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING)) {
-            if (!speech.speak(answer)) machine.fail("تبدیل متن به گفتار فارسی روی این دستگاه در دسترس نیست.", id)
-        }
+        if (!speech.speak(answer)) machine.fail("تبدیل متن به گفتار فارسی روی این دستگاه در دسترس نیست.", id)
     }
 
     private fun stopCaptureOnly() {
@@ -415,11 +506,14 @@ class VoiceCompanionController(
     private fun handleServiceFailure(message: String) {
         responseJob?.cancel()
         responseJob = null
+        wakeJob?.cancel()
+        wakeJob = null
         recognizer.cancel()
         service.endAudioCapture()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        frameOpen = false
         service.dismissFrame()
         service.stop()
         machine.fail(message, state.value.sessionId)
@@ -432,9 +526,11 @@ class VoiceCompanionController(
     }
 
     private fun presenceMessage(): String = when {
-        !wakeWordEngine.isAvailable -> "\u06a9\u0644\u0645\u0647\u0654 \u00ab$configuredWakePhrase\u00bb \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\u0647 \u0627\u0633\u062a\u061b ${wakeWordEngine.availabilityMessage}"
-        !speakerVerificationEngine.isAvailable -> speakerVerificationEngine.availabilityMessage
-        else -> "آماده‌باش محلی فعال است؛ دستگاه باید باز بماند."
+        !wakeWordEngine.isAvailable ->
+            "\u06a9\u0644\u0645\u0647\u0654 \u00ab$configuredWakePhrase\u00bb \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\u0647 \u0627\u0633\u062a\u061b ${wakeWordEngine.availabilityMessage}"
+        !speakerVerificationEngine.isAvailable ->
+            "\u062f\u0631 \u062d\u0627\u0644 \u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0647 \u00ab$configuredWakePhrase\u00bb \u0647\u0633\u062a\u0645\u061b ${speakerVerificationEngine.availabilityMessage}"
+        else -> "\u062f\u0631 \u062d\u0627\u0644 \u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0647 \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u00ab$configuredWakePhrase\u00bb \u0647\u0633\u062a\u0645."
     }
 
     private companion object {

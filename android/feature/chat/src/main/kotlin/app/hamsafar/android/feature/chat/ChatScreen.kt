@@ -619,11 +619,12 @@ fun ChatScreen(
                 voiceReply = finished.text
                 voiceError = null
                 val available = speechSynthesizer.persianAvailable == true
-                voiceState = VoiceTurnLogic.afterAssistant(voiceState, available)
-                if (voiceState == VoiceModeState.SPEAKING &&
-                    !speechSynthesizer.speak(finished.text)
-                ) {
+                if (!available) {
                     voiceState = VoiceModeState.TTS_UNAVAILABLE
+                } else if (!speechSynthesizer.speak(finished.text)) {
+                    voiceState = VoiceModeState.TTS_UNAVAILABLE
+                } else {
+                    voiceState = VoiceModeState.WAITING_FOR_AI
                 }
             }
         }
@@ -951,7 +952,7 @@ fun ChatScreen(
             return
         }
         voiceState = if (speechSynthesizer.speak(voiceReply)) {
-            VoiceModeState.SPEAKING
+            VoiceModeState.WAITING_FOR_AI
         } else {
             VoiceModeState.TTS_UNAVAILABLE
         }
@@ -1021,13 +1022,18 @@ fun ChatScreen(
             }
         }
         speechSynthesizer.onReady = { available -> ttsPersianAvailable = available }
+        speechSynthesizer.onStarted = {
+            if (voiceOpen) voiceState = VoiceModeState.SPEAKING
+        }
         speechSynthesizer.onDone = {
             if (voiceOpen && voiceState == VoiceModeState.SPEAKING) {
                 voiceState = VoiceTurnLogic.afterSpeech(voiceState)
             }
         }
         speechSynthesizer.onError = {
-            if (voiceOpen && voiceState == VoiceModeState.SPEAKING) {
+            if (voiceOpen && (voiceState == VoiceModeState.SPEAKING ||
+                    voiceState == VoiceModeState.WAITING_FOR_AI)
+            ) {
                 voiceState = VoiceModeState.TTS_UNAVAILABLE
             }
         }

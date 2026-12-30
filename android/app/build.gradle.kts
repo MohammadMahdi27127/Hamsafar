@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -35,6 +35,11 @@ val backendResearchDeepEnabledProp: Boolean =
     localProp("hamsafarResearchDeepEnabled").toBooleanStrictOrNull() ?: false
 
 android {
+    sourceSets.getByName("main").assets.srcDir("../../.voice-assets/speech-models")
+    // Local Tyni JNI bridge built from the downloaded Apache-2.0 tinyasr source.
+    // The directory is intentionally ignored; release packaging must provide a
+    // reviewed native artifact through the normal asset/toolchain process.
+    sourceSets.getByName("main").jniLibs.srcDir("../../.voice-assets/tinyasr/jniLibs")
     namespace = "app.hamsafar.android"
     compileSdk = 35
 
@@ -86,6 +91,7 @@ android {
 }
 
 dependencies {
+    implementation(files("../../.voice-assets/sherpa-onnx-1.13.8.aar"))
     implementation(project(":core:common"))
     implementation(project(":core:model"))
     implementation(project(":core:network"))

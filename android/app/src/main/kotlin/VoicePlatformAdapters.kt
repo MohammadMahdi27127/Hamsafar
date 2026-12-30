@@ -46,6 +46,9 @@ class AndroidVoiceSpeechRecognizer(context: Context) : VoiceSpeechRecognizer {
 class AndroidVoiceSpeechSynthesizer(context: Context) : VoiceSpeechSynthesizer {
     private val delegate = PersianTextToSpeech(context)
 
+    override var onStarted: () -> Unit
+        get() = delegate.onStarted
+        set(value) { delegate.onStarted = value }
     override var onDone: () -> Unit
         get() = delegate.onDone
         set(value) { delegate.onDone = value }
