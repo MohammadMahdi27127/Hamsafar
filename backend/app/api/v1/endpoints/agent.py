@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.agent.run_state import is_terminal
 from app.agent.tool_registry import ToolResultEnvelope
 from app.api.v1.deps import get_agent_components
-from app.core.errors import AppError, NotFoundAppError, ValidationAppError
+from app.core.errors import AppError, ConflictAppError, ForbiddenError, NotFoundAppError, ValidationAppError
 from app.core.security import require_authenticated_identity
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agent", tags=["agent"])
@@ -77,9 +77,14 @@ class ConfirmBody(_Body):
 class DeviceResultBody(_Body):
     invocation_id: str
     status: str
+    claim_id: str | None = Field(default=None, min_length=1, max_length=64)
     output: dict | None = None
     error_code: str | None = None
     error_message: str | None = None
+
+
+class DeviceActionAckBody(_Body):
+    claim_id: str = Field(min_length=1, max_length=64)
 
 
 def _user_id(identity) -> str:
@@ -356,16 +361,82 @@ async def reject_invocation(invocation_id: str, body: ConfirmBody,
     return {"run_id": run["id"], "status": run["status"]}
 
 
+def _require_bound_device(identity, device_id: str) -> str:
+    bound = _device_id(identity)
+    if bound is None or bound != str(device_id):
+        raise ForbiddenError("Authenticated session is not bound to this device.")
+    return bound
+
+
+@router.get("/devices/{device_id}/actions")
+async def poll_device_actions(device_id: str,
+                              identity=Depends(require_authenticated_identity),
+                              components=Depends(get_agent_components)):
+    """Claim durable Android actions for the authenticated device.
+
+    This is authenticated long-polling's short-polling form: PostgreSQL is
+    authoritative, each item carries a renewable claim lease, and the action
+    remains tied to its original run/conversation/invocation.
+    """
+    _require_bound_device(identity, device_id)
+    user_id = _user_id(identity)
+    repository = components["repository"]
+    expired = await repository.expire_device_invocations(user_id=user_id, device_id=device_id)
+    for invocation in expired:
+        # Expiration is terminal for this run. Do not call normal device-result
+        # continuation after the invocation has already been failed.
+        await components["orchestrator"].fail_safely(
+            invocation["run_id"], user_id=user_id,
+            error_code="DEVICE_ACTION_EXPIRED")
+    actions = await repository.claim_device_invocations(
+        user_id=user_id, device_id=device_id, limit=20, lease_seconds=300)
+    items = []
+    for action in actions:
+        run = await repository.get_run(action["run_id"], user_id=user_id)
+        if run is None:
+            continue
+        items.append({
+            "invocation_id": action["id"],
+            "run_id": action["run_id"],
+            "conversation_id": run["conversation_id"],
+            "device_id": device_id,
+            "tool_name": action["tool_name"],
+            "tool_version": action["tool_version"],
+            "input_schema_version": action["input_schema_version"],
+            "input_hash": action["input_hash"],
+            "input_payload": action.get("input_payload") or {},
+            "risk_level": action["risk_level"],
+            "claim_id": action["delivery_claim_id"],
+            "claim_expires_at": _jsonable(action.get("delivery_claim_expires_at")),
+            "expires_at": _jsonable(action.get("device_action_expires_at")),
+        })
+    return {"items": items, "next_cursor": None}
+
+
+@router.post("/devices/{device_id}/actions/{invocation_id}/ack")
+async def acknowledge_device_action(device_id: str, invocation_id: str, body: DeviceActionAckBody,
+                                    identity=Depends(require_authenticated_identity),
+                                    components=Depends(get_agent_components)):
+    _require_bound_device(identity, device_id)
+    acknowledged = await components["repository"].acknowledge_device_invocation(
+        user_id=_user_id(identity), device_id=device_id, invocation_id=invocation_id,
+        claim_id=body.claim_id)
+    if not acknowledged:
+        raise ConflictAppError("Device action claim is stale, unknown, or already acknowledged.")
+    return {"invocation_id": invocation_id, "status": "acknowledged"}
+
+
 @router.post("/devices/{device_id}/results")
 async def submit_device_result(device_id: str, body: DeviceResultBody, background_tasks: BackgroundTasks,
                                identity=Depends(require_authenticated_identity),
                                components=Depends(get_agent_components)):
+    _require_bound_device(identity, device_id)
     user_id = _user_id(identity)
     envelope = ToolResultEnvelope(
         invocation_id=body.invocation_id, status=body.status, output=body.output,
         error_code=body.error_code, error_message=body.error_message)
     invocation = await components["dispatcher"].receive_device_result(
-        user_id=user_id, device_id=device_id, envelope=envelope)
+        user_id=user_id, device_id=device_id, envelope=envelope, claim_id=body.claim_id)
 
     async def _resume() -> None:
         try:

@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +30,7 @@ from app.core.errors import ConflictAppError, NotFoundAppError
 from app.db.models.agent import (
     AgentRun,
     AgentRunEvent,
+    Device,
     Conversation,
     ConversationMessage,
     PendingConfirmation,
@@ -507,6 +508,165 @@ class SqlAlchemyAgentRepository:
             await session.commit()
             await session.refresh(row)
             return _dict(row)
+
+    async def get_device(self, *, user_id: str, device_id: str) -> dict | None:
+        """Return an ownership-scoped device snapshot for delivery checks."""
+        try:
+            did = _uid(device_id)
+            uid = _uid(user_id)
+        except (ValueError, AttributeError):
+            return None
+        async with self._factory() as session:
+            row = (await session.execute(
+                select(Device).where(Device.id == did, Device.user_id == uid)
+            )).scalars().first()
+            return _dict(row) if row else None
+
+    async def claim_device_invocations(
+        self, *, user_id: str, device_id: str, limit: int = 20,
+        lease_seconds: int = 30,
+    ) -> list[dict]:
+        """Atomically claim currently deliverable Android invocations.
+
+        The claim is a lease, not an execution status. A crashed receiver can
+        therefore be redelivered after the lease expires, while a successful
+        acknowledgement removes the action from subsequent polls.
+        """
+        uid, did = _uid(user_id), _uid(device_id)
+        now = _now()
+        lease_until = now + timedelta(seconds=max(1, lease_seconds))
+        claimed: list[dict] = []
+        async with self._factory() as session:
+            device = (await session.execute(
+                select(Device).where(Device.id == did, Device.user_id == uid)
+            )).scalars().first()
+            if device is None or device.status != "active" or device.platform != "android":
+                return []
+            rows = (await session.execute(
+                select(ToolInvocation).join(
+                    AgentRun, and_(AgentRun.id == ToolInvocation.run_id, AgentRun.user_id == uid)
+                ).where(
+                    ToolInvocation.user_id == uid,
+                    ToolInvocation.execution_target == "android",
+                    ToolInvocation.status == "dispatched",
+                    AgentRun.device_id == did,
+                    AgentRun.status == "awaiting_device",
+                    ToolInvocation.device_action_expires_at.is_not(None),
+                    ToolInvocation.device_action_expires_at > now,
+                    ToolInvocation.delivery_acknowledged_at.is_(None),
+                    or_(ToolInvocation.delivery_claim_id.is_(None),
+                        ToolInvocation.delivery_claim_expires_at <= now),
+                ).order_by(ToolInvocation.created_at).limit(max(1, min(limit, 100)))
+            )).scalars().all()
+            for row in rows:
+                claim_id = uuid.uuid4().hex
+                result = await session.execute(
+                    update(ToolInvocation).where(
+                        ToolInvocation.id == row.id,
+                        ToolInvocation.status == "dispatched",
+                        ToolInvocation.delivery_acknowledged_at.is_(None),
+                        or_(ToolInvocation.delivery_claim_id.is_(None),
+                            ToolInvocation.delivery_claim_expires_at <= now),
+                    ).values(
+                        delivery_claim_id=claim_id, delivery_claimed_at=now,
+                        delivery_claim_expires_at=lease_until, updated_at=now,
+                    )
+                )
+                if result.rowcount != 1:
+                    continue
+                await session.refresh(row)
+                claimed.append(_dict(row))
+            await session.commit()
+        return claimed
+
+    async def expire_device_invocations(self, *, user_id: str, device_id: str) -> list[dict]:
+        """Fail expired queued device actions without executing them."""
+        uid, did = _uid(user_id), _uid(device_id)
+        now = _now()
+        expired: list[dict] = []
+        async with self._factory() as session:
+            rows = (await session.execute(
+                select(ToolInvocation).join(
+                    AgentRun, and_(AgentRun.id == ToolInvocation.run_id, AgentRun.user_id == uid)
+                ).where(
+                    ToolInvocation.user_id == uid, ToolInvocation.status == "dispatched",
+                    ToolInvocation.device_action_expires_at.is_not(None),
+                    ToolInvocation.device_action_expires_at <= now,
+                    AgentRun.device_id == did, AgentRun.status == "awaiting_device",
+                )
+            )).scalars().all()
+            for row in rows:
+                changed = await session.execute(
+                    update(ToolInvocation).where(
+                        ToolInvocation.id == row.id, ToolInvocation.status == "dispatched"
+                    ).values(
+                        status="failed", finished_at=now, error_code="DEVICE_ACTION_EXPIRED",
+                        delivery_claim_expires_at=None, updated_at=now,
+                    )
+                )
+                if changed.rowcount == 1:
+                    expired.append(_dict(row))
+            await session.commit()
+        return expired
+
+    async def acknowledge_device_invocation(
+        self, *, user_id: str, device_id: str, invocation_id: str,
+        claim_id: str,
+    ) -> bool:
+        """Acknowledge one claimed action, idempotently and ownership-scoped.
+
+        A client may retry after the successful ACK response was lost. The
+        exact claim and device ownership make replay safe; a different claim
+        or device is rejected.
+        """
+        uid, did, iid = _uid(user_id), _uid(device_id), _uid(invocation_id)
+        now = _now()
+        async with self._factory() as session:
+            ownership = exists(select(1).where(
+                AgentRun.id == ToolInvocation.run_id,
+                AgentRun.user_id == uid,
+                AgentRun.device_id == did,
+            ))
+            row = (await session.execute(
+                select(ToolInvocation).where(
+                    ToolInvocation.id == iid,
+                    ToolInvocation.user_id == uid,
+                    ToolInvocation.delivery_claim_id == claim_id,
+                    ownership,
+                )
+            )).scalars().first()
+            if row is None:
+                return False
+            # Safe replay of the same ACK after a lost response.
+            if row.delivery_acknowledged_at is not None:
+                return True
+            def _is_after_now(value) -> bool:
+                if value is None:
+                    return False
+                # SQLite test databases may return timezone-naive values even
+                # though production PostgreSQL uses timezone-aware columns.
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=now.tzinfo)
+                return value > now
+
+            valid_claim = (
+                (row.status == "dispatched"
+                 and _is_after_now(row.device_action_expires_at)
+                 and _is_after_now(row.delivery_claim_expires_at))
+                or row.status in {"succeeded", "failed"}
+            )
+            if not valid_claim:
+                return False
+            result = await session.execute(
+                update(ToolInvocation).where(
+                    ToolInvocation.id == iid,
+                    ToolInvocation.user_id == uid,
+                    ToolInvocation.delivery_claim_id == claim_id,
+                    ToolInvocation.delivery_acknowledged_at.is_(None),
+                ).values(delivery_acknowledged_at=now, updated_at=now)
+            )
+            await session.commit()
+            return result.rowcount == 1
 
     async def get_invocation(self, invocation_id: str, *, user_id: str | None = None) -> dict | None:
         try:

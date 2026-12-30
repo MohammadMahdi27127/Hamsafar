@@ -32,6 +32,7 @@ from app.agent.tool_registry import (
 from app.core.errors import ConflictAppError, ForbiddenError
 from app.db.base import Base
 from app.db.models import agent as _models  # noqa: F401  (registers tables)
+from app.db.models.agent import Device
 from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
 from app.providers.arvan.client import ArvanProvider
 from app.providers.base import (
@@ -896,6 +897,35 @@ def test_recovery_interrupted_and_checkpoint(tmp_path):
         attempts = await repo.list_attempts(user_id=USER, invocation_id=invocation["id"])
         assert attempts[0]["outcome"] == "failed"
         assert c["calls"]["echo"] == 0
+        return c
+    _scenario(tmp_path, scenario)
+
+
+def test_polling_device_delivery_claim_ack_and_expiry(tmp_path):
+    async def scenario(c):
+        await c["engine"].dispose()
+        delivery = __import__("app.agent.tool_dispatcher", fromlist=["PollingDeviceDelivery"]).PollingDeviceDelivery(c["repository"])
+        c = await _make_runtime(tmp_path, [
+            ProviderResponse(tool_calls=[ToolCallProposal("device_echo", "1", {"text": "dev"})]),
+        ], delivery=delivery)
+        # A registered active Android device is required by the polling boundary.
+        async with c["repository"]._factory() as session:
+            session.add(Device(id=uuid.UUID(DEVICE), user_id=uuid.UUID(USER), installation_id=uuid.uuid4(), platform="android", status="active"))
+            await session.commit()
+        run = await c["orchestrator"].start_run(user_id=USER, user_text="device", device_id=DEVICE)
+        waiting = await c["orchestrator"].execute(run["id"], user_id=USER, granted_permissions=PERMS)
+        assert waiting["status"] == "awaiting_device"
+        invocation = (await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"]))[0]
+        actions = await c["repository"].claim_device_invocations(user_id=USER, device_id=DEVICE)
+        assert len(actions) == 1 and actions[0]["id"] == invocation["id"]
+        assert await c["repository"].claim_device_invocations(user_id=USER, device_id=DEVICE) == []
+        claim_id = actions[0]["delivery_claim_id"]
+        assert await c["repository"].acknowledge_device_invocation(
+            user_id=USER, device_id=DEVICE, invocation_id=invocation["id"], claim_id=claim_id)
+        # A lost ACK response must be safe to replay with the same claim.
+        assert await c["repository"].acknowledge_device_invocation(
+            user_id=USER, device_id=DEVICE, invocation_id=invocation["id"], claim_id=claim_id)
+        assert await c["repository"].claim_device_invocations(user_id=USER, device_id=DEVICE) == []
         return c
     _scenario(tmp_path, scenario)
 

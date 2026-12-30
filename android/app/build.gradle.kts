@@ -123,6 +123,10 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
 
     testImplementation(libs.junit)
+    // DeviceActionReceiver unit tests exercise the same JSON canonicalization
+    // used by production; use the JVM org.json implementation instead of the
+    // Android local-test stub.
+    testImplementation(libs.org.json)
     androidTestImplementation(libs.junit)
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.runner)

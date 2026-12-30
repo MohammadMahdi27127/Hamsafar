@@ -246,6 +246,47 @@ paths:
       responses:
         '200': { description: Invocation state, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
+  /agent/devices/{device_id}/actions:
+    get:
+      tags: [Agent]
+      x-authorization: authenticated Android device must own the device_id
+      parameters: [ { $ref: '#/components/parameters/DeviceId' } ]
+      summary: Claim pending Android device actions for authenticated polling
+      responses:
+        '200':
+          description: Claimed device actions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/DeviceAction' } }
+                  next_cursor: { type: [string, 'null'] }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /agent/devices/{device_id}/actions/{invocation_id}/ack:
+    post:
+      tags: [Agent]
+      x-idempotency: exact claim replay is idempotent
+      x-authorization: authenticated Android device must own the invocation
+      parameters:
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/InvocationId' }
+      summary: Acknowledge receipt of a claimed Android device action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [claim_id]
+              properties:
+                claim_id: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        '200': { description: Action acknowledged }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /agent/devices/{device_id}/results:
     post:
       tags: [Agent]
@@ -1190,6 +1231,23 @@ components:
         status: { type: string, enum: [queued, dispatched, accepted, running, awaiting_confirmation, succeeded, failed, denied, expired, cancelled] }
         risk_level: { type: string, enum: [low, medium, high, critical] }
         error_code: { type: ["string", "null"] }
+    DeviceAction:
+      type: object
+      required: [invocation_id, run_id, conversation_id, device_id, tool_name, tool_version, input_schema_version, input_hash, input_payload, claim_id]
+      properties:
+        invocation_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        conversation_id: { type: string, format: uuid }
+        device_id: { type: string, format: uuid }
+        tool_name: { type: string }
+        tool_version: { type: string }
+        input_schema_version: { type: string }
+        input_hash: { type: string }
+        input_payload: { type: object }
+        risk_level: { type: string }
+        claim_id: { type: string, minLength: 1, maxLength: 64 }
+        claim_expires_at: { type: [string, 'null'], format: date-time }
+        expires_at: { type: [string, 'null'], format: date-time }
     ToolResultSubmission:
       type: object
       required: [invocation_id, status, output, output_schema_version, started_at, finished_at]

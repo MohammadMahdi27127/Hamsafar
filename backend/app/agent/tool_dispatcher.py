@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
@@ -37,6 +38,8 @@ from app.agent.tool_registry import (
 from app.core.errors import ConflictAppError, ForbiddenError, NotFoundAppError
 from app.db.models.agent import _now
 
+DEVICE_ACTION_TTL_SECONDS = 10 * 60
+
 logger = logging.getLogger(__name__)
 
 # Backend executor signature: (arguments, context) -> output dict
@@ -46,15 +49,41 @@ DISPATCHABLE_FROM = ("queued", "awaiting_confirmation")
 
 
 class DeviceDelivery(Protocol):
-    """Boundary to device push/relay transport. Phase 4 ships no real
-    transport (no FCM/APNs decision); the default implementation refuses
-    delivery, and tests inject a fake."""
+    """Authenticated, durable boundary to an Android device.
+
+    The current transport is database-backed polling. ``deliver`` therefore
+    validates that the target device is still an active Android device and
+    accepts the already-persisted invocation for retrieval by that device.
+    It never executes Android code and it never reports success for an
+    unknown or revoked device.
+    """
 
     async def deliver(self, *, user_id: str, device_id: str, invocation: dict) -> bool:
         ...
 
 
+class PollingDeviceDelivery:
+    """Source-of-truth delivery boundary for authenticated Android polling.
+
+    ToolInvocation is the durable queue item. The receiver later fetches only
+    invocations owned by the authenticated device while their AgentRun is in
+    ``awaiting_device``. No broker or second action table is needed.
+    """
+
+    def __init__(self, repository):
+        self._repo = repository
+
+    async def deliver(self, *, user_id: str, device_id: str, invocation: dict) -> bool:
+        run = await self._repo.get_run(invocation["run_id"], user_id=user_id)
+        if run is None or str(run.get("device_id") or "") != str(device_id):
+            return False
+        device = await self._repo.get_device(user_id=user_id, device_id=device_id)
+        return bool(device and device.get("status") == "active" and device.get("platform") == "android")
+
+
 class DeviceDeliveryUnavailable:
+    """Compatibility fallback for isolated runtimes that did not configure delivery."""
+
     async def deliver(self, *, user_id: str, device_id: str, invocation: dict) -> bool:
         return False
 
@@ -174,6 +203,14 @@ class ToolDispatcher:
             user_id=invocation["user_id"], invocation_id=invocation["id"], attempt_no=attempt_no,
             executor_id=f"android:{device_id}", outcome="started",
             metadata={"tool_name": manifest.tool_name, "tool_version": manifest.tool_version})
+        # The invocation row is the durable polling queue item. Set the expiry
+        # before asking the transport to accept it so a process crash cannot
+        # create an unbounded action.
+        await self._repo.cas_invocation_status(
+            invocation["id"], expected={"dispatched"}, new_status="dispatched",
+            fields={"device_action_expires_at": _now() + timedelta(seconds=DEVICE_ACTION_TTL_SECONDS),
+                    "delivery_claim_id": None, "delivery_claimed_at": None,
+                    "delivery_claim_expires_at": None, "delivery_acknowledged_at": None})
         delivered = await self._device_delivery.deliver(
             user_id=invocation["user_id"], device_id=device_id, invocation=invocation)
         if not delivered:
@@ -186,7 +223,8 @@ class ToolDispatcher:
         return True
 
     async def receive_device_result(self, *, user_id: str, device_id: str,
-                                    envelope: ToolResultEnvelope) -> dict:
+                                    envelope: ToolResultEnvelope,
+                                    claim_id: str | None = None) -> dict:
         """Validate + record an Android tool result. Device must own the
         invocation's run; envelope/status/output are fully validated."""
         invocation = await self._repo.get_invocation(envelope.invocation_id, user_id=user_id)
@@ -195,7 +233,19 @@ class ToolDispatcher:
         run = await self._repo.get_run(invocation["run_id"], user_id=user_id)
         if run is None or str(run.get("device_id") or "") != str(device_id):
             raise ForbiddenError("Device does not own this invocation.")
+        expected_claim = invocation.get("delivery_claim_id")
+        if expected_claim is not None and claim_id != expected_claim:
+            raise ConflictAppError("Device result does not match the active delivery claim.")
         if invocation["status"] != "dispatched":
+            terminal_matches = (
+                invocation["status"] == "succeeded" and envelope.status == "succeeded"
+                and invocation.get("output_payload") == envelope.output
+            ) or (
+                invocation["status"] == "failed" and envelope.status == "failed"
+                and invocation.get("error_code") == envelope.error_code
+            )
+            if terminal_matches:
+                return invocation
             raise ConflictAppError(
                 f"Invocation is not awaiting a device result (status={invocation['status']!r}).")
         manifest = self._registry.lookup(invocation["tool_name"], invocation["tool_version"])
@@ -209,7 +259,8 @@ class ToolDispatcher:
             await self._repo.cas_invocation_status(
                 invocation["id"], expected={"dispatched"}, new_status="succeeded",
                 fields={"finished_at": _now(), "output_payload": envelope.output,
-                        "output_schema_version": manifest.tool_version})
+                        "output_schema_version": manifest.tool_version,
+                        "delivery_acknowledged_at": None})
         else:
             if open_attempt:
                 await self._repo.finish_attempt(open_attempt["id"], outcome="failed",
@@ -217,7 +268,8 @@ class ToolDispatcher:
                                                 safe_error=envelope.error_message)
             await self._repo.cas_invocation_status(
                 invocation["id"], expected={"dispatched"}, new_status="failed",
-                fields={"finished_at": _now(), "error_code": envelope.error_code or "DEVICE_TOOL_FAILED"})
+                fields={"finished_at": _now(), "error_code": envelope.error_code or "DEVICE_TOOL_FAILED",
+                        "delivery_acknowledged_at": None})
         updated = await self._repo.get_invocation(invocation["id"], user_id=user_id)
         assert updated is not None
         return updated

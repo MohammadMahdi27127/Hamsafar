@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 /**
  * Application entry point and WorkManager configuration provider.
@@ -46,6 +47,25 @@ class HamsafarApplication : Application(), Configuration.Provider {
         )
 
         val sessionManager = container.sessionManager
+        // Device actions use authenticated database polling. Polling is
+        // deliberately scoped to an installed/registered device and only
+        // dispatches through the shared LocalToolRuntime.
+        applicationScope.launch {
+            while (true) {
+                val receiver = container.deviceActionReceiver
+                if (receiver != null) {
+                    runCatching {
+                        when (val polled = receiver.poll()) {
+                            is app.hamsafar.android.core.common.AppResult.Success ->
+                                polled.value.actions.forEach { action -> receiver.receive(action) }
+                            is app.hamsafar.android.core.common.AppResult.Failure -> Unit
+                        }
+                    }
+                }
+                delay(5_000L)
+            }
+        }
+
         if (sessionManager != null) {
             sessionManager.addAccountScopeListener { previousOwnerKey, currentOwnerKey ->
                 applicationScope.launch {

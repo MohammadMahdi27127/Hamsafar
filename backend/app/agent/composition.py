@@ -30,6 +30,7 @@ from app.agent.tools.sms_tools import (
 )
 from app.agent.research_tools import register_research_tools, make_research_executors
 from app.agent.tool_registry import ToolRegistry
+from app.agent.tool_dispatcher import PollingDeviceDelivery
 from app.core.token_crypto import EnvelopeEncryptor, TokenCryptoError
 from app.db.repositories.agent_repository import SqlAlchemyAgentRepository
 from app.domains.calendar.service import CalendarService
@@ -116,6 +117,7 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
         provider=resolved_provider,
         registry=registry,
         backend_executors=backend_executors,
+        device_delivery=PollingDeviceDelivery(repository),
         provider_timeout_seconds=settings.ai_timeout_seconds,
         memory_service=memory_service,
     )

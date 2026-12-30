@@ -211,6 +211,16 @@ class ToolInvocation(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    # Durable database-polling delivery state. The invocation remains
+    # ``dispatched`` until the Android result is accepted; these fields only
+    # coordinate delivery claims and acknowledgement across retries/processes.
+    device_action_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    delivery_claim_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    delivery_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ToolExecutionAttempt(Base):

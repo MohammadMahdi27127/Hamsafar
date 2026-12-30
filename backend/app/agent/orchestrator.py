@@ -502,6 +502,17 @@ class CentralAgent:
                         invocation["id"], expected={"awaiting_confirmation"}, new_status="cancelled",
                         fields={"finished_at": _now(), "error_code": "CANCELLED"})
                     await self._confirmations.invalidate_for_invocation(invocation["id"])
+                elif invocation["status"] == "dispatched":
+                    # A cancelled run must not leave a claimable Android action.
+                    await self._repo.cas_invocation_status(
+                        invocation["id"], expected={"dispatched"}, new_status="cancelled",
+                        fields={"finished_at": _now(), "error_code": "CANCELLED",
+                                "delivery_claim_expires_at": _now()})
+                    for attempt in await self._repo.list_attempts(
+                        user_id=user_id, invocation_id=invocation["id"]):
+                        if attempt["outcome"] == "started":
+                            await self._repo.finish_attempt(
+                                attempt["id"], outcome="cancelled", error_code="CANCELLED")
             await self._emit(run, "run.cancelled", {"status": "cancelled"})
         return await self._must_get_run(run_id, user_id)
 
