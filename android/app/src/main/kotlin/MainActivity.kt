@@ -132,6 +132,7 @@ import app.hamsafar.android.feature.search.SearchScreen
 import app.hamsafar.android.feature.sms.SmsDashboardScreen
 import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
 import app.hamsafar.android.feature.voice.VoiceCompanionController
+import app.hamsafar.android.feature.voice.VoiceCompanionPreferences
 import app.hamsafar.android.feature.voice.VoiceCompanionFloatingLauncher
 import app.hamsafar.android.feature.voice.VoiceCompanionScreen
 import java.time.Instant
@@ -1168,6 +1169,18 @@ private fun SettingsRouteHost(
     edgeSwipePage: String = AppRoutes.TASKS,
     onEdgeSwipePageChange: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val voicePreferences = remember(context) {
+        context.getSharedPreferences(VoiceCompanionPreferences.PREFERENCES_NAME, android.content.Context.MODE_PRIVATE)
+    }
+    var wakePhrase by remember(voicePreferences) {
+        mutableStateOf(
+            voicePreferences.getString(
+                VoiceCompanionPreferences.WAKE_PHRASE_KEY,
+                VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE,
+            ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE,
+        )
+    }
     val googleUi by container.googleAccountsController.state.collectAsState()
     LaunchedEffect(container) {
         if (!googleUi.hasLoadedOnce) {
@@ -1183,6 +1196,15 @@ private fun SettingsRouteHost(
         themeManager = themeManager,
         edgeSwipePage = edgeSwipePage,
         onEdgeSwipePageChange = onEdgeSwipePageChange,
+        wakePhrase = wakePhrase,
+        onWakePhraseSaved = { value ->
+            VoiceCompanionPreferences.normalizeWakePhrase(value)?.let { normalized ->
+                voicePreferences.edit()
+                    .putString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, normalized)
+                    .apply()
+                wakePhrase = normalized
+            }
+        },
     )
 }
 

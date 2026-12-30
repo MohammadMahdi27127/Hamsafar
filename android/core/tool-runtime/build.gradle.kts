@@ -22,4 +22,9 @@ android {
 
 dependencies {
     implementation(project(":core:tool-api"))
+    implementation(project(":core:common"))
+    implementation(project(":core:permissions"))
+    implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
 }

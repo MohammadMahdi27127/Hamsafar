@@ -558,7 +558,8 @@ class BackendChatCompletionProvider(
             WaitingInfo(
                 runId = runId,
                 conversationId = conversationId,
-                status = confirmationBody.optString("status").takeIf { it.isNotBlank() } ?: status,
+                status = status,
+                confirmationStatus = confirmationBody.optString("status").takeIf { it.isNotBlank() },
                 invocationId = pick("invocation_id"),
                 confirmationId = pick("confirmation_id"),
                 boundInputHash = pick("bound_input_hash"),
@@ -589,6 +590,9 @@ class BackendChatCompletionProvider(
             runId = runId,
             conversationId = conversationId,
             status = status,
+            confirmationStatus = nested?.optString("confirmation_status")?.takeIf { it.isNotBlank() }
+                ?: nested?.optString("status")?.takeIf { it.isNotBlank() && it != status }
+                ?: body.optString("confirmation_status").takeIf { it.isNotBlank() },
             invocationId = pick("invocation_id"),
             confirmationId = pick("confirmation_id"),
             boundInputHash = pick("bound_input_hash"),
@@ -611,6 +615,7 @@ class BackendChatCompletionProvider(
         val runId: String,
         val conversationId: String,
         val status: String,
+        val confirmationStatus: String? = null,
         val invocationId: String?,
         val confirmationId: String?,
         val boundInputHash: String?,
@@ -625,6 +630,7 @@ class BackendChatCompletionProvider(
                 conversationId = conversationId,
                 confirmationId = confirmationId,
                 boundInputHash = boundInputHash,
+                confirmationStatus = confirmationStatus,
                 token = token,
                 summary = summary,
             )
@@ -640,6 +646,7 @@ class BackendChatCompletionProvider(
                 boundInputHash = boundInputHash,
                 token = token,
                 summary = summary,
+                confirmationStatus = confirmationStatus,
             )
     }
 
@@ -653,6 +660,7 @@ class BackendChatCompletionProvider(
             boundInputHash = boundInputHash,
             token = token,
             summary = summary,
+            confirmationStatus = confirmationStatus,
         )
 
     private fun ChatCompletionOutcome.WaitingForUser.toRecoveryResult(): ChatRecoveryResult.WaitingForUser =
@@ -666,6 +674,7 @@ class BackendChatCompletionProvider(
             boundInputHash = boundInputHash,
             token = token,
             summary = summary,
+            confirmationStatus = confirmationStatus,
         )
 
     private fun ChatProviderError.toRecoveryResult(): ChatRecoveryResult = when (this) {

@@ -12,7 +12,18 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-/** Coordinates one voice session through the single authoritative state machine. */
+/**
+ * Coordinates one Voice Companion session through the single authoritative
+ * state machine.
+ *
+ * Lifecycle separation (Phase A): starting the foreground service, binding,
+ * beginning/ending audio capture, keeping the session alive, cancelling the
+ * current turn, dismissing the frame and stopping the complete service are
+ * distinct operations. Ending microphone capture never destroys the service —
+ * the floating frame must stay visible through transcription, Agent
+ * processing, confirmation, execution and TTS, and the user can speak another
+ * turn without restarting the service.
+ */
 class VoiceCompanionController(
     context: Context,
     private val scope: CoroutineScope,
@@ -26,8 +37,13 @@ class VoiceCompanionController(
     private val machine: VoiceCompanionStateMachine = VoiceCompanionStateMachine(),
 ) {
     private val appContext = context.applicationContext
-    private val preferences = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val preferences = appContext.getSharedPreferences(VoiceCompanionPreferences.PREFERENCES_NAME, Context.MODE_PRIVATE)
+    val configuredWakePhrase: String
+        get() = VoiceCompanionPreferences.normalizeWakePhrase(
+            preferences.getString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, null).orEmpty(),
+        ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE
     private var responseJob: Job? = null
+    private var lockReceiverRegistered = false
     private val frameStateJob: Job = scope.launch { machine.state.collect(service::updateFrameState) }
     val state: StateFlow<VoiceCompanionState> = machine.state
 
@@ -36,8 +52,12 @@ class VoiceCompanionController(
         speech.onError = {}
         service.onStopRequested = ::disable
         service.onServiceUnavailable = ::handleServiceFailure
+        // Frame actions: cancel = end this turn, keep the frame; dismiss = end everything.
         service.onFrameCancelRequested = ::stop
-        service.onFrameDismissRequested = ::stop
+        service.onFrameDismissRequested = ::dismissFrame
+        service.onFrameConfirmRequested = ::confirmPendingAction
+        service.onFrameRejectRequested = ::rejectPendingAction
+        service.onFrameSpeakRequested = ::startExplicitTurn
     }
 
     fun enable() {
@@ -59,7 +79,7 @@ class VoiceCompanionController(
                         failEnable(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.")
                     } else {
                         preferences.edit().putBoolean(KEY_ENABLED, true).commit()
-                        machine.enableSucceeded("Manual mode enabled; wake-word listening is unavailable.")
+                        machine.enableSucceeded(presenceMessage())
                         registerLockReceiver()
                     }
                 }
@@ -67,17 +87,27 @@ class VoiceCompanionController(
         }
     }
 
+    /** Full shutdown: user disabled the feature (toggle, notification action or frame close). */
     fun disable() {
         responseJob?.cancel()
         responseJob = null
         recognizer.cancel()
+        service.endAudioCapture()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        service.dismissFrame()
         service.stop()
         preferences.edit().putBoolean(KEY_ENABLED, false).commit()
         machine.disable()
     }
+
+    /**
+     * User dismissed the floating frame: the conversation ends and the
+     * complete service (notification, overlay, audio focus) is released.
+     * The next activation goes through the explicit manual path again.
+     */
+    fun dismissFrame() = disable()
 
     fun destroy() {
         disable()
@@ -115,9 +145,11 @@ class VoiceCompanionController(
             machine.fail(failure)
             return
         }
+        // beginSession only succeeds from ARMED/STANDBY/ERROR, which also
+        // prevents clobbering an active turn with a second activation.
+        val id = machine.beginSession() ?: return
         responseJob?.cancel()
         speech.stop()
-        val id = machine.beginSession() ?: return
         responseJob = scope.launch {
             val started = service.start()
             if (!machine.accepts(id)) {
@@ -164,58 +196,113 @@ class VoiceCompanionController(
         responseJob = null
         recognizer.cancel()
         service.endAudioCapture()
-        service.stop()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        service.dismissFrame()
         service.stop()
         machine.cancel(VoiceCompanionPhase.ERROR, clearError = false)
         machine.fail(failure)
     }
 
+    /**
+     * Cancel the current conversation turn but keep the service and the
+     * floating frame alive: the user can start another turn with the frame's
+     * microphone button without a new service startup. When the feature is
+     * not enabled this behaves as a full stop.
+     */
     fun stop() {
         responseJob?.cancel()
         responseJob = null
         recognizer.cancel()
         service.endAudioCapture()
-        service.stop()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
-        service.stop()
-        val target = when {
-            !state.value.enabled -> VoiceCompanionPhase.DISABLED
-            wakeWordEngine.isAvailable && speakerVerificationEngine.isAvailable -> VoiceCompanionPhase.ARMED
-            else -> VoiceCompanionPhase.ERROR
+        val enabled = state.value.enabled
+        machine.cancel(targetPhase = if (enabled) VoiceCompanionPhase.STANDBY else VoiceCompanionPhase.DISABLED)
+        if (!enabled) {
+            service.dismissFrame()
+            service.stop()
         }
-        machine.cancel(targetPhase = target, clearError = target != VoiceCompanionPhase.ERROR)
     }
 
     fun confirmPendingAction() {
-        val id = state.value.sessionId
-        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING) { it.copy(confirmationPrompt = null) }) return
+        val current = state.value
+        val pending = current.pendingConfirmation
+        if (current.phase != VoiceCompanionPhase.WAITING_CONFIRMATION ||
+            current.confirmationPrompt == null || pending?.isBound != true
+        ) return
+        val id = current.sessionId
+        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING) {
+                it.copy(confirmationPrompt = null, pendingConfirmation = null, error = null, assistantText = "")
+            }
+        ) {
+            return
+        }
+        responseJob?.cancel()
         responseJob = scope.launch {
             val resolved = gateway.resolveConfirmation(true)
             if (!machine.accepts(id)) return@launch
-            if (resolved) machine.cancel(idlePhase(), clearError = true)
-            else machine.fail("تأیید عملیات از سوی Central Agent پذیرفته نشد.", id)
+            if (!resolved) {
+                machine.fail("تأیید عملیات از سوی Central Agent پذیرفته نشد.", id)
+                return@launch
+            }
+            when (val outcome = gateway.awaitOutcomeAfterDecision()) {
+                is VoiceDecisionOutcome.Reply -> {
+                    val answer = outcome.text.trim()
+                    if (answer.isBlank()) {
+                        machine.fail("پاسخ خالی از Central Agent دریافت شد.", id)
+                    } else {
+                        machine.updateForGeneration(id) { it.copy(assistantText = answer) }
+                        speakAnswer(answer, id)
+                    }
+                }
+                is VoiceDecisionOutcome.NeedsConfirmation ->
+                    machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                        it.copy(
+                            confirmationPrompt = outcome.pending.summary,
+                            pendingConfirmation = outcome.pending,
+                        )
+                    }
+                is VoiceDecisionOutcome.Failure -> machine.fail(outcome.message, id)
+            }
         }
     }
 
     fun rejectPendingAction() {
-        val id = state.value.sessionId
-        if (!machine.accepts(id)) return
+        val current = state.value
+        val pending = current.pendingConfirmation
+        if (current.phase != VoiceCompanionPhase.WAITING_CONFIRMATION || pending?.isBound != true) return
+        val id = current.sessionId
+        if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING) {
+                it.copy(confirmationPrompt = null, pendingConfirmation = null, error = null)
+            }
+        ) return
+        responseJob?.cancel()
         responseJob = scope.launch {
-            gateway.resolveConfirmation(false)
+            val resolved = gateway.resolveConfirmation(false)
             if (!machine.accepts(id)) return@launch
-            machine.cancel(idlePhase(), clearError = true)
+            if (!resolved) {
+                machine.fail("رد عملیات از سوی Central Agent پذیرفته نشد.", id)
+                return@launch
+            }
+            machine.cancel(VoiceCompanionPhase.STANDBY, clearError = true)
+            machine.update { it.copy(presenceMessage = "درخواست شما رد شد و عملیاتی اجرا نشد.") }
         }
     }
 
     private fun configureRecognizerCallbacks(id: Long) {
         recognizer.onListening = {
             machine.transitionForGeneration(id, VoiceCompanionPhase.LISTENING) {
-                it.copy(transcript = "", assistantText = "", error = null, presenceMessage = presenceMessage())
+                it.copy(
+                    transcript = "",
+                    assistantText = "",
+                    error = null,
+                    confirmationPrompt = null,
+                    pendingConfirmation = null,
+                    presenceMessage = presenceMessage(),
+                )
             }
         }
         recognizer.onAudioLevel = { level ->
@@ -225,17 +312,20 @@ class VoiceCompanionController(
             machine.updateForGeneration(id) { it.copy(transcript = partial) }
         }
         recognizer.onFinalResult = { final ->
+            // Capture ends here; the service and the floating frame stay alive
+            // through Agent processing, confirmation and TTS.
             service.endAudioCapture()
-            service.stop()
-            unregisterLockReceiver()
-            if (machine.transitionForGeneration(id, VoiceCompanionPhase.TRANSCRIBING) { it.copy(transcript = final) }) {
+            if (machine.transitionForGeneration(id, VoiceCompanionPhase.TRANSCRIBING) {
+                    it.copy(transcript = final, audioLevel = 0f)
+                }
+            ) {
                 submit(final, id)
             }
         }
         recognizer.onError = { message ->
+            // Keep the session and frame: the error is visible and the user
+            // can retry the turn from the frame's microphone button.
             service.endAudioCapture()
-            service.stop()
-            unregisterLockReceiver()
             machine.fail(message, id)
         }
     }
@@ -247,12 +337,16 @@ class VoiceCompanionController(
     }
 
     private fun registerLockReceiver() {
-        runCatching {
+        if (lockReceiverRegistered) return
+        val registered = runCatching {
             ContextCompat.registerReceiver(appContext, lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
-        }
+        }.isSuccess
+        lockReceiverRegistered = registered
     }
 
     private fun unregisterLockReceiver() {
+        if (!lockReceiverRegistered) return
+        lockReceiverRegistered = false
         runCatching { appContext.unregisterReceiver(lockReceiver) }
     }
 
@@ -272,27 +366,50 @@ class VoiceCompanionController(
                     VoiceConversationEvent.Completed -> {
                         val answer = result.toString().trim()
                         if (answer.isBlank()) {
-                            machine.fail("Empty response from Central Agent.", id)
+                            machine.fail("پاسخ خالی از Central Agent دریافت شد.", id)
                         } else {
-                            speech.onDone = { machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) } }
-                            speech.onError = { machine.fail("Speech playback failed on this device.", id) }
-                            if (machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING)) {
-                                if (!speech.speak(answer)) machine.fail("Persian speech is unavailable on this device.", id)
-                            }
+                            speakAnswer(answer, id)
                         }
                     }
-                    is VoiceConversationEvent.ConfirmationRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) { it.copy(confirmationPrompt = event.summary, error = null) }
+                    is VoiceConversationEvent.ConfirmationRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                        it.copy(
+                            confirmationPrompt = event.summary,
+                            pendingConfirmation = event.pending,
+                            error = if (event.pending?.isBound == true) null else "\u0627\u0637\u0644\u0627\u0639\u0627\u062a \u06a9\u0627\u0641\u06cc \u0628\u0631\u0627\u06cc \u062a\u0623\u06cc\u06cc\u062f \u0627\u0632 \u0633\u0648\u06cc \u0633\u0631\u0648\u0631 \u062f\u0631\u06cc\u0627\u0641\u062a \u0646\u0634\u062f."
+                        )
+                    }
+                    is VoiceConversationEvent.DeviceActionRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_PERMISSION) {
+                        it.copy(
+                            confirmationPrompt = event.summary,
+                            pendingConfirmation = event.pending,
+                            error = "\u0627\u062c\u0631\u0627\u06cc \u0627\u0628\u0632\u0627\u0631 \u062f\u0633\u062a\u06af\u0627\u0647 \u062f\u0631 \u0645\u0633\u06cc\u0631 \u062c\u0627\u0631\u06cc \u0648\u0635\u0644 \u0646\u06cc\u0633\u062a."
+                        )
+                    }
+                    is VoiceConversationEvent.UserInputRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_PERMISSION) {
+                        it.copy(
+                            confirmationPrompt = event.prompt,
+                            pendingConfirmation = event.pending,
+                            error = null,
+                        )
+                    }
                     is VoiceConversationEvent.Failed -> machine.fail(event.message, id)
                 }
             }
         }
     }
 
+    /** Reports SPEAKING only once TTS accepted playback and returns to STANDBY when it finishes. */
+    private fun speakAnswer(answer: String, id: Long) {
+        speech.onDone = { machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) } }
+        speech.onError = { machine.fail("پخش پاسخ صوتی روی این دستگاه انجام نشد.", id) }
+        if (machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING)) {
+            if (!speech.speak(answer)) machine.fail("تبدیل متن به گفتار فارسی روی این دستگاه در دسترس نیست.", id)
+        }
+    }
+
     private fun stopCaptureOnly() {
         recognizer.cancel()
         service.endAudioCapture()
-        unregisterLockReceiver()
-        service.stop()
     }
 
     private fun handleServiceFailure(message: String) {
@@ -300,10 +417,11 @@ class VoiceCompanionController(
         responseJob = null
         recognizer.cancel()
         service.endAudioCapture()
-        service.stop()
         speech.stop()
         wakeWordEngine.stop()
         unregisterLockReceiver()
+        service.dismissFrame()
+        service.stop()
         machine.fail(message, state.value.sessionId)
     }
 
@@ -313,16 +431,13 @@ class VoiceCompanionController(
         machine.update { it.copy(presenceMessage = presenceMessage()) }
     }
 
-    private fun idlePhase(): VoiceCompanionPhase = VoiceCompanionPhase.STANDBY
-
     private fun presenceMessage(): String = when {
-        !wakeWordEngine.isAvailable -> wakeWordEngine.availabilityMessage
+        !wakeWordEngine.isAvailable -> "\u06a9\u0644\u0645\u0647\u0654 \u00ab$configuredWakePhrase\u00bb \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\u0647 \u0627\u0633\u062a\u061b ${wakeWordEngine.availabilityMessage}"
         !speakerVerificationEngine.isAvailable -> speakerVerificationEngine.availabilityMessage
         else -> "آماده‌باش محلی فعال است؛ دستگاه باید باز بماند."
     }
 
     private companion object {
-        const val PREFS = "hamsafar_voice_companion"
         const val KEY_ENABLED = "enabled"
     }
 }

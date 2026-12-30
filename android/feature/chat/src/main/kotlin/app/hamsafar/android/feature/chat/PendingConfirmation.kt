@@ -60,6 +60,9 @@ data class PendingConfirmation(
 
     /** Human-readable summary of the pending action, when supplied. */
     val summary: String? = null,
+
+    /** Backend confirmation lifecycle; non-pending values are never actionable. */
+    val confirmationStatus: String? = null,
 ) {
     val kind: PendingActionKind
         get() = when (status) {
@@ -75,8 +78,12 @@ data class PendingConfirmation(
      */
     val canResolve: Boolean
         get() = kind == PendingActionKind.CONFIRMATION &&
+            // The decision is bound to the run and conversation as well as to
+            // the invocation payload. A UI-only summary is never sufficient.
+            runId.isNotBlank() &&
+            conversationId.isNotBlank() &&
             !invocationId.isNullOrBlank() &&
             !confirmationId.isNullOrBlank() &&
             !boundInputHash.isNullOrBlank() &&
-            !token.isNullOrBlank()
+            (confirmationStatus.isNullOrBlank() || confirmationStatus == "pending")
 }

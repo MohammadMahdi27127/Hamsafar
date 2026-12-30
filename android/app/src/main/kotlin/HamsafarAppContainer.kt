@@ -1,6 +1,7 @@
 package app.hamsafar.android
 import app.hamsafar.android.core.common.HamsafarClock
 import app.hamsafar.android.core.network.ChatCompletionProvider
+import app.hamsafar.android.core.toolruntime.ToolRuntime
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.planner.PlannerController
@@ -50,4 +51,7 @@ interface HamsafarAppContainer {
 
     /** Voice input adapter over the same Central Agent flow. */
     val voiceConversationGateway: VoiceConversationGateway
+
+    /** Single locally registered Android tool runtime; no parallel registry is created. */
+    val localToolRuntime: ToolRuntime
 }

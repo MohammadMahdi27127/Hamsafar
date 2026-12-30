@@ -5,12 +5,20 @@ enum class VoiceFrameStatus {
     WAITING_CONFIRMATION, EXECUTING, RECOVERING, ERROR,
 }
 
+/**
+ * Presentation-only mapping from the authoritative session state to what the
+ * floating frame shows. It adds no state of its own and never invents text:
+ * transcript, response, detail and audio level all come from the session.
+ */
 data class VoiceFramePresentation(
     val status: VoiceFrameStatus,
     val transcript: String,
     val response: String,
     val detail: String,
     val audioLevel: Float,
+    val canSpeak: Boolean,
+    val canCancel: Boolean,
+    val canConfirm: Boolean,
 ) {
     companion object {
         fun from(state: VoiceCompanionState): VoiceFramePresentation {
@@ -29,12 +37,23 @@ data class VoiceFramePresentation(
                 VoiceCompanionPhase.RECOVERING -> VoiceFrameStatus.RECOVERING
                 VoiceCompanionPhase.ERROR -> VoiceFrameStatus.ERROR
             }
+            // Confirmation controls appear only for an actual pending confirmation
+            // bound to the session; never for a bare phase.
+            val canConfirm = status == VoiceFrameStatus.WAITING_CONFIRMATION &&
+                state.confirmationPrompt != null && state.pendingConfirmation?.isBound == true
+            val canSpeak = status == VoiceFrameStatus.IDLE || status == VoiceFrameStatus.ERROR
+            val canCancel = status != VoiceFrameStatus.IDLE
             return VoiceFramePresentation(
                 status = status,
                 transcript = state.transcript,
                 response = state.assistantText,
-                detail = state.confirmationPrompt ?: state.error.orEmpty(),
+                detail = state.confirmationPrompt
+                    ?: state.error
+                    ?: if (status == VoiceFrameStatus.IDLE) state.presenceMessage else "",
                 audioLevel = if (status == VoiceFrameStatus.LISTENING) state.audioLevel.coerceIn(0f, 1f) else 0f,
+                canSpeak = canSpeak,
+                canCancel = canCancel,
+                canConfirm = canConfirm,
             )
         }
     }

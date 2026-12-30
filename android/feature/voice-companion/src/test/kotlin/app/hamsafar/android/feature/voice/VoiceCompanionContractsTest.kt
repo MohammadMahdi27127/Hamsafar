@@ -18,6 +18,20 @@ class VoiceCompanionContractsTest {
         })
     }
 
+    @Test fun deviceWaitCannotExposeConfirmationBinding() {
+        val pending = VoicePendingConfirmation(
+            runId = "run-1",
+            conversationId = "conversation-1",
+            invocationId = "inv-1",
+            confirmationId = "conf-1",
+            boundInputHash = "hash-1",
+            token = "token",
+            summary = "device action",
+            status = "awaiting_device",
+        )
+        assertFalse(pending.isBound)
+    }
+
     @Test fun stateDefaultIsDisabled() {
         val state = VoiceCompanionState()
         assertEquals(VoiceCompanionPhase.DISABLED, state.phase)

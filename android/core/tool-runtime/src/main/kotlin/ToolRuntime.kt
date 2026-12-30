@@ -1,15 +1,91 @@
 package app.hamsafar.android.core.toolruntime
 
+import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.permissions.PermissionGateway
+import app.hamsafar.android.core.permissions.PermissionState
+import app.hamsafar.android.core.toolapi.LocalToolExecutor
+import app.hamsafar.android.core.toolapi.LocalToolManifest
 import app.hamsafar.android.core.toolapi.LocalToolRequest
 import app.hamsafar.android.core.toolapi.LocalToolResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 /**
- * Local tool runtime boundary (Appendix D): owns the invocation lifecycle —
- * manifest/schema-version validation, PermissionGateway check, confirmation
- * coordination, then delegation to a [LocalToolExecutor].
- * Foundation declares the boundary only; the runtime implementation and
- * confirmation UX land with their phases. No tool may bypass this runtime.
+ * Local tool runtime boundary (Appendix D): owns the invocation lifecycle -
+ * manifest/schema validation, PermissionGateway checks, confirmation
+ * coordination, then delegation to a registered executor. A model supplies
+ * only the request payload; the installed manifest remains the authority for
+ * risk, permission and confirmation policy.
  */
 interface ToolRuntime {
     suspend fun invoke(request: LocalToolRequest): LocalToolResult
+}
+
+/**
+ * Confirmation is evaluated against the complete request and trusted manifest,
+ * not against a detached boolean. Implementations can bind the decision to an
+ * invocation id/hash in the surrounding Agent contract.
+ */
+fun interface ToolConfirmationGate {
+    suspend fun isApproved(request: LocalToolRequest, manifest: LocalToolManifest): Boolean
+}
+
+class DefaultToolRuntime(
+    executors: Collection<LocalToolExecutor>,
+    private val permissions: PermissionGateway,
+    private val confirmationGate: ToolConfirmationGate? = null,
+) : ToolRuntime {
+    private val executorsById: Map<String, LocalToolExecutor> = executors
+        .onEach {
+            require(it.manifest.toolId.isNotBlank()) { "Tool id must not be blank." }
+            require(it.manifest.timeoutMs > 0) { "Tool timeout must be positive." }
+        }
+        .associateBy { it.manifest.toolId }
+        .also { map ->
+            require(map.size == executors.size) { "Duplicate local tool ids are not allowed." }
+        }
+
+    override suspend fun invoke(request: LocalToolRequest): LocalToolResult {
+        if (request.requestId.isBlank() || request.toolId.isBlank()) {
+            return failure("invalid_request", "Tool id and request id are required.")
+        }
+        val executor = executorsById[request.toolId]
+            ?: return failure("tool_not_registered", "The requested local tool is not registered.")
+        val manifest = executor.manifest
+        if (request.schemaVersion != manifest.schemaVersion) {
+            return failure("schema_mismatch", "The requested tool schema is not supported.")
+        }
+
+        for (permissionId in manifest.permissionIds) {
+            when (permissions.state(permissionId)) {
+                PermissionState.Granted -> Unit
+                PermissionState.Denied,
+                PermissionState.NotDetermined,
+                PermissionState.Unsupported,
+                -> return LocalToolResult.PermissionRequired
+            }
+        }
+
+        if (manifest.requiresConfirmation &&
+            (confirmationGate == null || !confirmationGate.isApproved(request, manifest))
+        ) {
+            return LocalToolResult.ConfirmationRequired
+        }
+
+        return try {
+            withTimeout(manifest.timeoutMs) { executor.execute(request) }
+        } catch (_: TimeoutCancellationException) {
+            failure("tool_timeout", "The local tool exceeded its time limit.", retryable = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Do not expose stack traces, payloads or platform internals to the
+            // model/UI. The executor's own typed errors are returned unchanged.
+            failure("tool_execution_failed", "The local tool could not complete.", retryable = true)
+        }
+    }
+
+    private fun failure(code: String, message: String, retryable: Boolean = false) =
+        LocalToolResult.Failure(AppError(code, message, retryable))
 }

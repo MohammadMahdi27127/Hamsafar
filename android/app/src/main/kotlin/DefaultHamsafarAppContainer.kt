@@ -22,6 +22,9 @@ import app.hamsafar.android.core.network.OkHttpHamsafarApiTransport
 import app.hamsafar.android.core.network.SessionManager
 import app.hamsafar.android.core.network.SharedPreferencesAgentRunStore
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
+import app.hamsafar.android.core.permissions.AndroidPermissionGateway
+import app.hamsafar.android.core.toolruntime.DefaultToolRuntime
+import app.hamsafar.android.core.toolruntime.ToolRuntime
 import app.hamsafar.android.core.security.DeviceIdentityStore
 import app.hamsafar.android.core.security.KeystoreSecureTokenStore
 import app.hamsafar.android.core.security.SecureTokenStore
@@ -52,6 +55,7 @@ import app.hamsafar.android.feature.scanner.ScannerCollectors
 import app.hamsafar.android.feature.scanner.ScannerController
 import app.hamsafar.android.feature.scanner.ScannerDependencies
 import app.hamsafar.android.feature.scanner.ScannerLocalStore
+import app.hamsafar.android.feature.scanner.ScannerLocalTools
 import app.hamsafar.android.feature.sms.SmsAccountBoundary
 import app.hamsafar.android.feature.sms.SmsDependencies
 import app.hamsafar.android.feature.sms.SmsMonitoringController
@@ -135,19 +139,19 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         RoomScannerLocalStore(database, ownerKey, clock)
     }
 
+    private fun scannerCollectors(context: Context): ScannerCollectors = ScannerCollectors(
+        device = AndroidDeviceInfoCollector(context),
+        memory = AndroidMemoryCollector(context),
+        storage = AndroidStorageCollector(context),
+        apps = AndroidInstalledAppsCollector(context),
+        permissions = AndroidAppPermissionsCollector(context),
+        usage = AndroidUsageStatsCollector(context),
+        mediaFiles = AndroidMediaFilesCollector(context),
+        security = AndroidSecurityCollector(context),
+    )
+
     override val scannerDependencies: ScannerDependencies = ScannerDependencies(
-        collectorsFactory = { context ->
-            ScannerCollectors(
-                device = AndroidDeviceInfoCollector(context),
-                memory = AndroidMemoryCollector(context),
-                storage = AndroidStorageCollector(context),
-                apps = AndroidInstalledAppsCollector(context),
-                permissions = AndroidAppPermissionsCollector(context),
-                usage = AndroidUsageStatsCollector(context),
-                mediaFiles = AndroidMediaFilesCollector(context),
-                security = AndroidSecurityCollector(context),
-            )
-        },
+        collectorsFactory = ::scannerCollectors,
         storeFactory = scannerStoreFactory,
         transport = apiTransport,
         deviceIdProvider = { deviceIdentityStore.serverDeviceId() },
@@ -198,6 +202,20 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     override val voiceConversationGateway: VoiceConversationGateway =
         ChatRepositoryVoiceGateway(chatRepository)
+
+    /**
+     * One app-owned local runtime for Android tools. Scanner executors are
+     * registered here with the shared permission boundary; the Central Agent
+     * transport is intentionally not faked when device delivery is unavailable.
+     */
+    override val localToolRuntime: ToolRuntime = DefaultToolRuntime(
+        executors = ScannerLocalTools(
+            context = appContext,
+            collectors = scannerCollectors(appContext),
+            clockIso = { Instant.now().toString() },
+        ).executors(),
+        permissions = AndroidPermissionGateway(appContext),
+    )
 
     // Local-first conversation history over the same production database.
     val conversationRepository: ConversationRepository =

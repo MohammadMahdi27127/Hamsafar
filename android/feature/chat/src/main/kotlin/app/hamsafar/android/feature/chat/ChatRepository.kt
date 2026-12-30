@@ -181,6 +181,7 @@ private fun ChatCompletionOutcome.WaitingForUser.toPendingConfirmation() = Pendi
     boundInputHash = boundInputHash,
     token = token,
     summary = summary,
+    confirmationStatus = confirmationStatus,
 )
 
 private fun ChatStreamEvent.WaitingForUser.toPendingConfirmation() = PendingConfirmation(
@@ -192,4 +193,5 @@ private fun ChatStreamEvent.WaitingForUser.toPendingConfirmation() = PendingConf
     boundInputHash = boundInputHash,
     token = token,
     summary = summary,
+    confirmationStatus = confirmationStatus,
 )

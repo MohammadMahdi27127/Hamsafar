@@ -19,3 +19,8 @@ android {
         jvmTarget = "17"
     }
 }
+
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+}

@@ -30,6 +30,9 @@ class VoiceCompanionService : Service() {
     private var onAudioInterrupted: () -> Unit = {}
     private var onFrameCancel: () -> Unit = {}
     private var onFrameDismiss: () -> Unit = {}
+    private var onFrameConfirm: () -> Unit = {}
+    private var onFrameReject: () -> Unit = {}
+    private var onFrameSpeak: () -> Unit = {}
     private var overlayHost: VoiceCompanionOverlayHost? = null
 
     override fun onCreate() {
@@ -116,8 +119,8 @@ class VoiceCompanionService : Service() {
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Voice Companion", NotificationManager.IMPORTANCE_LOW)
-                    .apply { description = "Voice Companion service status. No private content is shown." },
+                NotificationChannel(CHANNEL_ID, "دستیار صوتی هم‌سفر", NotificationManager.IMPORTANCE_LOW)
+                    .apply { description = "وضعیت سرویس دستیار صوتی. هیچ متن خصوصی نمایش داده نمی‌شود." },
             )
         }
     }
@@ -132,12 +135,12 @@ class VoiceCompanionService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Hamsafar Voice Companion")
-            .setContentText("Voice service is active.")
+            .setContentTitle("دستیار صوتی هم‌سفر")
+            .setContentText("دستیار صوتی فعال است؛ هیچ متن گفتگویی در اعلان نمایش داده نمی‌شود.")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(android.R.drawable.ic_media_pause, "Disable", stopPendingIntent)
+            .addAction(android.R.drawable.ic_media_pause, "خاموش کردن", stopPendingIntent)
             .build()
     }
 
@@ -146,16 +149,34 @@ class VoiceCompanionService : Service() {
         val startupFailure: String? get() = this@VoiceCompanionService.startupFailure
         val isAudioCaptureActive: Boolean get() = audioCaptureActive
 
-        fun setCallbacks(onStop: () -> Unit, onInterruption: () -> Unit, onFrameCancel: () -> Unit, onFrameDismiss: () -> Unit) {
+        fun setCallbacks(
+            onStop: () -> Unit,
+            onInterruption: () -> Unit,
+            onFrameCancel: () -> Unit,
+            onFrameDismiss: () -> Unit,
+            onFrameConfirm: () -> Unit,
+            onFrameReject: () -> Unit,
+            onFrameSpeak: () -> Unit,
+        ) {
             callbacksRegistered = true
             onStopRequested = onStop
             onAudioInterrupted = onInterruption
             this@VoiceCompanionService.onFrameCancel = onFrameCancel
             this@VoiceCompanionService.onFrameDismiss = onFrameDismiss
+            this@VoiceCompanionService.onFrameConfirm = onFrameConfirm
+            this@VoiceCompanionService.onFrameReject = onFrameReject
+            this@VoiceCompanionService.onFrameSpeak = onFrameSpeak
         }
 
         fun showFrame(state: VoiceCompanionState): Boolean {
-            val host = overlayHost ?: VoiceCompanionOverlayHost(this@VoiceCompanionService, onFrameCancel, onFrameDismiss).also { overlayHost = it }
+            val host = overlayHost ?: VoiceCompanionOverlayHost(
+                context = this@VoiceCompanionService,
+                onCancel = onFrameCancel,
+                onDismiss = onFrameDismiss,
+                onConfirm = onFrameConfirm,
+                onReject = onFrameReject,
+                onSpeak = onFrameSpeak,
+            ).also { overlayHost = it }
             return host.show(state).isSuccess
         }
 

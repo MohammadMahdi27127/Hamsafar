@@ -26,6 +26,26 @@ enum class VoiceCompanionPhase {
     RECOVERING, ERROR, ENDING, CLOSED,
 }
 
+data class VoicePendingConfirmation(
+    val runId: String,
+    val conversationId: String,
+    val invocationId: String?,
+    val confirmationId: String?,
+    val boundInputHash: String?,
+    val token: String?,
+    val summary: String?,
+    val status: String,
+    val confirmationStatus: String? = null,
+) {
+    /** Approval is offered only when the operation is bound to its exact server identity and payload. */
+    val isBound: Boolean
+        get() = status == "awaiting_confirmation" &&
+            runId.isNotBlank() && conversationId.isNotBlank() &&
+            !invocationId.isNullOrBlank() && !confirmationId.isNullOrBlank() &&
+            !boundInputHash.isNullOrBlank() &&
+            (confirmationStatus.isNullOrBlank() || confirmationStatus == "pending")
+}
+
 data class VoiceCompanionState(
     val phase: VoiceCompanionPhase = VoiceCompanionPhase.DISABLED,
     val enabled: Boolean = false,
@@ -34,8 +54,9 @@ data class VoiceCompanionState(
     val error: String? = null,
     val sessionId: Long = 0L,
     val confirmationPrompt: String? = null,
+    val pendingConfirmation: VoicePendingConfirmation? = null,
     val audioLevel: Float = 0f,
-    val presenceMessage: String = "تشخیص بیدارباش و احراز هویت صوتی محلی هنوز در دسترس نیست.",
+    val presenceMessage: String = "\u0648\u0636\u0639\u06cc\u062a \u0645\u0648\u062c\u0648\u062f\u06cc\u062a \u062f\u0633\u062a\u06cc\u0627\u0631 \u0628\u0631\u0627\u06cc \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0635\u062f\u0627 \u0645\u0646\u062a\u0638\u0631 \u0627\u0633\u062a."
 )
 
 /**
@@ -50,25 +71,31 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
     private var generationValue: Long = initial.sessionId
     val generation: Long get() = generationValue
 
+    @Synchronized
     fun transition(to: VoiceCompanionPhase): Boolean = transition(to) { it }
 
+    @Synchronized
     fun transition(to: VoiceCompanionPhase, reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
         if (to !in (LEGAL_TRANSITIONS[_state.value.phase] ?: emptySet())) return false
         publish(reducer(_state.value).copy(phase = to))
         return true
     }
 
+    @Synchronized
     fun update(reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
         if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
         publish(reducer(_state.value))
         return true
     }
 
+    @Synchronized
     fun beginEnable(): Boolean = transition(VoiceCompanionPhase.ELIGIBILITY_CHECK) { it.copy(enabled = true, error = null) }
 
+    @Synchronized
     fun enableSucceeded(presenceMessage: String): Boolean =
         transition(VoiceCompanionPhase.STANDBY) { it.copy(enabled = true, error = null, presenceMessage = presenceMessage) }
 
+    @Synchronized
     fun enableFailed(message: String, keepEnabled: Boolean): Boolean {
         if (_state.value.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK) return false
         publish(_state.value.copy(enabled = keepEnabled, phase = VoiceCompanionPhase.ERROR, error = message))
@@ -76,29 +103,34 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
     }
 
     /** Starts a new session and invalidates every callback from prior sessions. */
+    @Synchronized
     fun beginSession(): Long? {
         if (_state.value.phase !in setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR) || !_state.value.enabled) return null
         generationValue += 1
-        if (!transition(VoiceCompanionPhase.SESSION_STARTING) { it.copy(sessionId = generationValue, error = null, confirmationPrompt = null) }) {
+        if (!transition(VoiceCompanionPhase.SESSION_STARTING) { it.copy(sessionId = generationValue, error = null, confirmationPrompt = null, pendingConfirmation = null) }) {
             return null
         }
         return generationValue
     }
 
+    @Synchronized
     fun accepts(callbackGeneration: Long): Boolean =
         callbackGeneration == generationValue && _state.value.phase != VoiceCompanionPhase.CLOSED
 
+    @Synchronized
     fun transitionForGeneration(callbackGeneration: Long, to: VoiceCompanionPhase, reducer: (VoiceCompanionState) -> VoiceCompanionState = { it }): Boolean {
         if (!accepts(callbackGeneration)) return false
         return transition(to, reducer)
     }
 
+    @Synchronized
     fun updateForGeneration(callbackGeneration: Long, reducer: (VoiceCompanionState) -> VoiceCompanionState): Boolean {
         if (!accepts(callbackGeneration)) return false
         return update(reducer)
     }
 
     /** Cancels the active session and invalidates all pending asynchronous work. */
+    @Synchronized
     fun cancel(targetPhase: VoiceCompanionPhase = if (_state.value.enabled) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.DISABLED, clearError: Boolean = true): Boolean {
         if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
         require(targetPhase == VoiceCompanionPhase.ARMED || targetPhase == VoiceCompanionPhase.ERROR || targetPhase == VoiceCompanionPhase.DISABLED || targetPhase == VoiceCompanionPhase.STANDBY)
@@ -110,6 +142,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
                 transcript = "",
                 assistantText = "",
                 confirmationPrompt = null,
+                pendingConfirmation = null,
                 audioLevel = 0f,
                 error = if (clearError) null else _state.value.error,
             ),
@@ -117,6 +150,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
         return true
     }
 
+    @Synchronized
     fun disable(): Boolean {
         if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
         generationValue += 1
@@ -128,6 +162,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
                 transcript = "",
                 assistantText = "",
                 confirmationPrompt = null,
+                pendingConfirmation = null,
                 audioLevel = 0f,
                 error = null,
             ),
@@ -135,6 +170,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
         return true
     }
 
+    @Synchronized
     fun fail(message: String, callbackGeneration: Long? = null): Boolean {
         if (callbackGeneration != null && !accepts(callbackGeneration)) return false
         if (_state.value.phase == VoiceCompanionPhase.CLOSED) return false
@@ -143,6 +179,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
     }
 
     /** Idempotent terminal shutdown. CLOSED has no outgoing transitions. */
+    @Synchronized
     fun terminate(): Boolean {
         if (_state.value.phase == VoiceCompanionPhase.CLOSED) return true
         generationValue += 1
@@ -209,6 +246,27 @@ interface VoiceProfileStore {
 interface VoiceConversationGateway {
     fun streamResponse(transcript: String): kotlinx.coroutines.flow.Flow<VoiceConversationEvent>
     suspend fun resolveConfirmation(approve: Boolean): Boolean
+
+    /**
+     * After an approved confirmation the Central Agent run resumes server-side.
+     * The gateway reconciles the waiting run and reports its next event so the
+     * frame can keep showing the real outcome. The default is a truthful
+     * failure — a gateway that cannot reconcile must never fabricate a reply.
+     */
+    suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome =
+        VoiceDecisionOutcome.Failure("امکان دریافت ادامهٔ نتیجهٔ عملیات فراهم نشد.")
+}
+
+/** The reconciled outcome of a confirmation decision. */
+sealed interface VoiceDecisionOutcome {
+    /** The run produced this final assistant text. */
+    data class Reply(val text: String) : VoiceDecisionOutcome
+
+    /** The run requires another explicit confirmation. */
+    data class NeedsConfirmation(val pending: VoicePendingConfirmation) : VoiceDecisionOutcome
+
+    /** The run failed or could not be reconciled. */
+    data class Failure(val message: String) : VoiceDecisionOutcome
 }
 
 interface VoiceSpeechRecognizer {
@@ -235,6 +293,21 @@ interface VoiceCompanionServiceController {
     var onServiceUnavailable: (String) -> Unit
     var onFrameCancelRequested: () -> Unit
     var onFrameDismissRequested: () -> Unit
+
+    /** Floating-frame confirm/reject for the exact pending operation. */
+    var onFrameConfirmRequested: () -> Unit
+        get() = {}
+        set(_) = Unit
+
+    var onFrameRejectRequested: () -> Unit
+        get() = {}
+        set(_) = Unit
+
+    /** Tap-to-speak on the frame for the next conversation turn. */
+    var onFrameSpeakRequested: () -> Unit
+        get() = {}
+        set(_) = Unit
+
     suspend fun start(): Result<Unit>
     fun showFrame(state: VoiceCompanionState): Result<Unit> = Result.success(Unit)
     fun updateFrameState(state: VoiceCompanionState)
@@ -269,7 +342,22 @@ sealed interface VoiceConversationEvent {
     data class Delta(val text: String) : VoiceConversationEvent
     data object Completed : VoiceConversationEvent
     data class Failed(val message: String) : VoiceConversationEvent
-    data class ConfirmationRequired(val summary: String) : VoiceConversationEvent
+    data class ConfirmationRequired(
+        val summary: String,
+        val pending: VoicePendingConfirmation? = null,
+    ) : VoiceConversationEvent
+
+    /** The Central Agent is waiting for an Android-side tool result. */
+    data class DeviceActionRequired(
+        val summary: String,
+        val pending: VoicePendingConfirmation? = null,
+    ) : VoiceConversationEvent
+
+    /** The Central Agent needs user input; no tool is executed automatically. */
+    data class UserInputRequired(
+        val prompt: String,
+        val pending: VoicePendingConfirmation? = null,
+    ) : VoiceConversationEvent
 }
 
 class UnavailableWakeWordEngine : WakeWordEngine {
@@ -301,6 +389,9 @@ class AndroidVoiceCompanionServiceController(private val context: Context) : Voi
     override var onServiceUnavailable: (String) -> Unit = {}
     override var onFrameCancelRequested: () -> Unit = {}
     override var onFrameDismissRequested: () -> Unit = {}
+    override var onFrameConfirmRequested: () -> Unit = {}
+    override var onFrameRejectRequested: () -> Unit = {}
+    override var onFrameSpeakRequested: () -> Unit = {}
 
     override suspend fun start(): Result<Unit> = startMutex.withLock {
         synchronized(lock) {
@@ -325,6 +416,9 @@ class AndroidVoiceCompanionServiceController(private val context: Context) : Voi
                     onInterruption = { onServiceUnavailable("Voice Companion audio was interrupted.") },
                     onFrameCancel = { onFrameCancelRequested() },
                     onFrameDismiss = { onFrameDismissRequested() },
+                    onFrameConfirm = { onFrameConfirmRequested() },
+                    onFrameReject = { onFrameRejectRequested() },
+                    onFrameSpeak = { onFrameSpeakRequested() },
                 )
                 connected.complete(binder)
             }
@@ -347,7 +441,12 @@ class AndroidVoiceCompanionServiceController(private val context: Context) : Voi
                 context.startService(serviceIntent)
             }
             val didBind = context.bindService(serviceIntent, newConnection, Context.BIND_AUTO_CREATE)
-            if (!didBind) return@withLock Result.failure(IllegalStateException("Android refused to bind Voice Companion service."))
+            if (!didBind) {
+                // startForegroundService may already have launched the service;
+                // a failed bind must not leave an unowned foreground service alive.
+                stop()
+                return@withLock Result.failure(IllegalStateException("Android refused to bind Voice Companion service."))
+            }
             synchronized(lock) {
                 connection = newConnection
                 bound = true
