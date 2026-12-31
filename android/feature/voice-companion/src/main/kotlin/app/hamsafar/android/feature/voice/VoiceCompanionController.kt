@@ -9,7 +9,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -104,7 +103,7 @@ class VoiceCompanionController(
         service.onFrameSpeakRequested = ::startExplicitTurn
     }
 
-    fun enable() {
+    fun enable(onReady: (() -> Unit)? = null) {
         if (!machine.beginEnable()) return
         when {
             !eligibility.hasMicrophonePermission() -> failEnable("اجازهٔ میکروفون داده نشده است.")
@@ -129,6 +128,11 @@ class VoiceCompanionController(
                         )
                         registerLockReceiver()
                         startWakeListening()
+                        // The ready callback may start a turn immediately. Do
+                        // not let launchSession cancel this enable coroutine
+                        // through the shared responseJob slot.
+                        responseJob = null
+                        onReady?.invoke()
                     }
                 }
             }
@@ -174,15 +178,11 @@ class VoiceCompanionController(
             startExplicitTurn()
             return
         }
-        enable()
-        scope.launch {
-            val enabledState = state.first { it.phase != VoiceCompanionPhase.ELIGIBILITY_CHECK }
-            if (enabledState.enabled &&
-                enabledState.phase in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)
-            ) {
-                startExplicitTurn()
-            }
-        }
+        // Chain the manual turn from the successful enable transition rather
+        // than racing a second collector against the asynchronous service
+        // startup. This also makes manual activation deterministic after
+        // process recreation and in tests using an unconfined dispatcher.
+        enable(onReady = ::startExplicitTurn)
     }
 
     /** Manual activation is available while local wake/speaker models are blocked. */

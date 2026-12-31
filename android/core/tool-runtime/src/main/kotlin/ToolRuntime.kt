@@ -97,18 +97,12 @@ class DefaultToolRuntime(
         for (permissionId in manifest.permissionIds) {
             if (permissions.state(permissionId) != PermissionState.Granted) return LocalToolResult.PermissionRequired
         }
-        // Some legacy local executors also expose a `confirmed` payload flag.
-        // The runtime remains the authority; it adds this internal marker only
-        // after the caller has supplied the bound approval.
-        val approvedRequest = request.copy(
-            payloadJson = runCatching {
-                org.json.JSONObject(request.payloadJson.ifBlank { "{}" })
-                    .put("confirmed", true)
-                    .toString()
-            }.getOrDefault(request.payloadJson),
-        )
+        // Authorization is metadata at this boundary, not part of the tool
+        // input. Never mutate, enrich, or re-serialize the payload after its
+        // hash has been checked: the executor must receive exactly the input
+        // that the backend approved.
         return try {
-            withTimeout(manifest.timeoutMs) { executor.execute(approvedRequest) }
+            withTimeout(manifest.timeoutMs) { executor.execute(request) }
         } catch (_: TimeoutCancellationException) {
             failure("tool_timeout", "The local tool exceeded its time limit.", retryable = true)
         } catch (cancelled: CancellationException) {

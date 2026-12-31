@@ -63,13 +63,9 @@ class DeviceActionReceiverTest {
     }
 
     @Test
-    fun confirmationRequiredIsPersistedAsPendingAndApprovalResumesSameInvocation() = runBlocking {
-        val transport = RecordingTransport()
-        val runtime = RecordingRuntime(
-            result = LocalToolResult.Success("{}"),
-            approvedResult = LocalToolResult.ConfirmationRequired,
-            followUpResult = LocalToolResult.Success("{\"approved\":true}"),
-        )
+    fun localConfirmationAfterBackendDispatchFailsClosed() = runBlocking {
+        val transport = RecordingTransport(pendingConfirmationAvailable = false)
+        val runtime = RecordingRuntime(result = LocalToolResult.ConfirmationRequired)
         val store = InMemoryExecutionStore()
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
 
@@ -79,28 +75,22 @@ class DeviceActionReceiverTest {
         assertTrue(pending.pending)
         assertEquals(DeviceActionExecutionState.WAITING_CONFIRMATION, store.load("invocation-1")?.state)
         assertEquals(VoiceDeviceActionKind.CONFIRMATION, receiver.pendingDeviceAction.value?.kind)
-        assertTrue(transport.requests.isEmpty())
 
+        // A dispatched action must never create a second local approval path.
+        // Because the backend has no pending confirmation for this action,
+        // approval is rejected and the executor is not called again.
         val approved = receiver.approveDeviceAction(receiver.pendingDeviceAction.value!!)
 
-        assertTrue(approved)
-        assertEquals(0, runtime.calls)
-        assertEquals(2, runtime.approvedCalls)
-        assertTrue(store.cleared.contains("invocation-1"))
-        assertEquals(
-            listOf(
-                "/api/v1/agent/runs/run-1/pending-confirmation",
-                "/api/v1/agent/invocations/invocation-1/confirm",
-                "/api/v1/agent/devices/device-1/results",
-                "/api/v1/agent/devices/device-1/actions/invocation-1/ack",
-            ),
-            transport.requests.map { it.path },
-        )
+        assertFalse(approved)
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(store.load("invocation-1")?.state == DeviceActionExecutionState.WAITING_CONFIRMATION)
+        assertTrue(transport.requests.any { it.path.endsWith("/pending-confirmation") })
+        assertTrue(transport.requests.none { it.path.endsWith("/results") })
     }
 
     @Test
-    fun confirmationRejectionSubmitsTruthfulFailureWithoutExecutingTool() = runBlocking {
-        val transport = RecordingTransport()
+    fun localConfirmationRejectionFailsClosedWithoutBackendConfirmation() = runBlocking {
+        val transport = RecordingTransport(pendingConfirmationAvailable = false)
         val runtime = RecordingRuntime(result = LocalToolResult.ConfirmationRequired)
         val store = InMemoryExecutionStore()
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
@@ -108,10 +98,10 @@ class DeviceActionReceiverTest {
         receiver.receive(action())
         val rejected = receiver.rejectDeviceAction(receiver.pendingDeviceAction.value!!)
 
-        assertTrue(rejected)
+        assertFalse(rejected)
         assertEquals(1, runtime.approvedCalls)
-        assertTrue(transport.requests.any { it.path.endsWith("/reject") })
-        assertEquals(null, receiver.pendingDeviceAction.value)
+        assertTrue(transport.requests.none { it.path.endsWith("/reject") })
+        assertNotNull(receiver.pendingDeviceAction.value)
     }
 
     @Test
@@ -145,11 +135,11 @@ class DeviceActionReceiverTest {
     }
 
     @Test
-    fun permissionGrantCanAdvanceSameInvocationToConfirmationWithoutFailure() = runBlocking {
+    fun permissionGrantExecutesTheSameInvocationWithoutConfirmationBypass() = runBlocking {
         val transport = RecordingTransport()
         val runtime = RecordingRuntime(
             result = LocalToolResult.PermissionRequired,
-            followUpResult = LocalToolResult.ConfirmationRequired,
+            followUpResult = LocalToolResult.Success("{\"permission_granted\":true}"),
             permissionIds = setOf("android.permission.READ_CONTACTS"),
         )
         val store = InMemoryExecutionStore()
@@ -168,11 +158,10 @@ class DeviceActionReceiverTest {
 
         assertTrue(receiver.resolveDevicePermission(permissionPending, granted = true))
 
-        val next = receiver.pendingDeviceAction.value
-        assertNotNull(next)
-        assertEquals(VoiceDeviceActionKind.CONFIRMATION, next?.kind)
-        assertEquals(DeviceActionExecutionState.WAITING_CONFIRMATION, store.load("invocation-1")?.state)
-        assertTrue(transport.requests.isEmpty())
+        assertEquals(null, receiver.pendingDeviceAction.value)
+        assertTrue(store.cleared.contains("invocation-1"))
+        assertTrue(transport.requests.any { it.path.endsWith("/results") })
+        assertTrue(transport.requests.any { it.path.endsWith("/ack") })
     }
 
     @Test
@@ -198,11 +187,7 @@ class DeviceActionReceiverTest {
     @Test
     fun redeliveryWithFreshClaimDoesNotExecuteInitialToolTwice() = runBlocking {
         val transport = RecordingTransport()
-        val runtime = RecordingRuntime(
-            result = LocalToolResult.Success("{}"),
-            approvedResult = LocalToolResult.ConfirmationRequired,
-            followUpResult = LocalToolResult.Success("{\"ok\":true}"),
-        )
+        val runtime = RecordingRuntime(result = LocalToolResult.PermissionRequired)
         val store = InMemoryExecutionStore()
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
 
@@ -213,9 +198,8 @@ class DeviceActionReceiverTest {
         assertEquals(0, runtime.calls)
         assertEquals("claim-2", store.load("invocation-1")?.action?.claimId)
 
-        assertTrue(receiver.approveDeviceAction(receiver.pendingDeviceAction.value!!))
-        assertEquals(2, runtime.approvedCalls)
-        assertTrue(transport.requests.first { it.path.endsWith("/results") }.bodyJson?.contains("claim-2") == true)
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(transport.requests.none { it.path.endsWith("/results") })
     }
 
     @Test
@@ -289,7 +273,9 @@ class DeviceActionReceiverTest {
         override suspend fun requestPermission(permissionId: String): PermissionState = current
     }
 
-    private class RecordingTransport : HamsafarApiTransport {
+    private class RecordingTransport(
+        private val pendingConfirmationAvailable: Boolean = true,
+    ) : HamsafarApiTransport {
         val requests = mutableListOf<ApiRequest>()
         override suspend fun execute(request: ApiRequest): AppResult<ApiResponse> {
             requests += request
@@ -297,8 +283,8 @@ class DeviceActionReceiverTest {
                 request.method == "GET" && request.path.contains("/pending-confirmation") ->
                     AppResult.Success(
                         ApiResponse(
-                            200,
-                            """{"run_id":"run-1","invocation_id":"invocation-1","confirmation_id":"confirmation-1","status":"pending","bound_input_hash":"${sha256("{\"text\":\"hello\"}")}","token":"token-1","expires_at":"${Instant.now().plusSeconds(60)}"}""",
+                            if (pendingConfirmationAvailable) 200 else 404,
+                            if (pendingConfirmationAvailable) """{"run_id":"run-1","invocation_id":"invocation-1","confirmation_id":"confirmation-1","status":"pending","bound_input_hash":"${sha256("{\"text\":\"hello\"}")}","token":"token-1","expires_at":"${Instant.now().plusSeconds(60)}"}""" else "{}",
                         ),
                     )
                 request.method == "GET" -> AppResult.Success(ApiResponse(200, "{\"items\":[]}"))

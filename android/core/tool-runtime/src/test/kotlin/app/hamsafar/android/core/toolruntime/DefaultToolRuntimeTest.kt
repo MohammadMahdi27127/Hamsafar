@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
@@ -139,5 +140,77 @@ class DefaultToolRuntimeTest {
         )
         assertTrue(allowed is LocalToolResult.Success)
         assertTrue(executed)
+    }
+    @Test fun authorizedExecutionPassesTheExactOriginalPayloadToTheExecutor() = runBlocking {
+        var received: LocalToolRequest? = null
+        val runtime = DefaultToolRuntime(
+            listOf(object : LocalToolExecutor {
+                override val manifest = LocalToolManifest(
+                    toolId = "read.tool", schemaVersion = 1,
+                    titleKey = "read.tool", descriptionKey = "read.tool",
+                    requiresConfirmation = false,
+                )
+                override suspend fun execute(request: LocalToolRequest): LocalToolResult {
+                    received = request
+                    return LocalToolResult.Success("ok")
+                }
+            }),
+            Permissions(emptyMap()),
+        )
+        val original = request().copy(payloadJson = "{\"b\":2,\"a\":1}")
+
+        val result = runtime.invokeAuthorized(
+            original,
+            ToolExecutionAuthorization(original.requestId, canonicalHash(original.payloadJson)),
+        )
+
+        assertTrue(result is LocalToolResult.Success)
+        assertSame(original, received)
+        assertEquals("{\"b\":2,\"a\":1}", received?.payloadJson)
+    }
+
+    @Test fun userSuppliedConfirmedFieldCannotAuthorizeNormalInvoke() = runBlocking {
+        var executed = false
+        val runtime = DefaultToolRuntime(
+            listOf(tool(requiresConfirmation = true) { executed = true; LocalToolResult.Success("bad") }),
+            Permissions(emptyMap()),
+        )
+        val requestWithUserField = request().copy(payloadJson = "{\"confirmed\":true}")
+
+        assertEquals(LocalToolResult.ConfirmationRequired, runtime.invoke(requestWithUserField))
+        assertTrue(!executed)
+    }
+
+    @Test fun executorIsNotCalledAfterAuthorizationFailure() = runBlocking {
+        var executed = false
+        val runtime = DefaultToolRuntime(
+            listOf(tool { executed = true; LocalToolResult.Success("bad") }),
+            Permissions(emptyMap()),
+        )
+        val request = request().copy(payloadJson = "{\"value\":1}")
+
+        val result = runtime.invokeAuthorized(
+            request,
+            ToolExecutionAuthorization("wrong", canonicalHash(request.payloadJson)),
+        )
+
+        assertTrue(result is LocalToolResult.Failure)
+        assertTrue(!executed)
+    }
+
+    private fun canonicalHash(raw: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(canonicalJson(org.json.JSONObject(raw)).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun canonicalJson(value: Any?): String = when (value) {
+        org.json.JSONObject.NULL, null -> "null"
+        is org.json.JSONObject -> value.keys().asSequence().toList().sorted().joinToString(",", "{", "}") { key ->
+            org.json.JSONObject.quote(key) + ":" + canonicalJson(value.get(key))
+        }
+        is org.json.JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonicalJson(value.get(it)) }
+        is String -> org.json.JSONObject.quote(value)
+        is Boolean, is Number -> value.toString()
+        else -> org.json.JSONObject.quote(value.toString())
     }
 }

@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,7 +56,7 @@ class VoiceCompanionControllerAndroidTest {
     @Test
     fun controllerPublishesOnlyMachineState_andMultipleSessionsFenceCallbacks() = runBlocking {
         controller.enable()
-        assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
+        assertEquals(VoiceCompanionPhase.ARMED, controller.state.value.phase)
         assertTrue(controller.state.value.enabled)
 
         controller.startExplicitTurn()
@@ -79,7 +81,7 @@ class VoiceCompanionControllerAndroidTest {
     }
 
     @Test
-    fun manualActivationWorksWhenWakeAndSpeakerModelsAreUnavailable() {
+    fun manualActivationWorksWhenWakeAndSpeakerModelsAreUnavailable() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manualService = FakeService()
         val manualRecognizer = FakeRecognizer()
@@ -95,6 +97,13 @@ class VoiceCompanionControllerAndroidTest {
 
         try {
             manualController.activateManually()
+            try {
+                withTimeout(2_000L) {
+                    manualController.state.first { it.phase == VoiceCompanionPhase.LISTENING }
+                }
+            } catch (failure: Throwable) {
+                throw AssertionError("manual activation stopped at ${manualController.state.value}", failure)
+            }
             assertEquals(VoiceCompanionPhase.LISTENING, manualController.state.value.phase)
             assertTrue(manualService.active)
             assertTrue(manualRecognizer.active)
@@ -275,10 +284,12 @@ class VoiceCompanionControllerAndroidTest {
     }
 
     private class FakeSpeech : VoiceSpeechSynthesizer {
+        override var onStarted: () -> Unit = {}
         override var onDone: () -> Unit = {}
         override var onError: () -> Unit = {}
         var completeSynchronously = false
         override fun speak(text: String): Boolean {
+            onStarted()
             if (completeSynchronously) onDone()
             return true
         }

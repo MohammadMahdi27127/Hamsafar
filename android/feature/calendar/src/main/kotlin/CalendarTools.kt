@@ -5,13 +5,11 @@ package app.hamsafar.android.feature.calendar
  *
  * Provider-neutral executors over [LocalCalendarRepository] only —
  * the AI never touches Room/SQL directly. Read tools execute
- * immediately; create/update/delete return
- * [app.hamsafar.android.core.toolapi.LocalToolResult.ConfirmationRequired]
- * until the payload carries `"confirmed": true` (the runtime/UX
- * confirmation step owned by :core:tool-runtime / chat). There is no
- * ToolRuntime implementation in the app yet, so these executors are
- * the contract surface the future runtime/registry will call; no
- * chat wiring is faked.
+ * immediately. Create/update/delete are marked as confirmation-required in
+ * their trusted manifests. The shared ToolRuntime owns that gate; an
+ * authorized device action reaches these executors with the original payload
+ * unchanged. Executors must not accept a model-controlled `confirmed` field
+ * as an authorization signal.
  *
  * Payloads use canonical storage coordinates (epoch_day / epoch-ms);
  * converting a user's words ("فردا", "عید نوروز") into epoch days is
@@ -183,8 +181,6 @@ fun calendarToolExecutors(
         )
     }
 
-    fun confirmed(p: Map<String, Any?>): Boolean = p["confirmed"] == true
-
     return listOf(
         CalendarTool(manifest(CalendarToolIds.GET_TODAY, confirmation = false)) { p ->
             val zone = zoneOf(p)
@@ -258,7 +254,6 @@ fun calendarToolExecutors(
             success(mapOf("conflicts" to conflicts.map { eventToMap(it) }))
         },
         CalendarTool(manifest(CalendarToolIds.CREATE_EVENT, confirmation = true)) { p ->
-            if (!confirmed(p)) return@CalendarTool LocalToolResult.ConfirmationRequired
             val zone = zoneOf(p)
             val draft = parseDraft(p, zone)
                 ?: return@CalendarTool failure("invalid_event", "Event payload is incomplete or invalid.")
@@ -266,7 +261,6 @@ fun calendarToolExecutors(
             success(mapOf("event" to eventToMap(saved)))
         },
         CalendarTool(manifest(CalendarToolIds.UPDATE_EVENT, confirmation = true)) { p ->
-            if (!confirmed(p)) return@CalendarTool LocalToolResult.ConfirmationRequired
             val id = (p["id"] as? String).orEmpty()
             if (id.isBlank()) return@CalendarTool failure("missing_id", "Event id is required.")
             val zone = zoneOf(p)
@@ -280,7 +274,6 @@ fun calendarToolExecutors(
             success(mapOf("event" to eventToMap(saved)))
         },
         CalendarTool(manifest(CalendarToolIds.DELETE_EVENT, confirmation = true)) { p ->
-            if (!confirmed(p)) return@CalendarTool LocalToolResult.ConfirmationRequired
             val id = (p["id"] as? String).orEmpty()
             if (id.isBlank()) return@CalendarTool failure("missing_id", "Event id is required.")
             val deleted = repository.deleteEvent(id)

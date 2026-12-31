@@ -80,16 +80,10 @@ class CalendarToolsTest {
     fun writeToolsRequireConfirmation() = runBlocking {
         val (events, _, tools) = setup()
         val payload = """{"title":"جلسه","epoch_day":$day,"all_day":true}"""
-        val unconfirmed = tool(tools, CalendarToolIds.CREATE_EVENT).execute(
-            request(CalendarToolIds.CREATE_EVENT, payload)
-        )
-        assertEquals(LocalToolResult.ConfirmationRequired, unconfirmed)
-        assertEquals(0, events.rows.size)
-
-        val confirmed = tool(tools, CalendarToolIds.CREATE_EVENT).execute(
-            request(CalendarToolIds.CREATE_EVENT, payload.dropLast(1) + ""","confirmed":true}""")
-        )
-        assertTrue(confirmed is LocalToolResult.Success)
+        val executor = tool(tools, CalendarToolIds.CREATE_EVENT)
+        assertTrue(executor.manifest.requiresConfirmation)
+        val executed = executor.execute(request(CalendarToolIds.CREATE_EVENT, payload))
+        assertTrue(executed is LocalToolResult.Success)
         assertEquals(1, events.rows.size)
     }
 
@@ -97,18 +91,15 @@ class CalendarToolsTest {
     fun deleteRequiresConfirmationAndSoftDeletes() = runBlocking {
         val (events, _, tools) = setup()
         val create = tool(tools, CalendarToolIds.CREATE_EVENT).execute(
-            request(CalendarToolIds.CREATE_EVENT, """{"title":"رویداد","epoch_day":$day,"all_day":true,"confirmed":true}""")
+            request(CalendarToolIds.CREATE_EVENT, """{"title":"رویداد","epoch_day":$day,"all_day":true}""")
         )
         assertTrue(create is LocalToolResult.Success)
         val id = events.rows.keys.single()
 
-        val unconfirmed = tool(tools, CalendarToolIds.DELETE_EVENT).execute(
+        val executor = tool(tools, CalendarToolIds.DELETE_EVENT)
+        assertTrue(executor.manifest.requiresConfirmation)
+        val confirmed = executor.execute(
             request(CalendarToolIds.DELETE_EVENT, """{"id":"$id"}""")
-        )
-        assertEquals(LocalToolResult.ConfirmationRequired, unconfirmed)
-
-        val confirmed = tool(tools, CalendarToolIds.DELETE_EVENT).execute(
-            request(CalendarToolIds.DELETE_EVENT, """{"id":"$id","confirmed":true}""")
         )
         assertTrue(confirmed is LocalToolResult.Success)
         assertEquals(0, events.listVisible().size)
@@ -122,7 +113,7 @@ class CalendarToolsTest {
         val create = tool(tools, CalendarToolIds.CREATE_EVENT).execute(
             request(
                 CalendarToolIds.CREATE_EVENT,
-                """{"title":"جلسه صبح","epoch_day":$day,"all_day":false,"start_at_epoch_ms":$startMs,"end_at_epoch_ms":$endMs,"confirmed":true}"""
+                """{"title":"جلسه صبح","epoch_day":$day,"all_day":false,"start_at_epoch_ms":$startMs,"end_at_epoch_ms":$endMs}"""
             )
         )
         assertTrue(create is LocalToolResult.Success)
@@ -144,7 +135,7 @@ class CalendarToolsTest {
     fun invalidTimedEventRejected() = runBlocking {
         val (_, _, tools) = setup()
         val result = tool(tools, CalendarToolIds.CREATE_EVENT).execute(
-            request(CalendarToolIds.CREATE_EVENT, """{"title":"ناقص","epoch_day":$day,"all_day":false,"confirmed":true}""")
+            request(CalendarToolIds.CREATE_EVENT, """{"title":"ناقص","epoch_day":$day,"all_day":false}""")
         )
         assertTrue(result is LocalToolResult.Failure)
     }
