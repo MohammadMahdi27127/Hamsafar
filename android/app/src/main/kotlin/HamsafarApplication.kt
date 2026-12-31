@@ -174,6 +174,11 @@ class HamsafarApplication : Application(), Configuration.Provider {
 
         if (sessionManager != null) {
             sessionManager.addAccountScopeListener { previousOwnerKey, currentOwnerKey ->
+                // Fence the long-lived voice gateway synchronously before any
+                // account-scoped recovery or polling can start. This cancels
+                // stale streams and invalidates their callbacks; the durable
+                // namespace cleanup below remains account-specific.
+                container.voiceConversationGateway.onAccountScopeChanged(currentOwnerKey)
                 stopDevicePolling()
                 if (currentOwnerKey != null) restartDevicePolling()
                 applicationScope.launch {

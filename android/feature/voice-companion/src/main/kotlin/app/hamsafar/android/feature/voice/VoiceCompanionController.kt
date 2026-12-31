@@ -8,9 +8,11 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates one Voice Companion session through the single authoritative
@@ -37,6 +39,7 @@ class VoiceCompanionController(
     private val machine: VoiceCompanionStateMachine = VoiceCompanionStateMachine(),
     private val deviceActionGateway: VoiceDeviceActionGateway? = null,
     private val requestDevicePermission: (String) -> Unit = {},
+    private val speechStartTimeoutMs: Long = DEFAULT_SPEECH_START_TIMEOUT_MS,
 ) {
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(VoiceCompanionPreferences.PREFERENCES_NAME, Context.MODE_PRIVATE)
@@ -48,6 +51,7 @@ class VoiceCompanionController(
     private var recoveryJob: Job? = null
     private var recoveryGeneration: Long = 0L
     private var cancelJob: Job? = null
+    private var speechStartJob: Job? = null
     private var wakeJob: Job? = null
     /** True while the original Agent run is waiting for an Android action result. */
     private var deviceContinuationActive = false
@@ -238,6 +242,8 @@ class VoiceCompanionController(
         cancelBackendTurnIfNeeded()
         responseJob?.cancel()
         responseJob = null
+        speechStartJob?.cancel()
+        speechStartJob = null
         recoveryGeneration += 1
         recoveryJob?.cancel()
         recoveryJob = null
@@ -266,6 +272,8 @@ class VoiceCompanionController(
         // durable AgentRun untouched so the next controller can reconcile it.
         responseJob?.cancel()
         responseJob = null
+        speechStartJob?.cancel()
+        speechStartJob = null
         recoveryGeneration += 1
         recoveryJob?.cancel()
         recoveryJob = null
@@ -463,6 +471,8 @@ class VoiceCompanionController(
         deviceContinuationActive = false
         responseJob?.cancel()
         responseJob = null
+        speechStartJob?.cancel()
+        speechStartJob = null
         recoveryGeneration += 1
         recoveryJob?.cancel()
         recoveryJob = null
@@ -790,10 +800,50 @@ class VoiceCompanionController(
 
     /** Reports SPEAKING only once TTS accepted playback and returns to STANDBY when it finishes. */
     private fun speakAnswer(answer: String, id: Long) {
-        speech.onStarted = { machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING) }
-        speech.onDone = { machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) } }
-        speech.onError = { machine.fail("پخش پاسخ صوتی روی این دستگاه انجام نشد.", id) }
-        if (!speech.speak(answer)) machine.fail("تبدیل متن به گفتار فارسی روی این دستگاه در دسترس نیست.", id)
+        speechStartJob?.cancel()
+        speechStartJob = null
+        val playbackPending = AtomicBoolean(true)
+        val callbackActive = AtomicBoolean(true)
+        speech.onStarted = {
+            if (callbackActive.get()) {
+                playbackPending.set(false)
+                speechStartJob?.cancel()
+                speechStartJob = null
+                machine.transitionForGeneration(id, VoiceCompanionPhase.SPEAKING)
+            }
+        }
+        speech.onDone = {
+            if (callbackActive.compareAndSet(true, false)) {
+                playbackPending.set(false)
+                speechStartJob?.cancel()
+                speechStartJob = null
+                machine.transitionForGeneration(id, VoiceCompanionPhase.STANDBY) { current -> current.copy(error = null) }
+            }
+        }
+        speech.onError = {
+            if (callbackActive.compareAndSet(true, false)) {
+                playbackPending.set(false)
+                speechStartJob?.cancel()
+                speechStartJob = null
+                machine.fail("پخش پاسخ صوتی روی این دستگاه انجام نشد.", id)
+            }
+        }
+        speechStartJob = scope.launch {
+            delay(speechStartTimeoutMs)
+            if (playbackPending.compareAndSet(true, false)) {
+                callbackActive.set(false)
+                if (machine.accepts(id)) {
+                    machine.fail("پخش پاسخ صوتی روی این دستگاه آغاز نشد.", id)
+                }
+            }
+        }
+        if (!speech.speak(answer)) {
+            callbackActive.set(false)
+            playbackPending.set(false)
+            speechStartJob?.cancel()
+            speechStartJob = null
+            machine.fail("تبدیل متن به گفتار فارسی روی این دستگاه در دسترس نیست.", id)
+        }
     }
 
     private fun stopCaptureOnly() {
@@ -833,5 +883,7 @@ class VoiceCompanionController(
 
     private companion object {
         const val KEY_ENABLED = "enabled"
+        /** Prevent a missing native TTS onStarted callback from hanging a turn forever. */
+        const val DEFAULT_SPEECH_START_TIMEOUT_MS = 15_000L
     }
 }

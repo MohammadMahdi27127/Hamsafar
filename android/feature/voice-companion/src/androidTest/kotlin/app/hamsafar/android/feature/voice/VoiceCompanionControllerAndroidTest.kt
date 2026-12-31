@@ -47,6 +47,7 @@ class VoiceCompanionControllerAndroidTest {
             service = service,
             eligibility = eligibility,
             machine = machine,
+            speechStartTimeoutMs = 50L,
         )
     }
 
@@ -62,12 +63,12 @@ class VoiceCompanionControllerAndroidTest {
         controller.startExplicitTurn()
         val firstSession = controller.state.value.sessionId
         assertEquals(VoiceCompanionPhase.LISTENING, controller.state.value.phase)
-        recognizer.emitPartial("???? ???")
-        assertEquals("???? ???", controller.state.value.transcript)
-        recognizer.emitFinal("??????? ???")
+        recognizer.emitPartial("سلام دنیا")
+        assertEquals("سلام دنیا", controller.state.value.transcript)
+        recognizer.emitFinal("امروز هوا خوبه")
         assertEquals(VoiceCompanionPhase.AGENT_PROCESSING, controller.state.value.phase)
-        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
-        assertEquals("???? ???", controller.state.value.assistantText)
+        gateway.emit(VoiceConversationEvent.Delta("سلام دنیا"))
+        assertEquals("سلام دنیا", controller.state.value.assistantText)
 
         controller.stop()
         assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
@@ -76,7 +77,7 @@ class VoiceCompanionControllerAndroidTest {
         controller.startExplicitTurn()
         val secondSession = controller.state.value.sessionId
         assertTrue(secondSession > firstSession)
-        gateway.emit(VoiceConversationEvent.Delta("?????"))
+        gateway.emit(VoiceConversationEvent.Delta("پیام کهنه"))
         assertEquals("", controller.state.value.assistantText)
     }
 
@@ -116,10 +117,10 @@ class VoiceCompanionControllerAndroidTest {
     fun cancellationDuringAgentProcessingInvalidatesPendingEvents() = runBlocking {
         controller.enable()
         controller.startExplicitTurn()
-        recognizer.emitFinal("??????")
+        recognizer.emitFinal("سلام")
         val session = controller.state.value.sessionId
         controller.stop()
-        gateway.emit(VoiceConversationEvent.Delta("????? ????? ???? ???"))
+        gateway.emit(VoiceConversationEvent.Delta("این پیام نباید برسد"))
         assertFalse(machine.accepts(session))
         assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
         assertEquals("", controller.state.value.assistantText)
@@ -130,20 +131,35 @@ class VoiceCompanionControllerAndroidTest {
         speech.completeSynchronously = true
         controller.enable()
         controller.startExplicitTurn()
-        recognizer.emitFinal("???")
-        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
+        recognizer.emitFinal("سلام")
+        gateway.emit(VoiceConversationEvent.Delta("سلام دنیا"))
         gateway.emit(VoiceConversationEvent.Completed)
 
         assertEquals(VoiceCompanionPhase.STANDBY, controller.state.value.phase)
-        assertEquals("???? ???", controller.state.value.assistantText)
+        assertEquals("سلام دنیا", controller.state.value.assistantText)
+    }
+
+    @Test
+    fun missingSpeechStartedCallbackFailsTheTurnInsteadOfHanging() = runBlocking {
+        speech.neverStarts = true
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("سلام")
+        gateway.emit(VoiceConversationEvent.Delta("سلام دنیا"))
+        gateway.emit(VoiceConversationEvent.Completed)
+
+        withTimeout(1_000L) {
+            controller.state.first { it.phase == VoiceCompanionPhase.ERROR }
+        }
+        assertEquals("پخش پاسخ صوتی روی این دستگاه آغاز نشد.", controller.state.value.error)
     }
 
     @Test
     fun cancellationDuringSpeechInvalidatesCompletionCallback() = runBlocking {
         controller.enable()
         controller.startExplicitTurn()
-        recognizer.emitFinal("???")
-        gateway.emit(VoiceConversationEvent.Delta("???? ???"))
+        recognizer.emitFinal("سلام")
+        gateway.emit(VoiceConversationEvent.Delta("سلام دنیا"))
         gateway.emit(VoiceConversationEvent.Completed)
         assertEquals(VoiceCompanionPhase.SPEAKING, controller.state.value.phase)
 
@@ -288,7 +304,9 @@ class VoiceCompanionControllerAndroidTest {
         override var onDone: () -> Unit = {}
         override var onError: () -> Unit = {}
         var completeSynchronously = false
+        var neverStarts = false
         override fun speak(text: String): Boolean {
+            if (neverStarts) return true
             onStarted()
             if (completeSynchronously) onDone()
             return true

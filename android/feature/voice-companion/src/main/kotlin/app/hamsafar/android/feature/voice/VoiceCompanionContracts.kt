@@ -296,6 +296,13 @@ interface VoiceConversationGateway {
     /** Reset only the active voice conversation identity; no run is replayed. */
     fun startNewConversation() = Unit
 
+    /**
+     * Fence in-flight voice work when the authenticated account changes.
+     * Implementations must not clear the newly selected account's durable
+     * namespace; they only invalidate transient state and stale callbacks.
+     */
+    fun onAccountScopeChanged(currentOwnerKey: String?) = Unit
+
     /** Reconcile the durable voice run after process recreation/resume. */
     suspend fun recoverActiveRun(): VoiceRecoveryResult = VoiceRecoveryResult.None
 

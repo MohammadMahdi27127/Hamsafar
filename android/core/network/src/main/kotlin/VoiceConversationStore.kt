@@ -15,6 +15,11 @@ interface VoiceConversationStore {
     fun load(): String?
     fun save(conversationId: String)
     fun clear()
+
+    /** Explicit namespace operations used when an account can change mid-call. */
+    fun loadForOwner(ownerKey: String?): String? = load()
+    fun saveForOwner(ownerKey: String?, conversationId: String) = save(conversationId)
+    fun clearForOwner(ownerKey: String?) = clear()
 }
 
 /** In-memory implementation for JVM tests and non-persistent callers. */
@@ -29,6 +34,16 @@ class InMemoryVoiceConversationStore(initial: String? = null) : VoiceConversatio
 
     override fun clear() {
         value = null
+    }
+
+    override fun loadForOwner(ownerKey: String?): String? = value
+
+    override fun saveForOwner(ownerKey: String?, conversationId: String) {
+        save(conversationId)
+    }
+
+    override fun clearForOwner(ownerKey: String?) {
+        clear()
     }
 }
 
@@ -46,14 +61,20 @@ class InMemoryAccountScopedVoiceConversationStore(
     override fun load(): String? = values[namespace()]
 
     override fun save(conversationId: String) {
-        conversationId.trim().takeIf { it.isNotBlank() }?.let { values[namespace()] = it }
+        saveForOwner(ownerKeyProvider(), conversationId)
     }
 
     override fun clear() {
-        values.remove(namespace())
+        clearForOwner(ownerKeyProvider())
     }
 
-    fun clearForOwner(ownerKey: String?) {
+    override fun loadForOwner(ownerKey: String?): String? = values[ownerKey ?: "preauth"]
+
+    override fun saveForOwner(ownerKey: String?, conversationId: String) {
+        conversationId.trim().takeIf { it.isNotBlank() }?.let { values[ownerKey ?: "preauth"] = it }
+    }
+
+    override fun clearForOwner(ownerKey: String?) {
         values.remove(ownerKey ?: "preauth")
     }
 }
@@ -65,23 +86,33 @@ class SharedPreferencesVoiceConversationStore(
 ) : VoiceConversationStore {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun key(): String = "${ownerKeyProvider() ?: PREAUTH_NAMESPACE}::$ACTIVE_KEY"
+    private fun key(): String = keyForOwner(ownerKeyProvider())
 
-    override fun load(): String? = prefs.getString(key(), null)?.takeIf { it.isNotBlank() }
+    private fun keyForOwner(ownerKey: String?): String =
+        "${ownerKey ?: PREAUTH_NAMESPACE}::$ACTIVE_KEY"
+
+    override fun load(): String? = loadForOwner(ownerKeyProvider())
 
     override fun save(conversationId: String) {
-        val clean = conversationId.trim()
-        if (clean.isBlank()) return
-        prefs.edit().putString(key(), clean).apply()
+        saveForOwner(ownerKeyProvider(), conversationId)
     }
 
     override fun clear() {
-        prefs.edit().remove(key()).apply()
+        clearForOwner(ownerKeyProvider())
+    }
+
+    override fun loadForOwner(ownerKey: String?): String? =
+        prefs.getString(keyForOwner(ownerKey), null)?.takeIf { it.isNotBlank() }
+
+    override fun saveForOwner(ownerKey: String?, conversationId: String) {
+        val clean = conversationId.trim()
+        if (clean.isBlank()) return
+        prefs.edit().putString(keyForOwner(ownerKey), clean).apply()
     }
 
     /** Clears a specific account namespace even after the active owner changed. */
-    fun clearForOwner(ownerKey: String?) {
-        prefs.edit().remove("${ownerKey ?: PREAUTH_NAMESPACE}::$ACTIVE_KEY").apply()
+    override fun clearForOwner(ownerKey: String?) {
+        prefs.edit().remove(keyForOwner(ownerKey)).apply()
     }
 
     companion object {

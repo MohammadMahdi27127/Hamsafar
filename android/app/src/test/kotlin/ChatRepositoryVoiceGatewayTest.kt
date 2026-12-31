@@ -16,10 +16,14 @@ import app.hamsafar.android.core.network.InMemoryAccountScopedVoiceConversationS
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.voice.VoiceConversationEvent
 import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -99,19 +103,28 @@ class ChatRepositoryVoiceGatewayTest {
                 ),
             ),
         )
-        ChatRepositoryVoiceGateway(ChatRepository(firstProvider), store)
-            .streamResponse("account A").toList()
+        ChatRepositoryVoiceGateway(
+            ChatRepository(firstProvider),
+            store,
+            ownerKeyProvider = { owner },
+        ).streamResponse("account A").toList()
 
         owner = "account-b"
         val secondProvider = RecordingProvider(events = flowOf(ChatStreamEvent.Done))
-        ChatRepositoryVoiceGateway(ChatRepository(secondProvider), store)
-            .streamResponse("account B").toList()
+        ChatRepositoryVoiceGateway(
+            ChatRepository(secondProvider),
+            store,
+            ownerKeyProvider = { owner },
+        ).streamResponse("account B").toList()
         assertEquals(null, secondProvider.requests.single().conversationId)
 
         owner = "account-a"
         val thirdProvider = RecordingProvider(events = flowOf(ChatStreamEvent.Done))
-        ChatRepositoryVoiceGateway(ChatRepository(thirdProvider), store)
-            .streamResponse("account A again").toList()
+        ChatRepositoryVoiceGateway(
+            ChatRepository(thirdProvider),
+            store,
+            ownerKeyProvider = { owner },
+        ).streamResponse("account A again").toList()
         assertEquals("conversation-a", thirdProvider.requests.single().conversationId)
     }
 
@@ -138,6 +151,63 @@ class ChatRepositoryVoiceGatewayTest {
         gateway.streamResponse("account B").toList()
 
         assertEquals(null, provider.requests[1].conversationId)
+    }
+
+    @Test fun accountSwitchDuringActiveStreamCancelsOldCallbacksAndFencesNewNamespace() = runBlocking {
+        var owner: String? = "account-a"
+        val store = InMemoryAccountScopedVoiceConversationStore { owner }
+        val events = MutableSharedFlow<ChatStreamEvent>(extraBufferCapacity = 8)
+        val requestStarted = CompletableDeferred<Unit>()
+        val provider = RecordingProvider(events = events, requestStarted = requestStarted)
+        val gateway = ChatRepositoryVoiceGateway(
+            ChatRepository(provider),
+            conversationStore = store,
+            ownerKeyProvider = { owner },
+        )
+
+        val stream = launch { gateway.streamResponse("account A").toList() }
+        requestStarted.await()
+        owner = "account-b"
+        gateway.onAccountScopeChanged(owner)
+        events.emit(
+            ChatStreamEvent.WaitingForUser(
+                status = "awaiting_device",
+                invocationId = "old-invocation",
+                runId = "old-run",
+                conversationId = "conversation-a",
+            ),
+        )
+        stream.join()
+
+        assertTrue(stream.isCancelled)
+        assertEquals(null, store.loadForOwner("account-b"))
+        assertEquals(null, store.loadForOwner("account-a"))
+
+        val newProvider = RecordingProvider(events = flowOf(ChatStreamEvent.Done))
+        val newGateway = ChatRepositoryVoiceGateway(
+            ChatRepository(newProvider),
+            conversationStore = store,
+            ownerKeyProvider = { owner },
+        )
+        newGateway.streamResponse("account B").toList()
+        assertEquals(null, newProvider.requests.single().conversationId)
+    }
+
+    @Test fun accountSwitchPreventsCancellationOfPreviousAccountRun() = runBlocking {
+        var owner: String? = "account-a"
+        val store = InMemoryAccountScopedVoiceConversationStore { owner }
+        val provider = RecordingProvider(events = flowOf(ChatStreamEvent.Done), cancelResult = true)
+        val gateway = ChatRepositoryVoiceGateway(
+            ChatRepository(provider),
+            conversationStore = store,
+            ownerKeyProvider = { owner },
+        )
+        gateway.startNewConversation()
+        owner = "account-b"
+        gateway.onAccountScopeChanged(owner)
+
+        assertFalse(gateway.cancelActiveTurn())
+        assertEquals(0, provider.cancelCalls)
     }
 
     @Test fun explicitNewConversationClearsDurableIdentity() = runBlocking {
@@ -384,6 +454,7 @@ class ChatRepositoryVoiceGatewayTest {
         private val events: Flow<ChatStreamEvent>,
         private val recoveryResults: ArrayDeque<ChatRecoveryResult> = ArrayDeque(),
         private val cancelResult: Boolean = false,
+        private val requestStarted: CompletableDeferred<Unit>? = null,
     ) : ResumableChatCompletionProvider, ConfirmationHandler {
         var request: ChatCompletionRequest? = null
         val requests = mutableListOf<ChatCompletionRequest>()
@@ -398,6 +469,7 @@ class ChatRepositoryVoiceGatewayTest {
         override fun stream(request: ChatCompletionRequest): Flow<ChatStreamEvent> {
             this.request = request
             requests += request
+            requestStarted?.complete(Unit)
             return events
         }
 

@@ -12,10 +12,12 @@ import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
 import app.hamsafar.android.feature.voice.VoicePendingConfirmation
 import app.hamsafar.android.feature.voice.VoiceRecoveryResult
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.coroutineContext
 
 /**
  * Adapter that routes a voice transcript through the existing ChatRepository
@@ -38,6 +40,11 @@ class ChatRepositoryVoiceGateway(
     private val recoveryMutex = Mutex()
     private val accountScopeLock = Any()
     private var scopedOwnerKey: String? = ownerKeyProvider()
+    private var scopeGeneration: Long = 0L
+    @Volatile
+    private var activeStreamJob: Job? = null
+    @Volatile
+    private var activeStreamOwnerKey: String? = null
 
     private var pending: PendingConfirmation? = null
     /** Backend conversation identity retained across spoken turns and process death. */
@@ -47,123 +54,161 @@ class ChatRepositoryVoiceGateway(
     /** Conversation whose already-dispatched device action must resume the run. */
     private var deviceActionConversationId: String? = null
 
+    private data class ScopeSnapshot(
+        val ownerKey: String?,
+        val generation: Long,
+        val conversationId: String?,
+    )
+
     override fun streamResponse(transcript: String): Flow<VoiceConversationEvent> = flow {
-        ensureAccountScope()
-        val ownerAtStart = ownerKeyProvider()
+        val snapshot = beginScopeOperation(loadConversation = true)
+        val ownerAtStart = snapshot.ownerKey
+        val streamJob = coroutineContext[Job]
+        if (!registerActiveStream(snapshot, streamJob)) return@flow
+
         pending = null
         resolvedPending = null
         deviceActionConversationId = null
-        conversationId = conversationId ?: conversationStore?.load()
-
-        val messages = listOf(ChatProviderMessage(ChatRole.USER, transcript))
-        repository.streamConversation(messages, conversationId = conversationId).collect { event ->
-            // A session/account switch invalidates callbacks from the old
-            // request. Do not let an old run repopulate the new account's
-            // conversation identity or UI event stream.
-            if (ownerKeyProvider() != ownerAtStart) return@collect
-            when (event) {
-                is ChatRepository.Event.Delta -> emit(VoiceConversationEvent.Delta(event.text))
-                ChatRepository.Event.Done -> emit(VoiceConversationEvent.Completed)
-                is ChatRepository.Event.Failed -> {
-                    if (event.code == "ai_conversation_unavailable") {
-                        startNewConversation()
-                    }
-                    emit(VoiceConversationEvent.Failed(event.safeMessage))
-                }
-                is ChatRepository.Event.WaitingForUser -> {
-                    rememberConversation(event.confirmation.conversationId)
-                    pending = event.confirmation
-                    val voicePending = event.confirmation.toVoicePendingConfirmation()
-                    when (event.confirmation.kind) {
-                        app.hamsafar.android.feature.chat.PendingActionKind.CONFIRMATION ->
-                            emit(
-                                VoiceConversationEvent.ConfirmationRequired(
-                                    summary = event.confirmation.summary
-                                        ?: "This operation requires your explicit confirmation.",
-                                    pending = voicePending,
-                                ),
-                            )
-                        app.hamsafar.android.feature.chat.PendingActionKind.DEVICE_ACTION -> {
-                            deviceActionConversationId = event.confirmation.conversationId
-                            // awaiting_device is not a local confirmation. The
-                            // receiver has already been authorized by Backend;
-                            // the UI must show execution/reconciliation, not ask
-                            // for a second approval.
-                            emit(
-                                VoiceConversationEvent.DeviceActionRequired(
-                                    summary = event.confirmation.summary
-                                        ?: "I am executing the device tool.",
-                                    pending = voicePending,
-                                ),
-                            )
+        try {
+            val messages = listOf(ChatProviderMessage(ChatRole.USER, transcript))
+            repository.streamConversation(messages, conversationId = snapshot.conversationId).collect { event ->
+                // A session/account switch invalidates callbacks from the old
+                // request. Do not let an old run repopulate the new account's
+                // conversation identity or UI event stream.
+                if (!isCurrentScope(snapshot)) return@collect
+                when (event) {
+                    is ChatRepository.Event.Delta -> emit(VoiceConversationEvent.Delta(event.text))
+                    ChatRepository.Event.Done -> emit(VoiceConversationEvent.Completed)
+                    is ChatRepository.Event.Failed -> {
+                        if (event.code == "ai_conversation_unavailable") {
+                            startNewConversation()
                         }
-                        app.hamsafar.android.feature.chat.PendingActionKind.USER_INPUT ->
-                            emit(
-                                VoiceConversationEvent.UserInputRequired(
-                                    prompt = event.confirmation.summary
-                                        ?: "More input is required to continue.",
-                                    pending = voicePending,
-                                ),
-                            )
+                        emit(VoiceConversationEvent.Failed(event.safeMessage))
+                    }
+                    is ChatRepository.Event.WaitingForUser -> {
+                        rememberConversation(event.confirmation.conversationId, snapshot)
+                        pending = event.confirmation
+                        val voicePending = event.confirmation.toVoicePendingConfirmation()
+                        when (event.confirmation.kind) {
+                            app.hamsafar.android.feature.chat.PendingActionKind.CONFIRMATION ->
+                                emit(
+                                    VoiceConversationEvent.ConfirmationRequired(
+                                        summary = event.confirmation.summary
+                                            ?: "This operation requires your explicit confirmation.",
+                                        pending = voicePending,
+                                    ),
+                                )
+                            app.hamsafar.android.feature.chat.PendingActionKind.DEVICE_ACTION -> {
+                                deviceActionConversationId = event.confirmation.conversationId
+                                // awaiting_device is not a local confirmation. The
+                                // receiver has already been authorized by Backend;
+                                // the UI must show execution/reconciliation, not ask
+                                // for a second approval.
+                                emit(
+                                    VoiceConversationEvent.DeviceActionRequired(
+                                        summary = event.confirmation.summary
+                                            ?: "I am executing the device tool.",
+                                        pending = voicePending,
+                                    ),
+                                )
+                            }
+                            app.hamsafar.android.feature.chat.PendingActionKind.USER_INPUT ->
+                                emit(
+                                    VoiceConversationEvent.UserInputRequired(
+                                        prompt = event.confirmation.summary
+                                            ?: "More input is required to continue.",
+                                        pending = voicePending,
+                                    ),
+                                )
+                        }
                     }
                 }
             }
-        }
-        // ChatRepository updates this only after the provider has observed the
-        // server's accepted conversation id. Never invent a local id.
-        if (ownerKeyProvider() == ownerAtStart) {
-            repository.lastConversationId?.let { rememberConversation(it) }
+            // ChatRepository updates this only after the provider has observed the
+            // server's accepted conversation id. Never invent a local id.
+            if (isCurrentScope(snapshot) && ownerKeyProvider() == ownerAtStart) {
+                repository.lastConversationId?.let { rememberConversation(it, snapshot) }
+            }
+        } finally {
+            if (activeStreamJob === streamJob) {
+                activeStreamJob = null
+                activeStreamOwnerKey = null
+            }
         }
     }
 
     override fun startNewConversation() {
-        ensureAccountScope()
-        conversationId = null
-        pending = null
-        resolvedPending = null
-        deviceActionConversationId = null
-        conversationStore?.clear()
+        val snapshot = beginScopeOperation(loadConversation = false)
+        synchronized(accountScopeLock) {
+            if (snapshot.ownerKey != scopedOwnerKey || snapshot.generation != scopeGeneration) return
+            conversationId = null
+            pending = null
+            resolvedPending = null
+            deviceActionConversationId = null
+            // Use the captured owner explicitly. A later account switch must
+            // never turn this clear into a delete in the new namespace.
+            conversationStore?.clearForOwner(snapshot.ownerKey)
+        }
     }
 
     override suspend fun cancelActiveTurn(): Boolean {
-        ensureAccountScope()
-        return repository.cancelActiveRun(conversationId ?: conversationStore?.load())
+        val snapshot = beginScopeOperation(loadConversation = true)
+        if (!isCurrentScope(snapshot)) return false
+        val hasCurrentOwnerActiveStream = synchronized(accountScopeLock) {
+            activeStreamOwnerKey == snapshot.ownerKey && activeStreamJob?.isActive == true
+        }
+        // With a real authenticated owner, a null conversation id is only
+        // cancellable when the current account started the in-memory stream.
+        // This prevents a newly selected account from cancelling an old
+        // provider slot after the previous account was fenced.
+        if (snapshot.ownerKey != null && snapshot.conversationId == null && !hasCurrentOwnerActiveStream) {
+            return false
+        }
+        val result = repository.cancelActiveRun(snapshot.conversationId)
+        return result && isCurrentScope(snapshot)
     }
 
     override suspend fun recoverActiveRun(): VoiceRecoveryResult = recoveryMutex.withLock {
-        ensureAccountScope()
-        val id = conversationId
-            ?: conversationStore?.load()
+        val snapshot = beginScopeOperation(loadConversation = true)
+        val id = snapshot.conversationId
             ?: repository.outstandingRunConversationIds().firstOrNull()
             ?: return@withLock VoiceRecoveryResult.None
+        if (!isCurrentScope(snapshot)) return@withLock VoiceRecoveryResult.None
         conversationId = id
-        reconcile(id, stopOnDeviceAction = true)
+        reconcile(id, stopOnDeviceAction = true, scope = snapshot)
     }
 
     override suspend fun resolveConfirmation(approve: Boolean): Boolean {
-        ensureAccountScope()
+        val snapshot = beginScopeOperation(loadConversation = false)
+        if (!isCurrentScope(snapshot)) return false
         // A pending confirmation is single-use in this adapter. Once the
         // Central Agent accepts the decision, a repeated tap cannot replay it.
         val confirmation = pending ?: return false
         if (!confirmation.canResolve) return false
         val resolved = repository.resolveConfirmation(confirmation, approve)
-        if (resolved) {
+        if (resolved && isCurrentScope(snapshot)) {
             pending = null
             resolvedPending = confirmation
+            return true
         }
-        return resolved
+        return false
     }
 
     override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome = recoveryMutex.withLock {
-        ensureAccountScope()
+        val snapshot = beginScopeOperation(loadConversation = false)
+        if (!isCurrentScope(snapshot)) {
+            return@withLock VoiceDecisionOutcome.Failure("The signed-in account changed while the operation was pending.")
+        }
         val confirmation = resolvedPending
             ?: return@withLock VoiceDecisionOutcome.Failure("The confirmation continuation is no longer available.")
-        when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false)) {
+        when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false, scope = snapshot)) {
             is VoiceRecoveryResult.Reply -> {
+                if (!isCurrentScope(snapshot)) return@withLock VoiceDecisionOutcome.Failure("The signed-in account changed while the operation was pending.")
                 resolvedPending = null
                 VoiceDecisionOutcome.Reply(outcome.text)
             }
             is VoiceRecoveryResult.Confirmation -> {
+                if (!isCurrentScope(snapshot)) return@withLock VoiceDecisionOutcome.Failure("The signed-in account changed while the operation was pending.")
                 pending = outcome.pending.toPendingConfirmation()
                 resolvedPending = null
                 VoiceDecisionOutcome.NeedsConfirmation(outcome.pending)
@@ -180,10 +225,13 @@ class ChatRepositoryVoiceGateway(
     }
 
     override suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome = recoveryMutex.withLock {
-        ensureAccountScope()
+        val snapshot = beginScopeOperation(loadConversation = false)
+        if (!isCurrentScope(snapshot)) {
+            return@withLock VoiceDecisionOutcome.Failure("The signed-in account changed while the device operation was pending.")
+        }
         val id = deviceActionConversationId ?: conversationId
             ?: return@withLock VoiceDecisionOutcome.Failure("The device operation conversation id is unavailable.")
-        when (val outcome = reconcile(id, stopOnDeviceAction = false)) {
+        when (val outcome = reconcile(id, stopOnDeviceAction = false, scope = snapshot)) {
             is VoiceRecoveryResult.Reply -> VoiceDecisionOutcome.Reply(outcome.text)
             is VoiceRecoveryResult.Confirmation -> {
                 pending = outcome.pending.toPendingConfirmation()
@@ -196,10 +244,23 @@ class ChatRepositoryVoiceGateway(
         }
     }
 
-    private suspend fun reconcile(id: String, stopOnDeviceAction: Boolean): VoiceRecoveryResult {
+    private suspend fun reconcile(
+        id: String,
+        stopOnDeviceAction: Boolean,
+        scope: ScopeSnapshot,
+    ): VoiceRecoveryResult {
         val polls = maxRecoveryPolls.coerceAtLeast(1)
         for (attempt in 0 until polls) {
-            when (val recovery = repository.recoverOutstandingRun(id)) {
+            if (!isCurrentScope(scope)) {
+                return VoiceRecoveryResult.Failure("The signed-in account changed while the operation was pending.")
+            }
+            val recovery = repository.recoverOutstandingRun(id)
+            // The account may switch while the authenticated request is in
+            // flight. Do not apply its result to the newly selected account.
+            if (!isCurrentScope(scope)) {
+                return VoiceRecoveryResult.Failure("The signed-in account changed while the operation was pending.")
+            }
+            when (recovery) {
                 null, ChatRecoveryResult.None ->
                     return VoiceRecoveryResult.Failure("The Central Agent run was not found.")
                 is ChatRecoveryResult.InProgress -> {
@@ -210,11 +271,11 @@ class ChatRepositoryVoiceGateway(
                     // ChatRepository exposes the real server conversation id
                     // observed during replay so it is never persisted as the
                     // active voice conversation.
-                    rememberConversation(recovery.conversationId ?: repository.lastConversationId ?: id)
+                    rememberConversation(recovery.conversationId ?: repository.lastConversationId ?: id, scope)
                     return VoiceRecoveryResult.Reply(recovery.text)
                 }
                 is ChatRecoveryResult.WaitingForUser -> {
-                    rememberConversation(recovery.conversationId)
+                    rememberConversation(recovery.conversationId, scope)
                     val next = recovery.toVoicePendingConfirmation()
                     if (recovery.status == "awaiting_confirmation") {
                         pending = next.toPendingConfirmation()
@@ -243,27 +304,89 @@ class ChatRepositoryVoiceGateway(
     }
 
     /**
-     * The gateway is process-lifetime state in the app container. Fence its
-     * transient fields when authentication changes so a loaded conversation
-     * cannot cross an account boundary before the durable namespace listener
-     * runs.
+     * Fence transient state when the authenticated account changes. The
+     * currently selected account's durable namespace is left intact so a
+     * legitimate recovery can still load it on the next request.
      */
-    private fun ensureAccountScope() {
-        val owner = ownerKeyProvider()
+    override fun onAccountScopeChanged(currentOwnerKey: String?) {
+        val job: Job?
         synchronized(accountScopeLock) {
-            if (owner == scopedOwnerKey) return
+            if (currentOwnerKey == scopedOwnerKey) return
+            scopedOwnerKey = currentOwnerKey
+            scopeGeneration += 1L
+            conversationId = null
+            pending = null
+            resolvedPending = null
+            deviceActionConversationId = null
+            job = activeStreamJob
+            activeStreamJob = null
+            activeStreamOwnerKey = null
+        }
+        job?.cancel()
+    }
+
+    private fun registerActiveStream(snapshot: ScopeSnapshot, streamJob: Job?): Boolean =
+        synchronized(accountScopeLock) {
+            val owner = ownerKeyProvider()
+            if (owner != scopedOwnerKey || owner != snapshot.ownerKey || scopeGeneration != snapshot.generation) {
+                return@synchronized false
+            }
+            activeStreamJob = streamJob
+            activeStreamOwnerKey = snapshot.ownerKey
+            true
+        }
+
+    private fun beginScopeOperation(loadConversation: Boolean): ScopeSnapshot = synchronized(accountScopeLock) {
+        val owner = ownerKeyProvider()
+        if (owner != scopedOwnerKey) {
             scopedOwnerKey = owner
+            scopeGeneration += 1L
             conversationId = null
             pending = null
             resolvedPending = null
             deviceActionConversationId = null
         }
+        if (loadConversation && conversationId == null) {
+            conversationId = conversationStore?.loadForOwner(owner)
+        }
+        ScopeSnapshot(owner, scopeGeneration, conversationId)
     }
 
-    private fun rememberConversation(id: String?) {
-        val clean = id?.trim()?.takeIf { it.isNotBlank() } ?: return
-        conversationId = clean
-        conversationStore?.save(clean)
+    private fun isCurrentScope(snapshot: ScopeSnapshot): Boolean {
+        val owner = ownerKeyProvider()
+        synchronized(accountScopeLock) {
+            if (owner != scopedOwnerKey) {
+                scopedOwnerKey = owner
+                scopeGeneration += 1L
+                conversationId = null
+                pending = null
+                resolvedPending = null
+                deviceActionConversationId = null
+            }
+            return owner == snapshot.ownerKey && scopeGeneration == snapshot.generation
+        }
+    }
+
+    private fun rememberConversation(id: String?, expectedScope: ScopeSnapshot? = null): Boolean {
+        val clean = id?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        synchronized(accountScopeLock) {
+            val owner = ownerKeyProvider()
+            if (owner != scopedOwnerKey) {
+                scopedOwnerKey = owner
+                scopeGeneration += 1L
+                conversationId = null
+                pending = null
+                resolvedPending = null
+                deviceActionConversationId = null
+                return false
+            }
+            if (expectedScope != null &&
+                (expectedScope.ownerKey != owner || expectedScope.generation != scopeGeneration)
+            ) return false
+            conversationId = clean
+            conversationStore?.saveForOwner(expectedScope?.ownerKey ?: owner, clean)
+            return true
+        }
     }
 }
 
