@@ -226,6 +226,18 @@ def test_scanner_tool_manifests_are_android_readonly():
     assert "scanner.usage_access" in usage.required_permissions
     large = registry.lookup("scanner.find_large_files")
     assert "scanner.media_scope" in large.required_permissions
+    # Phase 3 application launcher: real Android tool, validated package input.
+    open_app = registry.lookup("scanner.open_app")
+    assert open_app.execution_target == "android"
+    assert open_app.confirmation_policy == "never"
+    assert open_app.risk_level == "low"
+    assert open_app.idempotent is True
+    assert open_app.required_permissions == []
+    registry.validate_input(open_app, {"package_name": "app.hamsafar.android"})
+    registry.validate_output(open_app, {
+        "status": "succeeded", "observed_at": None, "coverage": {},
+        "limitations": [], "opened": True, "package_name": "app.hamsafar.android",
+    })
     # Input/output schemas are valid and enforce the Android-side bounds.
     registry.validate_input(usage, {"window_hours": 24})
     registry.validate_output(usage, {

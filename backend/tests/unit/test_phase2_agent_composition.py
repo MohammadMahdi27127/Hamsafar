@@ -79,6 +79,14 @@ def test_lifespan_composes_agent_and_conversation_api(tmp_path, monkeypatch):
             names = {m.tool_name for m in registry.list_tools()}
             assert "planner.create_task_proposal" in names
             assert "scanner.get_device_info" in names
+            # Phase 3 device capabilities are registered but Android-executed:
+            # no backend executor exists for them, so they can only run through
+            # the device-delivery path.
+            assert "scanner.open_app" in names
+            assert "sms.read_messages" in names
+            manifests = {m.tool_name: m for m in registry.list_tools()}
+            assert manifests["scanner.open_app"].execution_target == "android"
+            assert manifests["sms.read_messages"].execution_target == "android"
 
             created = client.post("/api/v1/agent/runs", json={
                 "message": {"type": "text", "text": "hello"},

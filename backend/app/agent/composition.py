@@ -24,6 +24,7 @@ from app.agent.planner_read_tools import (
 from app.agent.calendar_tools import register_calendar_tools, make_calendar_executors
 from app.agent.gmail_tools import register_gmail_tools, make_gmail_executors
 from app.agent.scanner_tools import register_scanner_tools
+from app.agent.sms_read_tools import register_sms_read_tools
 from app.agent.tools.sms_tools import (
     register_sms_tools,
     make_sms_executors,
@@ -96,6 +97,7 @@ def build_agent_components(settings, runtime, *, provider=None) -> dict:
     register_gmail_tools(registry)
     register_scanner_tools(registry)
     register_sms_tools(registry)
+    register_sms_read_tools(registry)
 
     backend_executors = {(PLANNER_TOOL_NAME, PLANNER_TOOL_VERSION): planner_executor}
     for name, executor in make_planner_tool_executors(planner_service).items():

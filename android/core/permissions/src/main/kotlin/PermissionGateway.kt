@@ -27,4 +27,6 @@ sealed interface PermissionState {
 object AndroidToolPermissionIds {
     const val USAGE_ACCESS = "android.permission.PACKAGE_USAGE_STATS"
     const val MEDIA_READ = "hamsafar.permission.MEDIA_READ"
+    /** Runtime permission for local-first SMS inbox reading (never auto-requested). */
+    const val SMS_READ = "android.permission.READ_SMS"
 }

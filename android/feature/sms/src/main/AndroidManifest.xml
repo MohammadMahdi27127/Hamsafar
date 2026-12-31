@@ -4,6 +4,11 @@
 
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Local-first inbox reading for the Central Agent `sms.read_messages`
+         tool. Declared but never auto-requested: the runtime reports
+         PERMISSION_REQUIRED and the user grants it through the normal
+         permission UI when they explicitly ask the agent to read messages. -->
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <application>
         <receiver

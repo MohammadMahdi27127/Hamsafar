@@ -167,6 +167,15 @@ def _manifests() -> list[ToolManifest]:
           "control, nothing is changed silently).",
           _package_input(),
           _out({"opened": {"type": "boolean"}})),
+        m("scanner.open_app",
+          "Launches the main Activity of one visible, launchable "
+          "package through PackageManager's launch intent. Only a "
+          "validated package identifier is accepted — never an "
+          "intent action, component or URI. Brings the app to the "
+          "foreground; it changes nothing inside the target app.",
+          _package_input(),
+          _out({"opened": {"type": "boolean"},
+                "package_name": {"type": "string"}})),
     ]
 
 

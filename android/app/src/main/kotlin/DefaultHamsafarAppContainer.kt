@@ -43,6 +43,7 @@ import app.hamsafar.android.feature.calendar.LocalCalendarRepository
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
 import app.hamsafar.android.feature.planner.RoomPlannerLocalStore
+import app.hamsafar.android.feature.scanner.AndroidAppLauncher
 import app.hamsafar.android.feature.scanner.AndroidAppPermissionsCollector
 import app.hamsafar.android.feature.scanner.AndroidDeviceInfoCollector
 import app.hamsafar.android.feature.scanner.AndroidInstalledAppsCollector
@@ -51,15 +52,18 @@ import app.hamsafar.android.feature.scanner.AndroidMemoryCollector
 import app.hamsafar.android.feature.scanner.AndroidSecurityCollector
 import app.hamsafar.android.feature.scanner.AndroidStorageCollector
 import app.hamsafar.android.feature.scanner.AndroidUsageStatsCollector
+import app.hamsafar.android.feature.scanner.AppLaunchTools
 import app.hamsafar.android.feature.scanner.RoomScannerLocalStore
 import app.hamsafar.android.feature.scanner.ScannerCollectors
 import app.hamsafar.android.feature.scanner.ScannerController
 import app.hamsafar.android.feature.scanner.ScannerDependencies
 import app.hamsafar.android.feature.scanner.ScannerLocalStore
 import app.hamsafar.android.feature.scanner.ScannerLocalTools
+import app.hamsafar.android.feature.sms.ContentResolverSmsInboxSource
 import app.hamsafar.android.feature.sms.SmsAccountBoundary
 import app.hamsafar.android.feature.sms.SmsDependencies
 import app.hamsafar.android.feature.sms.SmsMonitoringController
+import app.hamsafar.android.feature.sms.SmsReadTools
 import app.hamsafar.android.feature.sms.SmsScheduler
 import java.time.Instant
 
@@ -213,16 +217,33 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         )
 
     /**
-     * One app-owned local runtime for Android tools. Scanner executors are
-     * registered here with the shared permission boundary; the Central Agent
-     * transport is intentionally not faked when device delivery is unavailable.
+     * One app-owned local runtime for Android tools. Scanner, app-launch and
+     * local-first SMS read executors are registered here with the shared
+     * permission boundary; the Central Agent transport is intentionally not
+     * faked when device delivery is unavailable.
      */
     override val localToolRuntime: ToolRuntime = DefaultToolRuntime(
-        executors = ScannerLocalTools(
-            context = appContext,
-            collectors = scannerCollectors(appContext),
-            clockIso = { Instant.now().toString() },
-        ).executors(),
+        executors = buildList {
+            addAll(
+                ScannerLocalTools(
+                    context = appContext,
+                    collectors = scannerCollectors(appContext),
+                    clockIso = { Instant.now().toString() },
+                ).executors(),
+            )
+            addAll(
+                AppLaunchTools(
+                    launcher = AndroidAppLauncher(appContext),
+                    clockIso = { Instant.now().toString() },
+                ).executors(),
+            )
+            addAll(
+                SmsReadTools(
+                    source = ContentResolverSmsInboxSource(appContext),
+                    clockIso = { Instant.now().toString() },
+                ).executors(),
+            )
+        },
         permissions = AndroidPermissionGateway(appContext),
     )
 
