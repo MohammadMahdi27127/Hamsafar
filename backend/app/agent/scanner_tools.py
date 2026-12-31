@@ -16,12 +16,13 @@ policy + per-item confirmation flow is implemented and verified, and
 Android must never accept a free-form ``path`` input for them anyway
 (B.4: opaque finding/target ids + local re-validation).
 
-``required_permissions`` keys are opaque capability ids the identity
-layer resolves against the device's known permission state before
-Policy evaluates them (fail-closed when unknown). Tool *outputs*
-carry their own B.9 ``status`` (succeeded/partial/permission_*/
-unsupported/...) plus explicit coverage/limitations — the canonical
-result envelope status stays succeeded/failed (TOOL_JSON_SCHEMA).
+``required_permissions`` keys are stable capability ids (identical to the
+Android local tool manifest permission ids) that the Policy Engine resolves
+against the device's synchronized capability report before dispatch
+(fail-closed when unknown). Tool *outputs* carry their own B.9 ``status``
+(succeeded/partial/permission_*/unsupported/...) plus explicit coverage/
+limitations — the canonical result envelope status stays succeeded/failed
+(TOOL_JSON_SCHEMA).
 """
 from __future__ import annotations
 
@@ -29,8 +30,12 @@ from app.agent.tool_registry import ToolManifest, ToolRegistry
 
 TOOL_VERSION = "1.0.0"
 
-USAGE_ACCESS_PERMISSION = "scanner.usage_access"
-MEDIA_SCOPE_PERMISSION = "scanner.media_scope"
+# Phase 4: required_permissions use the same stable capability ids the Android
+# local tool manifests declare, so the device's synchronized capability report
+# (identity/device_capabilities) can be evaluated directly by the Policy
+# Engine — one catalog on both sides, no translation table.
+USAGE_ACCESS_PERMISSION = "android.permission.PACKAGE_USAGE_STATS"
+MEDIA_SCOPE_PERMISSION = "hamsafar.permission.MEDIA_READ"
 
 _STATUS_ENUM = ["succeeded", "partial", "permission_required", "permission_revoked",
                 "unsupported", "cancelled", "failed", "expired", "rejected_by_policy"]

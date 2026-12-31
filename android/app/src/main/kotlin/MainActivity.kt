@@ -564,6 +564,12 @@ private fun HamsafarAppHost(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val context = LocalContext.current
     val voiceScope = rememberCoroutineScope()
+    // Phase 4: single place that re-publishes this device's capability state
+    // (after a permission decision and on resume, which also covers returning
+    // from the usage-access Settings page and revocation while backgrounded).
+    val reportDeviceCapabilities: () -> Unit = {
+        voiceScope.launch { container.deviceCapabilityReporter?.report() }
+    }
     var requestDevicePermissionLauncher by remember { mutableStateOf<androidx.activity.result.ActivityResultLauncher<String>?>(null) }
     var requestDevicePermissionsLauncher by remember { mutableStateOf<androidx.activity.result.ActivityResultLauncher<Array<String>>?>(null) }
     val voiceController = remember(container) {
@@ -575,6 +581,10 @@ private fun HamsafarAppHost(
             speech = AndroidVoiceSpeechSynthesizer(context.applicationContext),
             deviceActionGateway = container.deviceActionReceiver,
             requestDevicePermission = { permission ->
+                // Phase 4: record that this capability was actually asked
+                // about, so the next capability report distinguishes "denied"
+                // from "never asked" (and policy can stop re-prompting).
+                container.permissionAskLog.markAsked(permission)
                 if (permission == app.hamsafar.android.core.permissions.AndroidPermissionGateway.PERMISSION_USAGE_ACCESS) {
                     context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                 } else if (permission == app.hamsafar.android.core.permissions.AndroidToolPermissionIds.MEDIA_READ) {
@@ -601,6 +611,7 @@ private fun HamsafarAppHost(
             if (event == Lifecycle.Event.ON_RESUME) {
                 voiceController.recheckEligibility()
                 voiceController.refreshPendingDevicePermission()
+                reportDeviceCapabilities()
                 // resumePersistedSession is single-flight and also covers
                 // already-enabled sessions; do not launch a second recovery.
                 voiceController.resumePersistedSession()
@@ -616,11 +627,13 @@ private fun HamsafarAppHost(
     val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { voiceController.recheckEligibility() }
     val devicePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         voiceController.onDevicePermissionResult(granted)
+        reportDeviceCapabilities()
     }
     val devicePermissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
         voiceController.onDevicePermissionResult(result.values.any { it })
+        reportDeviceCapabilities()
     }
     LaunchedEffect(devicePermissionLauncher) { requestDevicePermissionLauncher = devicePermissionLauncher }
     LaunchedEffect(devicePermissionsLauncher) { requestDevicePermissionsLauncher = devicePermissionsLauncher }

@@ -64,6 +64,17 @@ class DeviceActionReceiver(
         receiveLocked(action)
     }
 
+    /**
+     * Phase 4 account boundary: drop the published pending action when the
+     * authenticated account changes. The durable execution record stays in
+     * its owner-scoped namespace (so the old account can still resume its own
+     * invocation), but the old account's permission prompt must never remain
+     * visible in the newly selected account.
+     */
+    fun clearPendingForAccountChange() {
+        _pendingDeviceAction.value = null
+    }
+
     override suspend fun approveDeviceAction(pending: VoiceDeviceActionPending): Boolean =
         executionMutex.withLock { resolvePendingLocked(pending, approved = true, permissionGranted = true) }
 

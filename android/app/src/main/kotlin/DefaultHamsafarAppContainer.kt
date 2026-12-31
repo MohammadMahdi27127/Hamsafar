@@ -24,6 +24,7 @@ import app.hamsafar.android.core.network.SharedPreferencesAgentRunStore
 import app.hamsafar.android.core.network.SharedPreferencesVoiceConversationStore
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
 import app.hamsafar.android.core.permissions.AndroidPermissionGateway
+import app.hamsafar.android.core.permissions.SharedPreferencesPermissionAskLog
 import app.hamsafar.android.core.toolruntime.DefaultToolRuntime
 import app.hamsafar.android.core.toolruntime.ToolRuntime
 import app.hamsafar.android.core.security.DeviceIdentityStore
@@ -43,6 +44,7 @@ import app.hamsafar.android.feature.calendar.LocalCalendarRepository
 import app.hamsafar.android.feature.planner.PlannerLocalStore
 import app.hamsafar.android.feature.planner.PlannerRepository
 import app.hamsafar.android.feature.planner.RoomPlannerLocalStore
+import app.hamsafar.android.core.permissions.AndroidDeviceCapabilitySource
 import app.hamsafar.android.feature.scanner.AndroidAppLauncher
 import app.hamsafar.android.feature.scanner.AndroidAppPermissionsCollector
 import app.hamsafar.android.feature.scanner.AndroidDeviceInfoCollector
@@ -254,6 +256,25 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         }
 
     private val androidPermissionGateway = AndroidPermissionGateway(appContext)
+
+    /**
+     * Phase 4 capability synchronization: local record of capabilities the
+     * user has been asked about (kept distinct from "denied") plus the
+     * authenticated reporter that publishes the states to the backend.
+     */
+    val permissionAskLog: SharedPreferencesPermissionAskLog =
+        SharedPreferencesPermissionAskLog(appContext)
+
+    private val androidDeviceCapabilitySource =
+        AndroidDeviceCapabilitySource(appContext, permissionAskLog)
+
+    val deviceCapabilityReporter: DeviceCapabilityReporter? = apiTransport?.let { transport ->
+        DeviceCapabilityReporter(
+            transport = transport,
+            identityStore = deviceIdentityStore,
+            capabilities = androidDeviceCapabilitySource,
+        )
+    }
 
     val deviceActionReceiver: DeviceActionReceiver? = apiTransport?.let { transport ->
         DeviceActionReceiver(

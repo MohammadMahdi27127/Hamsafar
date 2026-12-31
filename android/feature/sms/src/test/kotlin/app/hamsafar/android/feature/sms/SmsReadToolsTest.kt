@@ -24,13 +24,12 @@ class SmsReadToolsTest {
     private fun tools(
         messages: List<SmsInboxMessage>,
         reads: MutableList<Int> = mutableListOf(),
-        failure: (() -> Nothing)? = null,
+        result: (() -> SmsInboxReadResult)? = null,
     ) = SmsReadTools(
         source = object : SmsInboxSource {
-            override fun readRecent(scanLimit: Int): List<SmsInboxMessage> {
+            override fun readRecent(scanLimit: Int): SmsInboxReadResult {
                 reads.add(scanLimit)
-                failure?.invoke()
-                return messages.take(scanLimit)
+                return result?.invoke() ?: SmsInboxReadResult.Success(messages.take(scanLimit))
             }
         },
         clockIso = { "2027-01-01T00:00:00Z" },
@@ -179,19 +178,67 @@ class SmsReadToolsTest {
     }
 
     @Test
-    fun revokedPermissionIsReportedAsDeniedNotAsNoMessages() = runBlocking {
-        val executor = tools(emptyList(), failure = { throw SecurityException("READ_SMS denied") })
+    fun revokedPermissionDuringExecutionIsReturnedAsPermissionRequired() = runBlocking {
+        // The runtime gate passed but the OS permission was revoked before the
+        // read: this must map to the durable permission-pending state so the
+        // SAME invocation can resume after re-granting, never to a terminal
+        // failure and never to "no messages".
+        val executor = tools(emptyList(), result = { SmsInboxReadResult.PermissionDenied })
             .executors().single()
         val result = executor.execute(request("""{"mode":"exists"}"""))
-        assertEquals("PERMISSION_DENIED", (result as LocalToolResult.Failure).error.code)
+        assertTrue(result is LocalToolResult.PermissionRequired)
     }
 
     @Test
-    fun providerFailureIsReportedAsExecutionFailed() = runBlocking {
-        val executor = tools(emptyList(), failure = { throw IllegalStateException("provider died") })
+    fun unavailableProviderIsNeverAnEmptyInbox() = runBlocking {
+        val executor = tools(emptyList(), result = { SmsInboxReadResult.QueryUnavailable })
             .executors().single()
         val result = executor.execute(request("""{"mode":"exists"}"""))
-        assertEquals("EXECUTION_FAILED", (result as LocalToolResult.Failure).error.code)
+        val failure = result as LocalToolResult.Failure
+        assertEquals("INBOX_UNAVAILABLE", failure.error.code)
+        assertFalse(failure.error.retryable)
+    }
+
+    @Test
+    fun emptyInboxIsAValidZeroResultDistinctFromFailure() = runBlocking {
+        val result = tools(emptyList()).executors().single().execute(request("""{"mode":"exists"}"""))
+        val output = JSONObject((result as LocalToolResult.Success).outputJson)
+        assertEquals(0, output.getInt("matched_count"))
+        assertFalse(output.getBoolean("exists"))
+        assertEquals(0, output.getJSONArray("messages").length())
+        assertEquals(0, output.getJSONArray("limitations").length())
+    }
+
+    @Test
+    fun inputValidationMirrorsTheBackendManifest() = runBlocking {
+        val reads = mutableListOf<Int>()
+        val executor = tools(listOf(message("30001234", 1, "x")), reads).executors().single()
+        for (payload in listOf(
+            // unknown fields (backend additionalProperties=false)
+            """{"mode":"exists","package":"x"}""",
+            // null and non-string types
+            """{"mode":null}""",
+            """{"mode":5}""",
+            """{"since_hours":null}""",
+            """{"since_hours":"48"}""",
+            """{"since_hours":48.5}""",
+            """{"limit":null}""",
+            """{"limit":"3"}""",
+            """{"sender_contains":null}""",
+            """{"sender_contains":["a"]}""",
+            """{"body_contains":{} }""",
+            // bounds identical to the backend schema
+            """{"sender_contains":"${"x".repeat(101)}"}""",
+            """{"body_contains":"${"x".repeat(201)}"}""",
+        )) {
+            val result = executor.execute(request(payload))
+            assertEquals(
+                "payload=$payload",
+                "INVALID_INPUT",
+                (result as LocalToolResult.Failure).error.code,
+            )
+        }
+        assertTrue(reads.isEmpty())
     }
 
     @Test

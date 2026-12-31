@@ -90,6 +90,12 @@ class Device(Base):
     device_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    # Phase 4 capability synchronization: {capability_id: state} as reported by
+    # the authenticated device. ``None`` means "never reported" (unknown ->
+    # policy fails closed); the observed_at timestamp orders reports so a stale
+    # one can never overwrite newer state.
+    capabilities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    capabilities_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now)
 

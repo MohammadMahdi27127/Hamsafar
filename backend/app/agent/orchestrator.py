@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 from app.agent.confirmation_service import ConfirmationError, ConfirmationManager
@@ -113,13 +114,15 @@ class CentralAgent:
 
     # -- main drive loop -------------------------------------------------------
     async def execute(self, run_id: str, *, user_id: str,
-                      granted_permissions: frozenset[str] | None = None) -> dict:
+                      granted_permissions: frozenset[str] | None = None,
+                      capability_states: Mapping[str, str] | None = None) -> dict:
         run = await self._must_get_run(run_id, user_id)
         if is_terminal(run["status"]):
             return run
         if run["status"] in ("awaiting_confirmation", "awaiting_device"):
             return run  # waiting on an external decision/result; use resume_*
-        return await self._drive(run, granted_permissions=granted_permissions)
+        return await self._drive(run, granted_permissions=granted_permissions,
+                                 capability_states=capability_states)
 
     async def _get_memory_items(self, user_id: str, query: str | None = None) -> list[dict]:
         """Return bounded, relevant memory items via the domain service.
@@ -172,6 +175,7 @@ class CentralAgent:
             return []
 
     async def _drive(self, run: dict, *, granted_permissions: frozenset[str] | None,
+                      capability_states: Mapping[str, str] | None = None,
                       tool_results: list[dict] | None = None) -> dict:
         user_id = run["user_id"]
         cancel_event = self._cancel_events.setdefault(run["id"], asyncio.Event())
@@ -298,7 +302,8 @@ class CentralAgent:
             decision = await self._policy.evaluate(
                 manifest, requested_version=proposal.tool_version,
                 context=PolicyContext(user_id=user_id, device_id=run.get("device_id"),
-                                      granted_permissions=granted_permissions))
+                                      granted_permissions=granted_permissions,
+                                      capability_states=capability_states))
             # Safe diagnostics only: no raw arguments, prompts, or secrets.
             logger.info(
                 "policy_decision run=%s tool=%s@%s target=%s outcome=%s reasons=%s",
@@ -404,6 +409,7 @@ class CentralAgent:
 
     async def resume_after_confirmation(self, *, user_id: str, invocation_id: str,
                                         granted_permissions: frozenset[str] | None = None,
+                                        capability_states: Mapping[str, str] | None = None,
                                         decision_verified_at: datetime | None = None) -> dict:
         invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
         if invocation is None:
@@ -467,6 +473,7 @@ class CentralAgent:
         await self._transition(run, "processing_tool_result", "run.progress",
                                {"status": "processing_tool_result"})
         return await self._drive(run, granted_permissions=granted_permissions,
+                                 capability_states=capability_states,
                                  tool_results=[self._envelope_dict(envelope)])
 
     async def reject_invocation(self, *, user_id: str, invocation_id: str) -> dict:
@@ -488,7 +495,8 @@ class CentralAgent:
         return await self._must_get_run(run["id"], user_id)
 
     async def resume_after_device_result(self, *, user_id: str, invocation_id: str,
-                                         granted_permissions: frozenset[str] | None = None) -> dict:
+                                         granted_permissions: frozenset[str] | None = None,
+                                         capability_states: Mapping[str, str] | None = None) -> dict:
         invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
         if invocation is None:
             raise NotFoundAppError("Invocation not found.")
@@ -510,6 +518,7 @@ class CentralAgent:
         await self._transition(run, "processing_tool_result", "run.progress",
                                {"status": "processing_tool_result"})
         return await self._drive(run, granted_permissions=granted_permissions,
+                                 capability_states=capability_states,
                                  tool_results=[self._envelope_dict(envelope)])
 
     # -- cancel / recovery ---------------------------------------------------------
@@ -565,7 +574,8 @@ class CentralAgent:
             message="Run failed unexpectedly; see server logs.")
 
     async def recover(self, run_id: str, *, user_id: str,
-                      granted_permissions: frozenset[str] | None = None) -> dict:
+                      granted_permissions: frozenset[str] | None = None,
+                      capability_states: Mapping[str, str] | None = None) -> dict:
         """Crash/interruption recovery for a persisted run (Phase 4 boundary).
 
         Resumable checkpoints: queued/loading_context (restart drive),
@@ -621,12 +631,14 @@ class CentralAgent:
                             user_id=user_id,
                             invocation_id=invocation["id"],
                             granted_permissions=granted_permissions,
+                            capability_states=capability_states,
                         )
             return run
         if run["status"] == "awaiting_device":
             return run
         if run["status"] in ("queued", "loading_context", "processing_tool_result"):
-            return await self._drive(run, granted_permissions=granted_permissions)
+            return await self._drive(run, granted_permissions=granted_permissions,
+                                     capability_states=capability_states)
         for invocation in await self._repo.list_invocations_for_run(user_id=user_id, run_id=run_id):
             if invocation["status"] in ("queued", "dispatched", "awaiting_confirmation"):
                 for attempt in await self._repo.list_attempts(user_id=user_id, invocation_id=invocation["id"]):

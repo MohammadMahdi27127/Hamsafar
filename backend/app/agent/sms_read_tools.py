@@ -15,11 +15,13 @@ registry contract is explicit):
 - reading is a single bounded query per invocation; there is no background
   scanning, no stored copy and no upload.
 
-The manifest declares no backend capability permission because the identity
-layer does not yet resolve device OS permission state (``granted_permissions``
-is unresolved -> fail closed). The OS permission (READ_SMS) is re-validated by
-the Android runtime at execution time and surfaces as the existing
-durable ``PERMISSION_REQUIRED`` device pending state.
+The manifest declares the canonical Android capability id
+(``android.permission.READ_SMS``). Phase 4 added the authenticated device
+capability synchronization, so the Policy Engine can evaluate it: granted ->
+dispatch; not_determined -> dispatch so the existing on-device permission
+flow asks the user (the OS gate still blocks execution until granted);
+denied/unsupported/unknown -> denied before dispatch. The Android runtime
+re-validates the OS permission at execution time regardless.
 """
 from __future__ import annotations
 
@@ -79,7 +81,7 @@ def sms_read_manifest() -> ToolManifest:
         execution_target="android",
         risk_level="low",
         confirmation_policy="never",
-        required_permissions=[],
+        required_permissions=["android.permission.READ_SMS"],
         timeout_seconds=30,
         idempotent=True,
     )

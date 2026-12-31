@@ -99,6 +99,15 @@ def _permissions(identity) -> frozenset[str] | None:
     return frozenset(raw) if raw is not None else None
 
 
+def _capability_states(identity) -> dict[str, str] | None:
+    """Phase 4: the device's reported capability states, or None (unknown)."""
+    raw = identity.get("capability_states") if isinstance(identity, dict) else getattr(
+        identity, "capability_states", None)
+    if raw is None:
+        return None
+    return {str(key): str(value) for key, value in dict(raw).items()}
+
+
 def _device_id(identity) -> str | None:
     raw = identity.get("device_id") if isinstance(identity, dict) else getattr(identity, "device_id", None)
     return str(raw) if raw else None
@@ -177,7 +186,8 @@ async def create_run(body: CreateRunBody, background_tasks: BackgroundTasks,
 
     async def _execute() -> None:
         try:
-            await orchestrator.execute(run["id"], user_id=user_id, granted_permissions=permissions)
+            await orchestrator.execute(run["id"], user_id=user_id, granted_permissions=permissions,
+                               capability_states=_capability_states(identity))
         except Exception:  # background failures must not kill the request cycle
             logger.exception("agent_run_background_failed run=%s", run["id"])
             # Never leave the run stuck in a non-terminal state; persist a
@@ -338,6 +348,7 @@ async def confirm_invocation(invocation_id: str, body: ConfirmBody,
             user_id=user_id,
             invocation_id=invocation_id,
             granted_permissions=_permissions(identity),
+            capability_states=_capability_states(identity),
             decision_verified_at=approved.get("responded_at"),
         )
     except Exception:
@@ -447,7 +458,8 @@ async def submit_device_result(device_id: str, body: DeviceResultBody, backgroun
         try:
             await components["orchestrator"].resume_after_device_result(
                 user_id=user_id, invocation_id=invocation["id"],
-                granted_permissions=_permissions(identity))
+                granted_permissions=_permissions(identity),
+                capability_states=_capability_states(identity))
         except Exception:
             logger.exception("agent_device_resume_failed invocation=%s", invocation["id"])
             try:

@@ -231,6 +231,79 @@ class DeviceActionReceiverTest {
     }
 
     @Test
+    fun revokedPermissionDuringExecutionReturnsToPendingWithTheSameInvocation() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = QueuedRuntime(
+            results = ArrayDeque(
+                listOf(
+                    LocalToolResult.PermissionRequired,
+                    // Revoked between the grant and the resumed execution.
+                    LocalToolResult.PermissionRequired,
+                    LocalToolResult.Success("{\"ok\":true}"),
+                ),
+            ),
+            permissionIds = setOf("android.permission.READ_SMS"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(
+            transport = transport,
+            identityStore = Identity(),
+            runtime = runtime,
+            executionStore = store,
+            permissionGateway = FakePermissionGateway(PermissionState.Granted),
+        )
+
+        assertTrue(receiver.receive(action()).pending)
+        val firstPending = receiver.pendingDeviceAction.value!!
+        assertEquals("android.permission.READ_SMS", firstPending.permissionId)
+
+        // Grant #1: execution still reports PermissionRequired.
+        assertTrue(receiver.resolveDevicePermission(firstPending, granted = true))
+        val secondPending = receiver.pendingDeviceAction.value
+        assertNotNull(secondPending)
+        assertEquals("invocation-1", secondPending?.invocationId)
+        assertEquals("run-1", secondPending?.runId)
+        assertEquals(DeviceActionExecutionState.WAITING_PERMISSION, store.load("invocation-1")?.state)
+        assertFalse(store.cleared.contains("invocation-1"))
+        assertTrue(transport.requests.none { it.path.endsWith("/results") })
+
+        // Grant #2: the SAME invocation executes exactly once and completes.
+        assertTrue(receiver.resolveDevicePermission(secondPending!!, granted = true))
+        assertEquals(3, runtime.approvedCalls)
+        assertTrue(transport.requests.any { it.path.endsWith("/results") })
+        assertTrue(store.cleared.contains("invocation-1"))
+        assertEquals(null, receiver.pendingDeviceAction.value)
+    }
+
+    @Test
+    fun accountChangeClearsPublishedPendingWithoutTouchingDurableState() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(
+            result = LocalToolResult.PermissionRequired,
+            permissionIds = setOf("android.permission.READ_CONTACTS"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(
+            transport = transport,
+            identityStore = Identity(),
+            runtime = runtime,
+            executionStore = store,
+            permissionGateway = FakePermissionGateway(PermissionState.Denied),
+        )
+
+        receiver.receive(action())
+        assertNotNull(receiver.pendingDeviceAction.value)
+
+        receiver.clearPendingForAccountChange()
+
+        assertEquals(null, receiver.pendingDeviceAction.value)
+        // The durable record stays in its owner-scoped namespace (resumable by
+        // the original account); nothing was submitted or executed again.
+        assertEquals(DeviceActionExecutionState.WAITING_PERMISSION, store.load("invocation-1")?.state)
+        assertTrue(transport.requests.none { it.path.endsWith("/results") })
+    }
+
+    @Test
     fun pendingActionIsRestoredAfterReceiverRecreation() = runBlocking {
         val transport = RecordingTransport()
         val store = InMemoryExecutionStore()
@@ -441,6 +514,24 @@ class DeviceActionReceiverTest {
     private class FakePermissionGateway(private val current: PermissionState) : PermissionGateway {
         override suspend fun state(permissionId: String): PermissionState = current
         override suspend fun requestPermission(permissionId: String): PermissionState = current
+    }
+
+    /** Deterministic runtime: each authorized execution pops the next result. */
+    private class QueuedRuntime(
+        private val results: ArrayDeque<LocalToolResult>,
+        private val permissionIds: Set<String> = emptySet(),
+    ) : ToolRuntime {
+        var approvedCalls = 0
+        override suspend fun invoke(request: LocalToolRequest): LocalToolResult = results.first()
+        override suspend fun invokeAuthorized(
+            request: LocalToolRequest,
+            authorization: app.hamsafar.android.core.toolruntime.ToolExecutionAuthorization,
+        ): LocalToolResult {
+            approvedCalls += 1
+            val next = if (results.size > 1) results.removeFirst() else results.first()
+            return next
+        }
+        override suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> = permissionIds
     }
 
     private class RecordingTransport(

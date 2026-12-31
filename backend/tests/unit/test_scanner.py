@@ -223,9 +223,9 @@ def test_scanner_tool_manifests_are_android_readonly():
         assert manifest.confirmation_policy == "never"
         assert manifest.risk_level == "low"
     usage = registry.lookup("scanner.get_usage_stats")
-    assert "scanner.usage_access" in usage.required_permissions
+    assert "android.permission.PACKAGE_USAGE_STATS" in usage.required_permissions
     large = registry.lookup("scanner.find_large_files")
-    assert "scanner.media_scope" in large.required_permissions
+    assert "hamsafar.permission.MEDIA_READ" in large.required_permissions
     # Phase 3 application launcher: real Android tool, validated package input.
     open_app = registry.lookup("scanner.open_app")
     assert open_app.execution_target == "android"

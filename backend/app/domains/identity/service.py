@@ -15,19 +15,24 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from app.core.config import Settings
 from app.core.errors import (
+    ConflictAppError,
     ForbiddenError,
     NotFoundAppError,
     UnauthenticatedError,
     ValidationAppError,
 )
 from app.domains.identity.repository import IdentityRepository
+from app.domains.identity.capabilities import (
+    granted_capability_ids,
+    validate_capability_report,
+)
 from app.domains.identity.tokens import (
     AccessTokenCodec,
     AccessTokenError,
@@ -49,6 +54,9 @@ class Identity:
     session_id: str
     device_id: str | None = None
     granted_permissions: frozenset[str] | None = field(default=None)
+    # Phase 4: the device's last validated capability report (id -> state).
+    # ``None`` means the device never reported (unknown -> policy fails closed).
+    capability_states: Mapping[str, str] | None = None
 
 
 def _now_utc() -> datetime:
@@ -445,11 +453,13 @@ class IdentityService:
             ):
                 raise UnauthenticatedError("Session is invalid, expired, or revoked.")
             device_id: str | None = None
+            capability_states: Mapping[str, str] | None = None
             if session.device_id is not None:
                 device = await repo.get_device(session.user_id, session.device_id)
                 if device is None or device.status != "active":
                     raise UnauthenticatedError("Device is revoked.")
                 device_id = str(device.id)
+                capability_states = self._resolved_capability_states(device)
             last_used = _aware(session.last_used_at) if session.last_used_at else None
             if last_used is None or (now - last_used).total_seconds() > 60:
                 session.last_used_at = now
@@ -457,7 +467,27 @@ class IdentityService:
                 user_id=str(session.user_id),
                 session_id=str(session.id),
                 device_id=device_id,
+                granted_permissions=granted_capability_ids(capability_states),
+                capability_states=capability_states,
             )
+
+    @staticmethod
+    def _resolved_capability_states(device) -> Mapping[str, str] | None:
+        """Read the device's stored capability report.
+
+        Only catalog ids and known states are surfaced; a corrupted or
+        partially unknown stored map degrades to None (unknown -> fail
+        closed) instead of granting anything.
+        """
+        raw = getattr(device, "capabilities", None)
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            return validate_capability_report(raw)
+        except ValidationAppError:
+            return None
 
     # -- device registration ---------------------------------------------
     async def register_device(
@@ -516,6 +546,50 @@ class IdentityService:
                 "status": device.status,
                 "created_at": _iso(device.created_at),
                 "last_seen_at": _iso(device.last_seen_at),
+            }
+
+    # -- device capability synchronization (Phase 4) -----------------------
+    async def report_device_capabilities(
+        self,
+        identity: Identity,
+        *,
+        device_id: uuid.UUID,
+        capabilities: object,
+        observed_at: datetime,
+    ) -> dict:
+        """Store one validated capability report for the session's own device.
+
+        Ownership is enforced three ways: the device must belong to the
+        authenticated user, the device must be the one bound to the
+        authenticated session (a session can never update another device of
+        the same user), and the device must be active. Stale reports (an
+        observed_at not newer than the stored one) are rejected instead of
+        overwriting newer state.
+        """
+        validated = validate_capability_report(capabilities)
+        user_id = uuid.UUID(identity.user_id)
+        if identity.device_id is None or str(device_id) != identity.device_id:
+            raise ForbiddenError("Authenticated session is not bound to this device.")
+        async with self._transaction() as db:
+            repo = IdentityRepository(db)
+            device = await repo.get_device(user_id, device_id)
+            if device is None or device.status != "active":
+                raise ForbiddenError("Device does not belong to the authenticated account.")
+            if observed_at.tzinfo is None:
+                observed_at = observed_at.replace(tzinfo=timezone.utc)
+            stored = _aware(device.capabilities_observed_at) if device.capabilities_observed_at else None
+            if stored is not None and observed_at <= stored:
+                raise ConflictAppError(
+                    "Capability report is stale; newer state is already stored."
+                )
+            await repo.set_device_capabilities(
+                device, capabilities=validated, observed_at=observed_at,
+            )
+            return {
+                "device_id": str(device.id),
+                "status": "recorded",
+                "capabilities": validated,
+                "observed_at": _iso(observed_at),
             }
 
     # -- session management ----------------------------------------------

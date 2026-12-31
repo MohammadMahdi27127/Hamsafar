@@ -179,6 +179,10 @@ class HamsafarApplication : Application(), Configuration.Provider {
                 // stale streams and invalidates their callbacks; the durable
                 // namespace cleanup below remains account-specific.
                 container.voiceConversationGateway.onAccountScopeChanged(currentOwnerKey)
+                // The device-action receiver is process-lifetime state too: an
+                // old account's pending permission prompt must never survive
+                // into the newly selected account.
+                container.deviceActionReceiver?.clearPendingForAccountChange()
                 stopDevicePolling()
                 if (currentOwnerKey != null) restartDevicePolling()
                 applicationScope.launch {
@@ -187,6 +191,11 @@ class HamsafarApplication : Application(), Configuration.Provider {
                     }
                     runCatching {
                         container.onAgentRunAccountScopeChanged(previousOwnerKey, currentOwnerKey)
+                    }
+                    // Phase 4: capability state belongs to the device of the
+                    // authenticated account; report it once the scope settles.
+                    if (currentOwnerKey != null) {
+                        runCatching { container.deviceCapabilityReporter?.report() }
                     }
                     // After account scope settles, log outstanding runs at debug level so the
                     // next UI render (History) can surface them. No network call here; each
@@ -206,6 +215,9 @@ class HamsafarApplication : Application(), Configuration.Provider {
                 runCatching { sessionManager.ensureSession() }
                 if (sessionManager.sessionState.value == app.hamsafar.android.core.network.SessionState.AUTHENTICATED) {
                     restartDevicePolling()
+                    // Cold start with an existing session: register this
+                    // device's current capability state before any tool runs.
+                    runCatching { container.deviceCapabilityReporter?.report() }
                 }
             }
         }

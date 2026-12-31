@@ -118,6 +118,17 @@ paths:
       responses:
         '201': { description: Device registered, content: { application/json: { schema: { $ref: '#/components/schemas/Device' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
+  /devices/{device_id}/capabilities:
+    parameters: [ { $ref: '#/components/parameters/DeviceId' } ]
+    post:
+      tags: [Devices]
+      summary: Report the authenticated device's capability states (catalog-validated; stale reports rejected)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DeviceCapabilityReport' } } } }
+      responses:
+        '200': { description: Capability report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/DeviceCapabilityReportResult' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
   /conversations:
     get:
       tags: [Conversations]
@@ -1103,6 +1114,23 @@ components:
         platform: { type: string }
         status: { type: string, enum: [active, revoked] }
         created_at: { $ref: '#/components/schemas/Timestamp' }
+    DeviceCapabilityReport:
+      type: object
+      additionalProperties: false
+      required: [capabilities, observed_at]
+      properties:
+        capabilities:
+          type: object
+          description: capability_id -> state; ids validated against the server catalog (fail closed on unknown)
+          additionalProperties: { type: string, enum: [granted, denied, not_determined, unsupported] }
+        observed_at: { $ref: '#/components/schemas/Timestamp' }
+    DeviceCapabilityReportResult:
+      type: object
+      properties:
+        device_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string, enum: [recorded] }
+        capabilities: { type: object }
+        observed_at: { $ref: '#/components/schemas/Timestamp' }
     ConversationCreate:
       type: object
       properties: { title: { type: string, maxLength: 200 } }

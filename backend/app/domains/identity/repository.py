@@ -118,6 +118,20 @@ class IdentityRepository:
         await self._session.flush()
         return device
 
+    async def set_device_capabilities(
+        self,
+        device: Device,
+        *,
+        capabilities: dict,
+        observed_at: datetime,
+    ) -> Device:
+        """Persist the latest validated capability report for one device."""
+        device.capabilities = dict(capabilities)
+        device.capabilities_observed_at = observed_at
+        device.updated_at = observed_at
+        await self._session.flush()
+        return device
+
     # -- sessions --------------------------------------------------------
     async def get_session(
         self, session_id: uuid.UUID, *, for_update: bool = False

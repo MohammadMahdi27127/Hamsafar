@@ -33,11 +33,10 @@ def test_sms_read_manifest_is_android_local_readonly():
     assert manifest.confirmation_policy == "never"
     assert manifest.risk_level == "low"
     assert manifest.idempotent is True
-    # READ_SMS is enforced by the Android runtime (durable PERMISSION_REQUIRED
-    # pending state). The identity layer does not resolve device permission
-    # state yet, so declaring a backend capability here would fail closed and
-    # make the tool permanently unreachable.
-    assert manifest.required_permissions == []
+    # Phase 4: the canonical Android capability id. The identity layer now
+    # resolves device capability reports, so Policy can distinguish
+    # granted/not_determined/denied/unsupported before dispatch.
+    assert manifest.required_permissions == ["android.permission.READ_SMS"]
 
 
 def test_sms_read_input_schema_bounds_are_enforced():
@@ -67,6 +66,17 @@ def test_sms_read_input_schema_bounds_are_enforced():
 def test_sms_read_output_schema_matches_android_envelopes():
     registry = _registry()
     manifest = registry.lookup(TOOL_NAME)
+    # Phase 4: an empty inbox / no matches is a valid zero result and must be
+    # schema-valid (it is structurally different from a failed query, which is
+    # a failed envelope with error_code INBOX_UNAVAILABLE and no output).
+    registry.validate_output(manifest, {
+        "status": "succeeded",
+        "observed_at": "2027-01-01T00:00:00Z",
+        "matched_count": 0,
+        "exists": False,
+        "messages": [],
+        "limitations": [],
+    })
     # exists mode: a yes/no answer with no message content at all.
     registry.validate_output(manifest, {
         "status": "succeeded",

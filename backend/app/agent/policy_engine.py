@@ -18,11 +18,18 @@ be invented here.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
 
 from app.agent.tool_registry import ToolManifest
+from app.domains.identity.capabilities import (
+    CAPABILITY_DENIED,
+    CAPABILITY_GRANTED,
+    CAPABILITY_NOT_DETERMINED,
+    CAPABILITY_UNSUPPORTED,
+)
 
 ALLOW = "allow"
 DENY = "deny"
@@ -51,6 +58,10 @@ class PolicyContext:
     device_id: str | None = None
     # None = permissions unknown (fail closed). frozenset = resolved grants.
     granted_permissions: frozenset[str] | None = None
+    # Phase 4 capability synchronization: the device's reported states
+    # ({capability_id: granted|denied|not_determined|unsupported}). None means
+    # the device never reported -> fail closed on any declared permission.
+    capability_states: Mapping[str, str] | None = None
     # Server-set invocation deadline; None means no deadline was determined,
     # which for tools requiring confirmation/execution is handled below.
     invocation_expires_at: datetime | None = None
@@ -98,12 +109,37 @@ class PolicyEngine:
         #    denied merely because grants are unknown (permissions_unknown).
         #    ``None`` (unknown) still denies every tool that *does* require
         #    permissions; it never becomes an unrestricted grant set.
+        #
+        #    Phase 4: when the device has reported capability states, each
+        #    required capability is evaluated individually:
+        #      - granted        -> passes the backend gate;
+        #      - not_determined -> passes this gate so the existing device
+        #        permission flow can ask the user on-device (the OS permission
+        #        remains an independent, authoritative gate; nothing executes
+        #        until Android grants it), matching "user interaction required";
+        #      - denied/unsupported -> denied with a specific reason;
+        #      - missing id (not reported) -> denied (unknown, fail closed).
         if manifest.required_permissions:
-            if context.granted_permissions is None:
+            if context.capability_states is not None:
+                permission_reasons: list[str] = []
+                for capability_id in manifest.required_permissions:
+                    state = context.capability_states.get(capability_id)
+                    if state in (CAPABILITY_GRANTED, CAPABILITY_NOT_DETERMINED):
+                        continue
+                    if state == CAPABILITY_DENIED:
+                        permission_reasons.append(f"capability_denied:{capability_id}")
+                    elif state == CAPABILITY_UNSUPPORTED:
+                        permission_reasons.append(f"capability_unsupported:{capability_id}")
+                    else:
+                        permission_reasons.append(f"missing_permission:{capability_id}")
+                if permission_reasons:
+                    return PolicyDecision(DENY, tuple(permission_reasons))
+            elif context.granted_permissions is None:
                 return PolicyDecision(DENY, ("permissions_unknown",))
-            missing = [p for p in manifest.required_permissions if p not in context.granted_permissions]
-            if missing:
-                return PolicyDecision(DENY, tuple(f"missing_permission:{p}" for p in missing))
+            else:
+                missing = [p for p in manifest.required_permissions if p not in context.granted_permissions]
+                if missing:
+                    return PolicyDecision(DENY, tuple(f"missing_permission:{p}" for p in missing))
         # 5. Invocation expiration.
         now = context.now or datetime.now(timezone.utc)
         expires = context.invocation_expires_at
