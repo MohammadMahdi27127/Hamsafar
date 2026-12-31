@@ -59,6 +59,10 @@ data class VoiceDeviceActionPending(
     val toolName: String,
     val summary: String,
     val kind: VoiceDeviceActionKind,
+    /** Canonical backend input hash; never replace this with a UI boolean. */
+    val inputHash: String = "",
+    /** Backend confirmation identity, when the authoritative run exposes one. */
+    val confirmationId: String? = null,
     val permissionId: String? = null,
 )
 

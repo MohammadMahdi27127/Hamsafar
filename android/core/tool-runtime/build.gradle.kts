@@ -27,4 +27,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    // JVM unit tests need the real org.json implementation; Android local-test stubs throw.
+    testImplementation(libs.org.json)
 }

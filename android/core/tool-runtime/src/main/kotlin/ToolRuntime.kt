@@ -10,6 +10,9 @@ import app.hamsafar.android.core.toolapi.LocalToolResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import java.security.MessageDigest
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Local tool runtime boundary (Appendix D): owns the invocation lifecycle -
@@ -21,12 +24,26 @@ import kotlinx.coroutines.withTimeout
 interface ToolRuntime {
     suspend fun invoke(request: LocalToolRequest): LocalToolResult
 
-    /** Re-evaluate a request after a user decision without changing its payload. */
-    suspend fun invokeApproved(request: LocalToolRequest): LocalToolResult = invoke(request)
+    /**
+     * Execute only with a typed, invocation-bound authorization issued by the
+     * authoritative backend. A boolean or a payload flag is not an
+     * authorization and callers cannot bypass this boundary accidentally.
+     */
+    suspend fun invokeAuthorized(
+        request: LocalToolRequest,
+        authorization: ToolExecutionAuthorization,
+    ): LocalToolResult = LocalToolResult.Failure(
+        AppError("authorization_required", "A backend-bound tool authorization is required."),
+    )
 
     /** Returns the exact manifest permissions associated with a request. */
     suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> = emptySet()
 }
+
+data class ToolExecutionAuthorization(
+    val invocationId: String,
+    val inputHash: String,
+)
 
 /**
  * Confirmation is evaluated against the complete request and trusted manifest,
@@ -59,9 +76,17 @@ class DefaultToolRuntime(
         }
     }
 
-    override suspend fun invokeApproved(request: LocalToolRequest): LocalToolResult {
+    override suspend fun invokeAuthorized(
+        request: LocalToolRequest,
+        authorization: ToolExecutionAuthorization,
+    ): LocalToolResult {
         if (request.requestId.isBlank() || request.toolId.isBlank()) {
             return failure("invalid_request", "Tool id and request id are required.")
+        }
+        if (authorization.invocationId != request.requestId ||
+            authorization.inputHash != canonicalInputHash(request.payloadJson)
+        ) {
+            return failure("authorization_mismatch", "The backend authorization does not match this tool request.")
         }
         val executor = executorsById[request.toolId]
             ?: return failure("tool_not_registered", "The requested local tool is not registered.")
@@ -91,6 +116,22 @@ class DefaultToolRuntime(
         } catch (_: Exception) {
             failure("tool_execution_failed", "The local tool could not complete.", retryable = true)
         }
+    }
+
+    private fun canonicalInputHash(raw: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(canonicalJson(JSONObject(raw.ifBlank { "{}" })).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun canonicalJson(value: Any?): String = when (value) {
+        JSONObject.NULL, null -> "null"
+        is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(separator = ",", prefix = "{", postfix = "}") { key ->
+            JSONObject.quote(key) + ":" + canonicalJson(value.get(key))
+        }
+        is JSONArray -> (0 until value.length()).joinToString(separator = ",", prefix = "[", postfix = "]") { canonicalJson(value.get(it)) }
+        is String -> JSONObject.quote(value)
+        is Boolean, is Number -> value.toString()
+        else -> JSONObject.quote(value.toString())
     }
 
     override suspend fun invoke(request: LocalToolRequest): LocalToolResult {
