@@ -32,6 +32,32 @@ class InMemoryVoiceConversationStore(initial: String? = null) : VoiceConversatio
     }
 }
 
+/**
+ * Account-scoped in-memory store used by JVM tests to model process recreation
+ * and account switching without relying on Android SharedPreferences.
+ */
+class InMemoryAccountScopedVoiceConversationStore(
+    private val ownerKeyProvider: () -> String?,
+) : VoiceConversationStore {
+    private val values = LinkedHashMap<String, String>()
+
+    private fun namespace(): String = ownerKeyProvider() ?: "preauth"
+
+    override fun load(): String? = values[namespace()]
+
+    override fun save(conversationId: String) {
+        conversationId.trim().takeIf { it.isNotBlank() }?.let { values[namespace()] = it }
+    }
+
+    override fun clear() {
+        values.remove(namespace())
+    }
+
+    fun clearForOwner(ownerKey: String?) {
+        values.remove(ownerKey ?: "preauth")
+    }
+}
+
 /** SharedPreferences implementation with the same account namespace policy as AgentRunStore. */
 class SharedPreferencesVoiceConversationStore(
     context: Context,
@@ -51,6 +77,11 @@ class SharedPreferencesVoiceConversationStore(
 
     override fun clear() {
         prefs.edit().remove(key()).apply()
+    }
+
+    /** Clears a specific account namespace even after the active owner changed. */
+    fun clearForOwner(ownerKey: String?) {
+        prefs.edit().remove("${ownerKey ?: PREAUTH_NAMESPACE}::$ACTIVE_KEY").apply()
     }
 
     companion object {

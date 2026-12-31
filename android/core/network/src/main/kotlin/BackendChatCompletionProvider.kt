@@ -51,6 +51,15 @@ class BackendChatCompletionProvider(
     @Volatile
     private var activeConversationId: String? = null
 
+    @Volatile
+    private var activeClientMessageId: String? = null
+
+    private data class ClaimedRun(
+        val runId: String,
+        val conversationId: String?,
+        val clientMessageId: String? = null,
+    )
+
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome {
         val userText = request.messages
             .lastOrNull { it.role == ChatRole.USER }
@@ -63,25 +72,25 @@ class BackendChatCompletionProvider(
 
         // Persist the idempotency key + message durably BEFORE the POST so a
         // crash before the response can be replayed idempotently (runId null).
-        if (conversationId != null) {
-            runStore?.save(
-                AgentRunRef(
-                    runId = null,
-                    conversationId = conversationId,
-                    clientMessageId = clientMessageId,
-                    messageText = userText,
-                    lastKnownStatus = "submitting",
-                ),
-            )
-        }
+        val durableConversationKey = conversationId ?: pendingConversationKey(clientMessageId)
+        runStore?.save(
+            AgentRunRef(
+                runId = null,
+                conversationId = durableConversationKey,
+                clientMessageId = clientMessageId,
+                messageText = userText,
+                lastKnownStatus = "submitting",
+            ),
+        )
 
         val seeded = AgentRunRef(
             runId = null,
-            conversationId = conversationId ?: "",
+            conversationId = durableConversationKey,
             clientMessageId = clientMessageId,
             messageText = userText,
             lastKnownStatus = "submitting",
         )
+        markOperation(seeded)
         return submitAndPoll(seeded, userText)
     }
 
@@ -101,20 +110,28 @@ class BackendChatCompletionProvider(
     override suspend fun pendingRun(conversationId: String): AgentRunRef? =
         runStore?.load(conversationId)
 
-    override suspend fun cancelActiveRun(): Boolean {
-        // Claim the id before the network call. A second stop/cancel tap sees
-        // no active id and cannot issue a duplicate cancellation request.
-        val cancelled = synchronized(this) {
-            val id = activeRunId ?: return@synchronized null
-            activeRunId = null
-            id to activeConversationId
-        } ?: return false
-        val runId = cancelled.first
-        val conversationId = cancelled.second
+    override suspend fun outstandingRunConversationIds(): List<String> =
+        runStore?.listConversationIds().orEmpty()
+
+    override suspend fun cancelActiveRun(): Boolean = cancelRunInternal(expectedConversationId = null)
+
+    override suspend fun cancelRun(conversationId: String): Boolean =
+        cancelRunInternal(conversationId.takeIf { it.isNotBlank() })
+
+    /**
+     * Claims one exact run before the network call. A failed request restores
+     * the claim only when no newer run has taken the active slot. A caller
+     * with a conversation id can also cancel a persisted run after process
+     * recreation, without guessing another conversation's run.
+     */
+    private suspend fun cancelRunInternal(expectedConversationId: String?): Boolean {
+        val claimed = claimActiveRun(expectedConversationId)
+            ?: claimPersistedRun(expectedConversationId)
+            ?: return false
         val result = transport.execute(
             ApiRequest(
                 method = "POST",
-                path = "/api/v1/agent/runs/$runId/cancel",
+                path = "/api/v1/agent/runs/${claimed.runId}/cancel",
                 headers = JSON_HEADERS,
             ),
         )
@@ -123,18 +140,43 @@ class BackendChatCompletionProvider(
             is AppResult.Failure -> false
         }
         if (!accepted) {
-            // Keep cancellation retryable after a transport/HTTP failure. The
-            // run itself was not re-executed and the caller may retry safely.
+            // Keep the durable ref and retryable in-memory claim. Never replace
+            // a newer active run that started while cancellation was in flight.
             synchronized(this) {
                 if (activeRunId == null) {
-                    activeRunId = runId
-                    activeConversationId = conversationId
+                    activeRunId = claimed.runId
+                    activeConversationId = claimed.conversationId
+                    activeClientMessageId = claimed.clientMessageId
                 }
             }
-        } else if (conversationId != null) {
-            runStore?.clear(conversationId, runId)
+        } else if (claimed.conversationId != null) {
+            runStore?.clear(claimed.conversationId, claimed.runId)
         }
         return accepted
+    }
+
+    private fun claimActiveRun(expectedConversationId: String?): ClaimedRun? = synchronized(this) {
+        val id = activeRunId ?: return@synchronized null
+        val conversation = activeConversationId
+        if (expectedConversationId != null && conversation != expectedConversationId) return@synchronized null
+        activeRunId = null
+        activeConversationId = null
+        val client = activeClientMessageId
+        activeClientMessageId = null
+        ClaimedRun(id, conversation, client)
+    }
+
+    private suspend fun claimPersistedRun(expectedConversationId: String?): ClaimedRun? {
+        val conversation = expectedConversationId ?: return null
+        val ref = runStore?.load(conversation) ?: return null
+        val runId = ref.runId ?: return null
+        synchronized(this) {
+            // If the active slot belongs to this conversation, the in-memory
+            // claim path above was the only safe owner. A different active
+            // conversation may coexist with this explicit persisted target.
+            if (activeRunId != null && activeConversationId == conversation) return null
+        }
+        return ClaimedRun(runId, conversation, ref.clientMessageId)
     }
 
     override suspend fun recoverPending(conversationId: String): ChatRecoveryResult {
@@ -145,12 +187,17 @@ class BackendChatCompletionProvider(
         // Re-submit with the SAME idempotency key so the backend replays the
         // original run instead of creating a new operation.
         if (ref.runId == null) {
+            markOperation(ref)
             val text = ref.messageText
             if (text.isNullOrBlank()) {
                 ChatDiagnostics.w("recoverPending: pending ref without message text, cannot replay")
                 return ChatRecoveryResult.Unreachable(ChatProviderError.MalformedResponse)
             }
             return when (val outcome = submitAndPoll(ref, text)) {
+                // Keep the recovery contract compatible with an already-known
+                // conversation ref. The accepted conversation id is exposed
+                // through lastConversationId and is persisted by the caller;
+                // never return the synthetic pre-POST key as a conversation id.
                 is ChatCompletionOutcome.Success -> ChatRecoveryResult.Completed(outcome.text)
                 is ChatCompletionOutcome.WaitingForUser -> outcome.toRecoveryResult()
                 is ChatCompletionOutcome.Failure -> outcome.error.toRecoveryResult()
@@ -159,8 +206,7 @@ class BackendChatCompletionProvider(
 
         val runId = ref.runId
             ?: return ChatRecoveryResult.Unreachable(ChatProviderError.MalformedResponse)
-        activeRunId = runId
-        activeConversationId = ref.conversationId
+        registerRecoveredRun(ref, runId)
         val runResult = transport.execute(
             ApiRequest(method = "GET", path = "/api/v1/agent/runs/$runId"),
         )
@@ -333,7 +379,9 @@ class BackendChatCompletionProvider(
         val payload = JSONObject()
             .put("message", JSONObject().put("type", "text").put("text", userText))
             .put("client_message_id", ref.clientMessageId)
-        ref.conversationId.takeIf { it.isNotBlank() }?.let { payload.put("conversation_id", it) }
+        ref.conversationId
+            .takeIf { it.isNotBlank() && !it.startsWith(PENDING_CONVERSATION_PREFIX) }
+            ?.let { payload.put("conversation_id", it) }
         ChatDiagnostics.d("complete start: POST /api/v1/agent/runs conversationId=${ref.conversationId.ifBlank { "new" }}")
 
         val created = when (val result = transport.execute(
@@ -371,8 +419,7 @@ class BackendChatCompletionProvider(
             .takeIf { it.isNotBlank() }
             ?: return failure(ChatProviderError.MalformedResponse)
         lastConversationId = conversationId
-        activeRunId = runId
-        activeConversationId = conversationId
+        registerAcceptedRun(ref, runId, conversationId)
         val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
         // Persist the accepted run id before polling so process death can't lose it.
@@ -387,6 +434,11 @@ class BackendChatCompletionProvider(
             lastKnownStatus = accepted.optString("status").takeIf { it.isNotBlank() } ?: ref.lastKnownStatus,
         )
         runStore?.save(accepted_ref)
+        if (ref.conversationId.startsWith(PENDING_CONVERSATION_PREFIX)) {
+            // Save the accepted real-conversation ref first; only then remove
+            // the pre-POST key so a crash cannot lose the recoverable run.
+            runStore?.clear(ref.conversationId, null)
+        }
 
         return pollUntilSettled(accepted_ref)
     }
@@ -478,11 +530,43 @@ class BackendChatCompletionProvider(
         return failure(ChatProviderError.RunFailed("timed_out"))
     }
 
+    private fun pendingConversationKey(clientMessageId: String): String =
+        PENDING_CONVERSATION_PREFIX + clientMessageId
+
     private fun clearActiveRun(runId: String) {
         synchronized(this) {
             if (activeRunId == runId) {
                 activeRunId = null
                 activeConversationId = null
+                activeClientMessageId = null
+            }
+        }
+    }
+
+    private fun markOperation(ref: AgentRunRef) {
+        synchronized(this) {
+            activeClientMessageId = ref.clientMessageId
+            activeRunId = null
+            activeConversationId = ref.conversationId.takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun registerAcceptedRun(ref: AgentRunRef, runId: String, conversationId: String) {
+        synchronized(this) {
+            if (activeClientMessageId == null || activeClientMessageId == ref.clientMessageId) {
+                activeClientMessageId = ref.clientMessageId
+                activeRunId = runId
+                activeConversationId = conversationId
+            }
+        }
+    }
+
+    private fun registerRecoveredRun(ref: AgentRunRef, runId: String) {
+        synchronized(this) {
+            if (activeClientMessageId == null || activeClientMessageId == ref.clientMessageId) {
+                activeClientMessageId = ref.clientMessageId
+                activeRunId = runId
+                activeConversationId = ref.conversationId
             }
         }
     }
@@ -757,3 +841,5 @@ eeds_user_input`) only the run snapshot is used
         val JSON_HEADERS = mapOf("Content-Type" to "application/json")
     }
 }
+
+private const val PENDING_CONVERSATION_PREFIX = "__pending_agent_run__:"

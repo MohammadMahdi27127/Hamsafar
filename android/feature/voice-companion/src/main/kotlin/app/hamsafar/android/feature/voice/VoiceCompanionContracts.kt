@@ -324,6 +324,9 @@ sealed interface VoiceDecisionOutcome {
     /** The run requires another explicit confirmation. */
     data class NeedsConfirmation(val pending: VoicePendingConfirmation) : VoiceDecisionOutcome
 
+    /** The run is still pending; keep the device-executing state and retry recovery later. */
+    data class InProgress(val message: String) : VoiceDecisionOutcome
+
     /** The run failed or could not be reconciled. */
     data class Failure(val message: String) : VoiceDecisionOutcome
 }

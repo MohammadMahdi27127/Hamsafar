@@ -14,7 +14,11 @@ sealed interface ChatRecoveryResult {
     data object None : ChatRecoveryResult
 
     /** The run finished successfully; [text] is the assistant reply. */
-    data class Completed(val text: String, val runId: String? = null) : ChatRecoveryResult
+    data class Completed(
+        val text: String,
+        val runId: String? = null,
+        val conversationId: String? = null,
+    ) : ChatRecoveryResult
 
     /** The run is still progressing on the server; keep polling. */
     data class InProgress(val phase: AgentRunPhase, val status: String) : ChatRecoveryResult
@@ -52,12 +56,18 @@ interface ResumableChatCompletionProvider : ChatCompletionProvider {
     /** Reconcile the outstanding run for [conversationId] with the backend. */
     suspend fun recoverPending(conversationId: String): ChatRecoveryResult
 
+    /** Conversation keys with durable outstanding runs, including pre-POST refs. */
+    suspend fun outstandingRunConversationIds(): List<String> = emptyList()
+
     /**
      * Cancel the currently active backend run, if this provider accepted one.
      * The operation is idempotent at the provider boundary: a second caller
      * does not issue another POST while the first cancellation is in flight.
      */
     suspend fun cancelActiveRun(): Boolean = false
+
+    /** Cancel the exact run stored for [conversationId], when known. */
+    suspend fun cancelRun(conversationId: String): Boolean = cancelActiveRun()
 }
 
 /**

@@ -75,7 +75,10 @@ interface AgentRunStore {
 
     suspend fun listConversationIds(): List<String>
 
-    /** Removes every outstanding run (sign-out / account switch). */
+    /** Snapshot all refs for recovery scans, including pre-POST submissions. */
+    suspend fun listRefs(): List<AgentRunRef> = listConversationIds().mapNotNull { load(it) }
+
+    /** Removes every outstanding run in the current account scope. */
     suspend fun clearAll()
 }
 

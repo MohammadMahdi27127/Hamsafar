@@ -12,6 +12,7 @@ import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
 import app.hamsafar.android.core.network.ConfirmationHandler
 import app.hamsafar.android.core.network.InMemoryVoiceConversationStore
+import app.hamsafar.android.core.network.InMemoryAccountScopedVoiceConversationStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.voice.VoiceConversationEvent
 import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
@@ -85,6 +86,35 @@ class ChatRepositoryVoiceGatewayTest {
         assertEquals("conversation-persisted", secondProvider.requests.single().conversationId)
     }
 
+    @Test fun accountSwitchCannotReadAnotherAccountsVoiceConversation() = runBlocking {
+        var owner: String? = "account-a"
+        val store = InMemoryAccountScopedVoiceConversationStore { owner }
+        val firstProvider = RecordingProvider(
+            events = flowOf(
+                ChatStreamEvent.WaitingForUser(
+                    status = "awaiting_device",
+                    invocationId = "inv-a",
+                    runId = "run-a",
+                    conversationId = "conversation-a",
+                ),
+            ),
+        )
+        ChatRepositoryVoiceGateway(ChatRepository(firstProvider), store)
+            .streamResponse("account A").toList()
+
+        owner = "account-b"
+        val secondProvider = RecordingProvider(events = flowOf(ChatStreamEvent.Done))
+        ChatRepositoryVoiceGateway(ChatRepository(secondProvider), store)
+            .streamResponse("account B").toList()
+        assertEquals(null, secondProvider.requests.single().conversationId)
+
+        owner = "account-a"
+        val thirdProvider = RecordingProvider(events = flowOf(ChatStreamEvent.Done))
+        ChatRepositoryVoiceGateway(ChatRepository(thirdProvider), store)
+            .streamResponse("account A again").toList()
+        assertEquals("conversation-a", thirdProvider.requests.single().conversationId)
+    }
+
     @Test fun explicitNewConversationClearsDurableIdentity() = runBlocking {
         val store = InMemoryVoiceConversationStore()
         val provider = RecordingProvider(
@@ -137,12 +167,51 @@ class ChatRepositoryVoiceGatewayTest {
         assertEquals(2, provider.recoveryCalls)
     }
 
+    @Test fun longRunningDeviceActionRemainsRecoverableAfterLocalPollBudget() = runBlocking {
+        val recoveries = ArrayDeque<ChatRecoveryResult>()
+        recoveries.add(ChatRecoveryResult.InProgress(AgentRunPhase.WAITING_USER_ACTION, "awaiting_device"))
+        val provider = RecordingProvider(
+            events = flowOf(
+                ChatStreamEvent.WaitingForUser(
+                    status = "awaiting_device",
+                    invocationId = "invocation-long",
+                    runId = "run-long",
+                    conversationId = "conversation-long",
+                ),
+            ),
+            recoveryResults = recoveries,
+        )
+        val gateway = ChatRepositoryVoiceGateway(
+            ChatRepository(provider),
+            recoveryPollIntervalMs = 0,
+            maxRecoveryPolls = 1,
+            sleeper = {},
+        )
+        gateway.streamResponse("long device action").toList()
+
+        assertEquals(
+            VoiceDecisionOutcome.InProgress("The device operation result is still pending."),
+            gateway.awaitOutcomeAfterDeviceAction(),
+        )
+        recoveries.add(ChatRecoveryResult.Completed("finally complete", "run-long"))
+        assertEquals(VoiceDecisionOutcome.Reply("finally complete"), gateway.awaitOutcomeAfterDeviceAction())
+    }
+
     @Test fun cancelActiveTurnDelegatesToCentralAgentProvider() = runBlocking {
         val provider = RecordingProvider(events = flowOf(ChatStreamEvent.Done), cancelResult = true)
         val gateway = ChatRepositoryVoiceGateway(ChatRepository(provider))
 
         assertTrue(gateway.cancelActiveTurn())
         assertEquals(1, provider.cancelCalls)
+    }
+
+    @Test fun cancellationTargetsThePersistedVoiceConversation() = runBlocking {
+        val ownerStore = InMemoryVoiceConversationStore("conversation-target")
+        val provider = RecordingProvider(events = flowOf(ChatStreamEvent.Done), cancelResult = true)
+        val gateway = ChatRepositoryVoiceGateway(ChatRepository(provider), ownerStore)
+
+        assertTrue(gateway.cancelActiveTurn())
+        assertEquals("conversation-target", provider.cancelConversationId)
     }
 
     @Test fun confirmationResolutionKeepsInvocationAndPayloadBinding() = runBlocking {
@@ -296,6 +365,7 @@ class ChatRepositoryVoiceGatewayTest {
         var confirmationCall: ConfirmationCall? = null
         var recoveryCalls: Int = 0
         var cancelCalls: Int = 0
+        var cancelConversationId: String? = null
 
         override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome =
             error("The test stream should not fall back to complete().")
@@ -320,6 +390,11 @@ class ChatRepositoryVoiceGatewayTest {
 
         override suspend fun cancelActiveRun(): Boolean {
             cancelCalls += 1
+            return cancelResult
+        }
+
+        override suspend fun cancelRun(conversationId: String): Boolean {
+            cancelConversationId = conversationId
             return cancelResult
         }
 

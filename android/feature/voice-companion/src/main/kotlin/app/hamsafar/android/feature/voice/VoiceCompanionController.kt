@@ -45,6 +45,8 @@ class VoiceCompanionController(
             preferences.getString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, null).orEmpty(),
         ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE
     private var responseJob: Job? = null
+    private var recoveryJob: Job? = null
+    private var recoveryGeneration: Long = 0L
     private var cancelJob: Job? = null
     private var wakeJob: Job? = null
     /** True while the original Agent run is waiting for an Android action result. */
@@ -149,7 +151,11 @@ class VoiceCompanionController(
 
     /** Re-enable the persisted companion after process recreation, then recover its run. */
     fun resumePersistedSession() {
-        if (state.value.enabled || state.value.phase == VoiceCompanionPhase.CLOSED) return
+        if (state.value.phase == VoiceCompanionPhase.CLOSED) return
+        if (state.value.enabled) {
+            recoverActiveRun()
+            return
+        }
         if (!preferences.getBoolean(KEY_ENABLED, false)) return
         enable(onReady = ::recoverActiveRun)
     }
@@ -158,14 +164,17 @@ class VoiceCompanionController(
     fun recoverActiveRun() {
         val current = state.value
         if (!current.enabled || current.phase == VoiceCompanionPhase.CLOSED) return
-        if (current.phase !in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)) return
-        if (!machine.transition(VoiceCompanionPhase.RECOVERING)) return
-        responseJob?.cancel()
-        responseJob = scope.launch {
+        if (current.phase !in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.RECOVERING)) return
+        if (recoveryJob?.isActive == true) return
+        if (current.phase != VoiceCompanionPhase.RECOVERING && !machine.transition(VoiceCompanionPhase.RECOVERING)) return
+        val generation = ++recoveryGeneration
+        recoveryJob = scope.launch {
             try {
                 when (val result = gateway.recoverActiveRun()) {
                 VoiceRecoveryResult.None -> machine.transition(VoiceCompanionPhase.STANDBY)
-                VoiceRecoveryResult.InProgress -> machine.fail("The previous run is still processing.")
+                VoiceRecoveryResult.InProgress -> machine.update {
+                    it.copy(error = null, presenceMessage = "The previous Central Agent run is still processing.")
+                }
                 is VoiceRecoveryResult.Reply -> {
                     val answer = result.text.trim()
                     if (answer.isBlank()) machine.fail("The Central Agent returned an empty response.")
@@ -192,19 +201,36 @@ class VoiceCompanionController(
                 if (machine.accepts(current.sessionId)) {
                     machine.fail(failure.message ?: "The Central Agent recovery failed.")
                 }
+            } finally {
+                if (recoveryGeneration == generation) recoveryJob = null
             }
         }
     }
 
     /** Explicitly starts a fresh Central Agent conversation for the next turn. */
     fun startNewConversation() {
+        // Replace only the voice conversation identity. Any outstanding run
+        // remains durable and recoverable elsewhere; it is never replayed as
+        // part of the new conversation.
+        recoveryGeneration += 1
+        recoveryJob?.cancel()
+        recoveryJob = null
         gateway.startNewConversation()
         machine.update { it.copy(transcript = "", assistantText = "", pendingConfirmation = null, confirmationPrompt = null, error = null) }
     }
 
     private fun cancelBackendTurnIfNeeded() {
         cancelJob?.cancel()
-        cancelJob = scope.launch { gateway.cancelActiveTurn() }
+        cancelJob = scope.launch {
+            try {
+                gateway.cancelActiveTurn()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Cancellation failure must not crash the UI scope; the
+                // durable run remains available for later recovery.
+            }
+        }
     }
 
     /** Full shutdown: user disabled the feature (toggle, notification action or frame close). */
@@ -212,6 +238,9 @@ class VoiceCompanionController(
         cancelBackendTurnIfNeeded()
         responseJob?.cancel()
         responseJob = null
+        recoveryGeneration += 1
+        recoveryJob?.cancel()
+        recoveryJob = null
         wakeJob?.cancel()
         wakeJob = null
         recognizer.cancel()
@@ -237,6 +266,9 @@ class VoiceCompanionController(
         // durable AgentRun untouched so the next controller can reconcile it.
         responseJob?.cancel()
         responseJob = null
+        recoveryGeneration += 1
+        recoveryJob?.cancel()
+        recoveryJob = null
         wakeJob?.cancel()
         wakeJob = null
         cancelJob?.cancel()
@@ -431,6 +463,9 @@ class VoiceCompanionController(
         deviceContinuationActive = false
         responseJob?.cancel()
         responseJob = null
+        recoveryGeneration += 1
+        recoveryJob?.cancel()
+        recoveryJob = null
         wakeJob?.cancel()
         wakeJob = null
         recognizer.cancel()
@@ -571,6 +606,9 @@ class VoiceCompanionController(
                             pendingConfirmation = outcome.pending,
                         )
                     }
+                is VoiceDecisionOutcome.InProgress -> machine.updateForGeneration(id) {
+                    it.copy(error = null, presenceMessage = outcome.message)
+                }
                 is VoiceDecisionOutcome.Failure -> machine.fail(outcome.message, id)
             }
         }
@@ -736,6 +774,12 @@ class VoiceCompanionController(
                 machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
                     it.copy(confirmationPrompt = outcome.pending.summary, pendingConfirmation = outcome.pending, error = null)
                 }
+            }
+            is VoiceDecisionOutcome.InProgress -> {
+                // Keep EXECUTING visible. The durable AgentRun remains in the
+                // store and a later resume/recovery call can continue it.
+                deviceContinuationActive = true
+                machine.updateForGeneration(id) { it.copy(error = null, presenceMessage = outcome.message) }
             }
             is VoiceDecisionOutcome.Failure -> {
                 deviceContinuationActive = false

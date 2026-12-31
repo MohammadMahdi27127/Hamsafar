@@ -83,6 +83,41 @@ class BackendChatCompletionProviderLifecycleTest {
         assertEquals(ChatRecoveryResult.Completed("recovered reply", "run-saved"), result)
     }
 
+    @Test
+    fun `pre POST ref is replayed with same idempotency key after process recreation`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        val pendingKey = "__pending_agent_run__:client-before-response"
+        store.save(
+            AgentRunRef(
+                runId = null,
+                conversationId = pendingKey,
+                clientMessageId = "client-before-response",
+                messageText = "first voice turn",
+                lastKnownStatus = "submitting",
+            ),
+        )
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "POST" -> {
+                    assertEquals("client-before-response", request.headers["Idempotency-Key"])
+                    assertTrue(request.bodyJson?.contains("conversation_id") != true)
+                    AppResult.Success(ApiResponse(202, "{\"run_id\":\"run-replayed\",\"conversation_id\":\"conv-real\",\"status\":\"queued\"}"))
+                }
+                request.path == "/api/v1/agent/runs/run-replayed" ->
+                    AppResult.Success(ApiResponse(200, "{\"status\":\"completed\"}"))
+                else -> AppResult.Success(ApiResponse(200, "{\"items\":[{\"role\":\"assistant\",\"content\":\"recovered\"}]}"))
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+
+        assertEquals(
+            ChatRecoveryResult.Completed("recovered"),
+            provider.recoverPending(pendingKey),
+        )
+        assertEquals("conv-real", provider.lastConversationId)
+        assertNull(store.load(pendingKey))
+    }
+
     // ── recoverPending returns None when no run is stored ─────────────────────
 
     @Test
@@ -268,6 +303,43 @@ class BackendChatCompletionProviderLifecycleTest {
         assertTrue(!provider.cancelActiveRun())
         assertEquals(1, transport.requests.count { it.path == "/api/v1/agent/runs/run-cancel/cancel" })
         assertNull(store.load("conv-cancel"))
+    }
+
+    @Test
+    fun `cancelRun can recover exact persisted run after provider recreation`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        store.save(AgentRunRef("run-recreated", "conv-recreated", "client-recreated"))
+        val transport = LifecycleFakeTransport { request ->
+            assertEquals("/api/v1/agent/runs/run-recreated/cancel", request.path)
+            AppResult.Success(ApiResponse(200, "{\"status\":\"cancelled\"}"))
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, sleeper = {})
+
+        assertTrue(provider.cancelRun("conv-recreated"))
+        assertNull(store.load("conv-recreated"))
+    }
+
+    @Test
+    fun `conversation targeted cancellation does not cancel newer active conversation`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        store.save(AgentRunRef("run-old", "conv-old", "client-old"))
+        store.save(AgentRunRef("run-new", "conv-new", "client-new"))
+        val transport = LifecycleFakeTransport { request ->
+            when (request.path) {
+                "/api/v1/agent/runs/run-new" ->
+                    AppResult.Success(ApiResponse(200, "{\"status\":\"calling_model\"}"))
+                "/api/v1/agent/runs/run-old/cancel", "/api/v1/agent/runs/run-new/cancel" ->
+                    AppResult.Success(ApiResponse(200, "{\"status\":\"cancelled\"}"))
+                else -> error("unexpected: ${request.method} ${request.path}")
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, maxPolls = 1, sleeper = {})
+        assertTrue(provider.recoverPending("conv-new") is ChatRecoveryResult.InProgress)
+
+        assertTrue(provider.cancelRun("conv-old"))
+        assertTrue(provider.cancelActiveRun())
+        assertEquals(1, transport.requests.count { it.path.endsWith("run-old/cancel") })
+        assertEquals(1, transport.requests.count { it.path.endsWith("run-new/cancel") })
     }
 
     // ── Confirm / reject submission ────────────────────────────────────────────

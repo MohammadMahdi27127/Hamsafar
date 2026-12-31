@@ -14,6 +14,8 @@ import app.hamsafar.android.feature.voice.VoiceRecoveryResult
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Adapter that routes a voice transcript through the existing ChatRepository
@@ -28,6 +30,9 @@ class ChatRepositoryVoiceGateway(
     private val maxRecoveryPolls: Int = 40,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
 ) : VoiceConversationGateway {
+
+    /** Prevent duplicate recovery requests from repeated lifecycle callbacks. */
+    private val recoveryMutex = Mutex()
 
     private var pending: PendingConfirmation? = null
     /** Backend conversation identity retained across spoken turns and process death. */
@@ -106,12 +111,16 @@ class ChatRepositoryVoiceGateway(
         conversationStore?.clear()
     }
 
-    override suspend fun cancelActiveTurn(): Boolean = repository.cancelActiveRun()
+    override suspend fun cancelActiveTurn(): Boolean =
+        repository.cancelActiveRun(conversationId ?: conversationStore?.load())
 
-    override suspend fun recoverActiveRun(): VoiceRecoveryResult {
-        val id = conversationId ?: conversationStore?.load() ?: return VoiceRecoveryResult.None
+    override suspend fun recoverActiveRun(): VoiceRecoveryResult = recoveryMutex.withLock {
+        val id = conversationId
+            ?: conversationStore?.load()
+            ?: repository.outstandingRunConversationIds().firstOrNull()
+            ?: return@withLock VoiceRecoveryResult.None
         conversationId = id
-        return reconcile(id, stopOnDeviceAction = true)
+        reconcile(id, stopOnDeviceAction = true)
     }
 
     override suspend fun resolveConfirmation(approve: Boolean): Boolean {
@@ -127,10 +136,10 @@ class ChatRepositoryVoiceGateway(
         return resolved
     }
 
-    override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome {
+    override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome = recoveryMutex.withLock {
         val confirmation = resolvedPending
-            ?: return VoiceDecisionOutcome.Failure("The confirmation continuation is no longer available.")
-        return when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false)) {
+            ?: return@withLock VoiceDecisionOutcome.Failure("The confirmation continuation is no longer available.")
+        when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false)) {
             is VoiceRecoveryResult.Reply -> {
                 resolvedPending = null
                 VoiceDecisionOutcome.Reply(outcome.text)
@@ -145,16 +154,16 @@ class ChatRepositoryVoiceGateway(
                 VoiceDecisionOutcome.Failure(outcome.message)
             }
             VoiceRecoveryResult.None -> VoiceDecisionOutcome.Failure("The Central Agent continuation was not found.")
-            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.Failure("The server did not return the result in time.")
+            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.InProgress("The server is still processing the approved operation.")
             is VoiceRecoveryResult.DeviceAction ->
-                VoiceDecisionOutcome.Failure("The device operation did not complete in time.")
+                VoiceDecisionOutcome.InProgress("The device operation is still running.")
         }
     }
 
-    override suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome {
+    override suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome = recoveryMutex.withLock {
         val id = deviceActionConversationId ?: conversationId
-            ?: return VoiceDecisionOutcome.Failure("The device operation conversation id is unavailable.")
-        return when (val outcome = reconcile(id, stopOnDeviceAction = false)) {
+            ?: return@withLock VoiceDecisionOutcome.Failure("The device operation conversation id is unavailable.")
+        when (val outcome = reconcile(id, stopOnDeviceAction = false)) {
             is VoiceRecoveryResult.Reply -> VoiceDecisionOutcome.Reply(outcome.text)
             is VoiceRecoveryResult.Confirmation -> {
                 pending = outcome.pending.toPendingConfirmation()
@@ -162,8 +171,8 @@ class ChatRepositoryVoiceGateway(
             }
             is VoiceRecoveryResult.Failure -> VoiceDecisionOutcome.Failure(outcome.message)
             VoiceRecoveryResult.None -> VoiceDecisionOutcome.Failure("The device operation continuation was not found.")
-            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.Failure("The device operation result did not arrive in time.")
-            is VoiceRecoveryResult.DeviceAction -> VoiceDecisionOutcome.Failure("The device operation is still running.")
+            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.InProgress("The device operation result is still pending.")
+            is VoiceRecoveryResult.DeviceAction -> VoiceDecisionOutcome.InProgress("The device operation is still running.")
         }
     }
 
@@ -177,7 +186,11 @@ class ChatRepositoryVoiceGateway(
                     if (attempt + 1 < polls) sleeper(recoveryPollIntervalMs)
                 }
                 is ChatRecoveryResult.Completed -> {
-                    rememberConversation(id)
+                    // A pre-POST recovery begins under a synthetic durable key;
+                    // ChatRepository exposes the real server conversation id
+                    // observed during replay so it is never persisted as the
+                    // active voice conversation.
+                    rememberConversation(recovery.conversationId ?: repository.lastConversationId ?: id)
                     return VoiceRecoveryResult.Reply(recovery.text)
                 }
                 is ChatRecoveryResult.WaitingForUser -> {
@@ -204,7 +217,9 @@ class ChatRepositoryVoiceGateway(
                 is ChatRecoveryResult.Unreachable -> return VoiceRecoveryResult.Failure(recovery.error.safeMessage)
             }
         }
-        return VoiceRecoveryResult.Failure("The server did not return the result in time.")
+        // The run remains durable in AgentRunStore. Exhausting this local
+        // polling budget is therefore recoverable, not a terminal failure.
+        return VoiceRecoveryResult.InProgress
     }
 
     private fun rememberConversation(id: String?) {

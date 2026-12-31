@@ -328,8 +328,12 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
     suspend fun onAgentRunAccountScopeChanged(previousOwnerKey: String?, currentOwnerKey: String?) {
         val switchedOrSignedOut = previousOwnerKey != null && previousOwnerKey != currentOwnerKey
         if (switchedOrSignedOut) {
-            agentRunStore.clearAll()
-            voiceConversationStore.clear()
+            // The owner provider already reflects the new scope by the time
+            // listeners run. Clear the *previous* namespace explicitly; using
+            // clearAll()/clear() here would otherwise erase the new account's
+            // state and leave the old account's state behind.
+            agentRunStore.clearForOwner(previousOwnerKey)
+            voiceConversationStore.clearForOwner(previousOwnerKey)
             googleAccountsController.resetOnSignOut()
         }
     }

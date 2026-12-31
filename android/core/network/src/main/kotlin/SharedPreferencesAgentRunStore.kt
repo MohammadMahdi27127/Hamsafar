@@ -89,8 +89,18 @@ class SharedPreferencesAgentRunStore(
             .map { it.removePrefix(prefix) }
     }
 
-    override suspend fun clearAll(): Unit = mutex.withLock {
-        prefs.edit().clear().apply()
+    override suspend fun listRefs(): List<AgentRunRef> =
+        listConversationIds().mapNotNull { load(it) }
+
+    /** Clears only the currently selected account namespace. */
+    override suspend fun clearAll(): Unit = clearForOwner(ownerKeyProvider())
+
+    /** Clears a specific account namespace after an account switch/sign-out. */
+    suspend fun clearForOwner(ownerKey: String?) = mutex.withLock {
+        val prefix = "${ownerKey ?: PREAUTH_NAMESPACE}::"
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach { editor.remove(it) }
+        editor.apply()
     }
 
     companion object {

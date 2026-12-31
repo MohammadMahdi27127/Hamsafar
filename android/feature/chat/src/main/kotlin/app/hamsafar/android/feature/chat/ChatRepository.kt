@@ -137,12 +137,27 @@ class ChatRepository(
     suspend fun recoverOutstandingRun(conversationId: String): ChatRecoveryResult? {
         val resumable = provider as? ResumableChatCompletionProvider ?: return null
         if (resumable.pendingRun(conversationId) == null) return null
-        return resumable.recoverPending(conversationId)
+        val result = resumable.recoverPending(conversationId)
+        // A pre-POST recovery starts with a synthetic durable key, then the
+        // backend returns the real conversation id. Keep it available to the
+        // voice gateway without changing the existing recovery result shape.
+        provider.lastConversationId?.let { lastConversationId = it }
+        return result
     }
 
+    /** Durable run keys available after process recreation, including pre-POST refs. */
+    suspend fun outstandingRunConversationIds(): List<String> =
+        (provider as? ResumableChatCompletionProvider)?.outstandingRunConversationIds().orEmpty()
+
     /** Request cancellation of the active Central Agent run without replaying it. */
-    suspend fun cancelActiveRun(): Boolean =
-        (provider as? ResumableChatCompletionProvider)?.cancelActiveRun() ?: false
+    suspend fun cancelActiveRun(conversationId: String? = null): Boolean {
+        val resumable = provider as? ResumableChatCompletionProvider ?: return false
+        return if (conversationId.isNullOrBlank()) {
+            resumable.cancelActiveRun()
+        } else {
+            resumable.cancelRun(conversationId)
+        }
+    }
 
     /**
      * Submit an approve/reject decision for [confirmation] against the correct

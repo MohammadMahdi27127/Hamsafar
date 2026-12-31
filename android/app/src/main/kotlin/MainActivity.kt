@@ -601,8 +601,9 @@ private fun HamsafarAppHost(
             if (event == Lifecycle.Event.ON_RESUME) {
                 voiceController.recheckEligibility()
                 voiceController.refreshPendingDevicePermission()
+                // resumePersistedSession is single-flight and also covers
+                // already-enabled sessions; do not launch a second recovery.
                 voiceController.resumePersistedSession()
-                voiceController.recoverActiveRun()
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)
