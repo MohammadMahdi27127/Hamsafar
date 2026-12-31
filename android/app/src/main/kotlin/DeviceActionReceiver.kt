@@ -13,6 +13,7 @@ import app.hamsafar.android.core.toolapi.LocalToolRequest
 import app.hamsafar.android.core.toolapi.LocalToolResult
 import app.hamsafar.android.core.toolruntime.ToolRuntime
 import app.hamsafar.android.core.toolruntime.ToolExecutionAuthorization
+import app.hamsafar.android.core.toolruntime.canonicalToolInputHash
 import app.hamsafar.android.feature.voice.VoiceDeviceActionGateway
 import app.hamsafar.android.feature.voice.VoiceDeviceActionKind
 import app.hamsafar.android.feature.voice.VoiceDeviceActionPending
@@ -29,9 +30,10 @@ import org.json.JSONObject
 /**
  * Authenticated polling receiver for the durable Android action queue.
  *
- * A local permission or confirmation decision is deliberately not reported as
- * a failed tool result. It is persisted as a pending state, exposed to the
- * Voice Companion, and only then may the exact invocation be resumed.
+ * Android permissions are handled as a durable foreground-gated pending state.
+ * Operation confirmation is backend-owned and must already be resolved before
+ * dispatch; an unexpected local confirmation response is reported as a durable
+ * contract failure rather than creating a second approval lifecycle.
  */
 class DeviceActionReceiver(
     private val transport: HamsafarApiTransport,
@@ -84,6 +86,13 @@ class DeviceActionReceiver(
         if (validation != null) return validation
 
         val stored = executionStore.load(action.invocationId)
+        if (stored == null && executionStore.isCorrupted(action.invocationId)) {
+            return persistAndSubmitContractFailure(
+                action,
+                errorCode = "EXECUTION_STATE_CORRUPT",
+                errorMessage = "The previous device execution state was corrupted; the tool was not re-executed.",
+            )
+        }
         if (stored != null) {
             when (stored.state) {
                 DeviceActionExecutionState.WAITING_CONFIRMATION,
@@ -91,6 +100,13 @@ class DeviceActionReceiver(
                     val storedAction = stored.action
                     if (storedAction != null && !sameImmutableAction(storedAction, action)) {
                         return DeviceActionResult.failure(action, "action_mismatch")
+                    }
+                    // A dispatched action is already authorized by the
+                    // backend. WAITING_CONFIRMATION is only a legacy record
+                    // from the pre-backend-confirmation implementation; it
+                    // must not become a second local approval lifecycle.
+                    if (stored.state == DeviceActionExecutionState.WAITING_CONFIRMATION) {
+                        return persistAndSubmitContractFailure(action)
                     }
                     // A pending decision may outlive the backend claim lease.
                     // Rebind only the transport claim, never the invocation or
@@ -101,7 +117,22 @@ class DeviceActionReceiver(
                     publishPending(action, stored.state, stored.permissionId)
                     return DeviceActionResult.pending(action, stored.state.wire)
                 }
+                DeviceActionExecutionState.ACKNOWLEDGED -> {
+                    if (stored.action != null && !sameImmutableAction(stored.action, action)) {
+                        return DeviceActionResult.failure(action, "action_mismatch")
+                    }
+                    // A duplicate delivery after durable ACK is a safe replay;
+                    // never execute the side effect again.
+                    return DeviceActionResult(action, true, null)
+                }
                 DeviceActionExecutionState.STARTED -> {
+                    if (stored.action != null && !sameImmutableAction(stored.action, action)) {
+                        // A process-recreated invocation may be redelivered with
+                        // a fresh claim, but never with a different immutable
+                        // action envelope. Do not let a mismatched delivery
+                        // overwrite the interrupted-execution record.
+                        return DeviceActionResult.failure(action, "action_mismatch")
+                    }
                     val interrupted = StoredDeviceResult(
                         status = "failed", claimId = action.claimId,
                         errorCode = "EXECUTION_INTERRUPTED",
@@ -137,11 +168,11 @@ class DeviceActionReceiver(
         // The typed authorization still binds execution to the exact request
         // id and canonical input hash; permissions remain an independent OS
         // gate and may return a pending state below.
-        val local = runtime.invokeAuthorized(
-            request,
-            ToolExecutionAuthorization(action.invocationId, action.inputHash),
-        )
-        return handleLocalResult(action, local, approved = true)
+        val authorization = ToolExecutionAuthorization.fromValidatedDeviceAction(
+            request, action.invocationId, action.inputHash,
+        ) ?: return persistAndSubmitContractFailure(action, "input_hash_mismatch")
+        val local = runtime.invokeAuthorized(request, authorization)
+        return handleLocalResult(action, local)
     }
 
     private suspend fun resolvePendingLocked(
@@ -160,19 +191,18 @@ class DeviceActionReceiver(
         }
         if (stored.state != expectedState) return false
         if (validate(action) != null) return false
+        if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) {
+            // Android never owns operation confirmation. A confirmation
+            // pending here is a stale/legacy local record or an executor
+            // contract violation. Report it truthfully instead of trying to
+            // approve a missing Backend confirmation or executing blindly.
+            return persistAndSubmitContractFailure(action).submitted
+        }
         if (!approved) {
-            if (pending.kind == VoiceDeviceActionKind.CONFIRMATION &&
-                !rejectBackendConfirmation(action, pending)
-            ) return false
-            if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) {
-                executionStore.clear(action.invocationId)
-                _pendingDeviceAction.value = null
-                return true
-            }
             val result = StoredDeviceResult(
                 status = "failed", claimId = action.claimId,
-                errorCode = if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) "USER_REJECTED" else "PERMISSION_DENIED",
-                errorMessage = if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) "The user rejected the requested operation." else "The required Android permission was denied.",
+                errorCode = "PERMISSION_DENIED",
+                errorMessage = "The required Android permission was denied.",
             )
             executionStore.saveResult(action.invocationId, result)
             return submitStoredResult(action, result).submitted
@@ -185,27 +215,18 @@ class DeviceActionReceiver(
         }
         val schema = action.inputSchemaVersion.substringBefore(".").toIntOrNull() ?: return false
         val request = LocalToolRequest(action.toolName, schema, action.invocationId, action.inputPayloadJson)
-        // The backend action itself is the authorization for this exact
-        // invocation. Granting an Android permission only clears the OS gate;
-        // it never manufactures operation approval. For the exceptional
-        // locally-pending confirmation path, require the authoritative backend
-        // decision first; otherwise the delivered action's typed authorization
-        // is sufficient for this exact invocation and input hash.
-        val authorization = if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) {
-            authorizeBackendConfirmation(action, pending) ?: return false
-        } else {
-            ToolExecutionAuthorization(action.invocationId, action.inputHash)
-        }
+        // The backend action is already the authorization for this exact
+        // invocation. Granting an Android permission clears only the OS gate;
+        // it never becomes operation confirmation.
+        val authorization = ToolExecutionAuthorization.fromValidatedDeviceAction(
+            request, action.invocationId, action.inputHash,
+        ) ?: return persistAndSubmitContractFailure(action).submitted
         val local = runtime.invokeAuthorized(request, authorization)
-        // A permission grant may expose the next policy gate (for example,
-        // confirmation) instead of executing immediately. Treat both a
-        // submitted result and a newly persisted pending state as a handled
-        // decision; neither is a tool failure.
-        val outcome = handleLocalResult(action, local, approved = pending.kind == VoiceDeviceActionKind.CONFIRMATION)
+        val outcome = handleLocalResult(action, local)
         return outcome.submitted || outcome.pending
     }
 
-    private suspend fun handleLocalResult(action: DeviceAction, local: LocalToolResult, approved: Boolean): DeviceActionResult {
+    private suspend fun handleLocalResult(action: DeviceAction, local: LocalToolResult): DeviceActionResult {
         when (local) {
             LocalToolResult.PermissionRequired -> {
                 val permissionId = runtime.requiredPermissionIds(
@@ -216,9 +237,11 @@ class DeviceActionReceiver(
                 return DeviceActionResult.pending(action, "PERMISSION_REQUIRED")
             }
             LocalToolResult.ConfirmationRequired -> {
-                executionStore.savePending(action, DeviceActionExecutionState.WAITING_CONFIRMATION, null)
-                publishPending(action, DeviceActionExecutionState.WAITING_CONFIRMATION, null)
-                return DeviceActionResult.pending(action, "CONFIRMATION_REQUIRED")
+                // The backend must resolve confirmation before dispatch. A
+                // local confirmation response after an authorized dispatch is
+                // therefore a contract violation, not a user-facing approval
+                // opportunity and not a retryable pending state.
+                return persistAndSubmitContractFailure(action)
             }
             else -> Unit
         }
@@ -227,86 +250,19 @@ class DeviceActionReceiver(
         return submitStoredResult(action, durable)
     }
 
-    /**
-     * Resolve the current server confirmation immediately before execution.
-     * The token is intentionally short-lived and never enters the durable
-     * device-action store or the UI state.
-     */
-    private suspend fun authorizeBackendConfirmation(
+    private suspend fun persistAndSubmitContractFailure(
         action: DeviceAction,
-        pending: VoiceDeviceActionPending,
-    ): ToolExecutionAuthorization? {
-        if (pending.inputHash != action.inputHash || pending.invocationId != action.invocationId ||
-            pending.runId != action.runId || pending.conversationId != action.conversationId
-        ) return null
-        val current = fetchBackendConfirmation(action) ?: return null
-        if (current.status != "pending" || current.invocationId != action.invocationId ||
-            current.runId != action.runId || current.confirmationId.isBlank() ||
-            current.boundInputHash != action.inputHash || current.token.isBlank() ||
-            current.expiresAt?.let { parseEpochMs(it) <= clockEpochMs() } == true
-        ) return null
-        val body = JSONObject()
-            .put("confirmation_id", current.confirmationId)
-            .put("input_hash", action.inputHash)
-            .put("token", current.token)
-        val response = transport.execute(
-            ApiRequest(
-                "POST",
-                "/api/v1/agent/invocations/${action.invocationId}/confirm",
-                headers = mapOf("Content-Type" to "application/json", "X-Confirmation-Token" to current.token),
-                bodyJson = body.toString(),
-            ),
+        errorCode: String = "BACKEND_CONFIRMATION_MISSING",
+        errorMessage: String = "The dispatched action was not authorized by the expected backend confirmation lifecycle.",
+    ): DeviceActionResult {
+        val result = StoredDeviceResult(
+            status = "failed",
+            claimId = action.claimId,
+            errorCode = errorCode,
+            errorMessage = errorMessage,
         )
-        return if (response is AppResult.Success && response.value.statusCode in 200..299) {
-            ToolExecutionAuthorization(action.invocationId, action.inputHash)
-        } else null
-    }
-
-    private suspend fun rejectBackendConfirmation(
-        action: DeviceAction,
-        pending: VoiceDeviceActionPending,
-    ): Boolean {
-        if (pending.inputHash != action.inputHash || pending.invocationId != action.invocationId ||
-            pending.runId != action.runId || pending.conversationId != action.conversationId
-        ) return false
-        val current = fetchBackendConfirmation(action) ?: return false
-        if (current.status != "pending" || current.invocationId != action.invocationId ||
-            current.runId != action.runId || current.confirmationId.isBlank() ||
-            current.boundInputHash != action.inputHash || current.token.isBlank() ||
-            current.expiresAt?.let { parseEpochMs(it) <= clockEpochMs() } == true
-        ) return false
-        val body = JSONObject()
-            .put("confirmation_id", current.confirmationId)
-            .put("input_hash", action.inputHash)
-            .put("token", current.token)
-        val response = transport.execute(
-            ApiRequest(
-                "POST",
-                "/api/v1/agent/invocations/${action.invocationId}/reject",
-                headers = mapOf("Content-Type" to "application/json", "X-Confirmation-Token" to current.token),
-                bodyJson = body.toString(),
-            ),
-        )
-        return response is AppResult.Success && response.value.statusCode in 200..299
-    }
-
-    private suspend fun fetchBackendConfirmation(action: DeviceAction): BackendConfirmation? {
-        val response = transport.execute(
-            ApiRequest("GET", "/api/v1/agent/runs/${action.runId}/pending-confirmation"),
-        )
-        if (response !is AppResult.Success || response.value.statusCode !in 200..299) return null
-        return runCatching {
-            val body = JSONObject(response.value.bodyJson ?: return@runCatching null)
-            BackendConfirmation(
-                runId = body.optString("run_id"),
-                invocationId = body.optString("invocation_id"),
-                confirmationId = body.optString("confirmation_id"),
-                status = body.optString("status"),
-                boundInputHash = body.optString("bound_input_hash"),
-                token = body.optString("token"),
-                expiresAt = body.optString("expires_at").ifBlank { null },
-            )
-        }.getOrNull()
+        executionStore.saveResult(action.invocationId, result)
+        return submitStoredResult(action, result)
     }
 
     private fun sameImmutableAction(left: DeviceAction, right: DeviceAction): Boolean =
@@ -314,7 +270,7 @@ class DeviceActionReceiver(
             left.conversationId == right.conversationId && left.deviceId == right.deviceId &&
             left.toolName == right.toolName && left.toolVersion == right.toolVersion &&
             left.inputSchemaVersion == right.inputSchemaVersion && left.inputHash == right.inputHash &&
-            runCatching { canonicalJson(JSONObject(left.inputPayloadJson)) == canonicalJson(JSONObject(right.inputPayloadJson)) }
+            runCatching { canonicalToolInputHash(left.inputPayloadJson) == canonicalToolInputHash(right.inputPayloadJson) }
                 .getOrDefault(false)
 
     private fun validate(action: DeviceAction): DeviceActionResult? {
@@ -328,14 +284,14 @@ class DeviceActionReceiver(
                 action.claimExpiresAt?.let { parseEpochMs(it) <= clockEpochMs() } == true
         }.getOrElse { return DeviceActionResult.failure(action, "invalid_action") }
         if (expiryValid) return DeviceActionResult.failure(action, "action_expired")
-        val hashMatches = runCatching { sha256CanonicalJson(action.inputPayloadJson) == action.inputHash }.getOrDefault(false)
+        val hashMatches = runCatching { canonicalToolInputHash(action.inputPayloadJson) == action.inputHash }.getOrDefault(false)
         return if (!hashMatches) DeviceActionResult.failure(action, "input_hash_mismatch") else null
     }
 
     private suspend fun submitStoredResult(action: DeviceAction, result: StoredDeviceResult): DeviceActionResult {
         if (!submitResult(action.deviceId, action.invocationId, action.claimId, result)) return DeviceActionResult.failure(action, "result_submission_failed")
         if (!acknowledge(action.deviceId, action.invocationId, action.claimId)) return DeviceActionResult.failure(action, "action_ack_failed")
-        executionStore.clear(action.invocationId)
+        executionStore.markAcknowledged(action)
         if (_pendingDeviceAction.value?.invocationId == action.invocationId) _pendingDeviceAction.value = null
         return DeviceActionResult(action, true, null)
     }
@@ -345,13 +301,20 @@ class DeviceActionReceiver(
         executionStore.pending().forEach { (invocationId, stored) ->
             val claimId = stored.claimId ?: return@forEach
             if (submitResult(deviceId, invocationId, claimId, stored) && acknowledge(deviceId, invocationId, claimId)) {
-                executionStore.clear(invocationId)
+                val action = executionStore.load(invocationId)?.action
+                if (action != null) executionStore.markAcknowledged(action) else executionStore.clear(invocationId)
             }
         }
     }
 
     private fun restorePendingAction() {
-        val pending = executionStore.pendingActions().firstOrNull() ?: return
+        // Confirmation is backend-owned and must be resolved before dispatch.
+        // Do not resurrect a legacy local confirmation record into the UI;
+        // the next authenticated delivery will convert it into the durable
+        // contract-violation failure path with a fresh claim.
+        val pending = executionStore.pendingActions()
+            .firstOrNull { it.state == DeviceActionExecutionState.WAITING_PERMISSION }
+            ?: return
         publishPending(pending.action, pending.state, pending.permissionId)
     }
 
@@ -414,19 +377,10 @@ class DeviceActionReceiver(
     } catch (_: Exception) { AppResult.Failure(AppError("malformed_device_action", "The backend returned an invalid device action.")) }
 
     private fun parseEpochMs(value: String): Long = Instant.parse(value).toEpochMilli()
-    private fun sha256CanonicalJson(raw: String): String = MessageDigest.getInstance("SHA-256").digest(canonicalJson(JSONObject(raw)).toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-    private fun canonicalJson(value: Any?): String = when (value) {
-        JSONObject.NULL, null -> "null"
-        is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(prefix = "{", postfix = "}", separator = ",") { key -> JSONObject.quote(key) + ":" + canonicalJson(value.get(key)) }
-        is JSONArray -> (0 until value.length()).joinToString(prefix = "[", postfix = "]", separator = ",") { index -> canonicalJson(value.get(index)) }
-        is String -> JSONObject.quote(value)
-        is Boolean, is Number -> value.toString()
-        else -> JSONObject.quote(value.toString())
-    }
 }
 
 enum class DeviceActionExecutionState(val wire: String) {
-    STARTED("started"), WAITING_CONFIRMATION("waiting_confirmation"), WAITING_PERMISSION("waiting_permission"), RESULT_STORED("result_stored");
+    STARTED("started"), WAITING_CONFIRMATION("waiting_confirmation"), WAITING_PERMISSION("waiting_permission"), RESULT_STORED("result_stored"), ACKNOWLEDGED("acknowledged");
     companion object { fun fromWire(value: String?) = entries.firstOrNull { it.wire == value } ?: STARTED }
 }
 
@@ -439,21 +393,15 @@ data class StoredDeviceExecution(
 )
 data class PendingStoredDeviceAction(val action: DeviceAction, val state: DeviceActionExecutionState, val permissionId: String?)
 
-private data class BackendConfirmation(
-    val runId: String,
-    val invocationId: String,
-    val confirmationId: String,
-    val status: String,
-    val boundInputHash: String,
-    val token: String,
-    val expiresAt: String?,
-)
-
 interface DeviceActionExecutionStore {
     fun load(invocationId: String): StoredDeviceExecution?
+    /** True when a record exists but cannot be decoded safely. */
+    fun isCorrupted(invocationId: String): Boolean = false
     fun markStarted(action: DeviceAction)
     fun savePending(action: DeviceAction, state: DeviceActionExecutionState, permissionId: String?) = Unit
     fun saveResult(invocationId: String, result: StoredDeviceResult)
+    /** Persist a completion tombstone so a replayed action cannot execute again. */
+    fun markAcknowledged(action: DeviceAction) { clear(action.invocationId) }
     fun clear(invocationId: String)
     fun pending(): Map<String, StoredDeviceResult>
     fun pendingActions(): List<PendingStoredDeviceAction> = emptyList()
@@ -484,6 +432,29 @@ class SharedPreferencesDeviceActionExecutionStore(
             permissionId = json.optString("permission_id").ifBlank { null },
         )
     }.getOrNull()
+    @Synchronized override fun isCorrupted(invocationId: String): Boolean {
+        val raw = preferences.getString(key(invocationId), null) ?: return false
+        return runCatching {
+            val json = JSONObject(raw)
+            val state = json.optString("state")
+            if (state.isBlank() || DeviceActionExecutionState.fromWire(state).wire != state) return@runCatching true
+            val action = json.optJSONObject("action") ?: return@runCatching true
+            action.getString("invocation_id")
+            action.getString("run_id")
+            action.getString("conversation_id")
+            action.getString("device_id")
+            action.getString("tool_name")
+            action.getString("tool_version")
+            action.getString("input_schema_version")
+            action.getString("input_hash")
+            action.getJSONObject("input_payload")
+            if (json.optBoolean("has_result", false) && json.optString("status").isBlank()) {
+                return@runCatching true
+            }
+            false
+        }.getOrDefault(true)
+    }
+
     @Synchronized override fun markStarted(action: DeviceAction) {
         val json = JSONObject()
             .put("has_result", false)
@@ -515,8 +486,19 @@ class SharedPreferencesDeviceActionExecutionStore(
         result.errorMessage?.let { json.put("error_message", it) } ?: json.remove("error_message")
         preferences.edit().putString(key(invocationId), json.toString()).commit()
     }
+    @Synchronized override fun markAcknowledged(action: DeviceAction) {
+        val json = runCatching { preferences.getString(key(action.invocationId), null)?.let(::JSONObject) }.getOrNull()
+            ?: JSONObject().put("action", actionToJson(action))
+        json.put("has_result", json.optBoolean("has_result", false))
+            .put("state", DeviceActionExecutionState.ACKNOWLEDGED.wire)
+        preferences.edit().putString(key(action.invocationId), json.toString()).commit()
+    }
     @Synchronized override fun clear(invocationId: String) { preferences.edit().remove(key(invocationId)).commit() }
-    @Synchronized override fun pending(): Map<String, StoredDeviceResult> = preferences.all.keys.mapNotNull { fullKey -> if (!fullKey.startsWith(prefix())) null else load(fullKey.removePrefix(prefix()))?.result?.let { fullKey.removePrefix(prefix()) to it } }.toMap()
+    @Synchronized override fun pending(): Map<String, StoredDeviceResult> = preferences.all.keys.mapNotNull { fullKey ->
+        if (!fullKey.startsWith(prefix())) null else load(fullKey.removePrefix(prefix()))?.let { stored ->
+            if (stored.state == DeviceActionExecutionState.RESULT_STORED) stored.result?.let { fullKey.removePrefix(prefix()) to it } else null
+        }
+    }.toMap()
     @Synchronized override fun pendingActions(): List<PendingStoredDeviceAction> = preferences.all.keys.mapNotNull { fullKey -> if (!fullKey.startsWith(prefix())) null else load(fullKey.removePrefix(prefix()))?.let { stored -> if (stored.state == DeviceActionExecutionState.WAITING_CONFIRMATION || stored.state == DeviceActionExecutionState.WAITING_PERMISSION) stored.action?.let { PendingStoredDeviceAction(it, stored.state, stored.permissionId) } else null } }
     private fun key(invocationId: String) = prefix() + invocationId
     private companion object { const val PREFIX = "execution_" }

@@ -25,8 +25,9 @@ client:
   from the official announcement) and the UI must say so. Completeness
   is never claimed.
 - `CalendarTools.kt` — provider-neutral `LocalToolExecutor`s over the
-  repository only. Writes return `ConfirmationRequired` unless the
-  payload carries `confirmed: true`.
+  repository only. Writes are marked confirmation-required in the trusted
+  manifest. The shared `DefaultToolRuntime` enforces that gate; a
+  model-controlled payload field such as `confirmed` never authorizes a write.
 - `SmartCalendarScreen.kt` + `PrayerTimes.kt` + `IranianHijriCalendar.kt`
   — RTL Persian Compose UI (system selector, month/week/day/agenda,
   day panel, event editor with recurrence + reminder offset, prayer

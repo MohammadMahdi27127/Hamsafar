@@ -30,6 +30,8 @@ dependencies {
     implementation(project(":core:database"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:tool-api"))
+    implementation(project(":core:tool-runtime"))
+    implementation(project(":core:permissions"))
     // Required (not transitive): Dispatchers in the local repository and
     // the tool executors; JUnit for JVM conversion/occurrence tests.
     implementation(libs.kotlinx.coroutines.android)
@@ -41,4 +43,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     testImplementation(libs.junit)
+    // JVM unit tests need the real org.json implementation; Android stubs throw.
+    testImplementation(libs.org.json)
 }

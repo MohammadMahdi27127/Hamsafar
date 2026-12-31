@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
@@ -108,11 +108,72 @@ class ToolDispatcher:
             invocation["id"], expected=set(DISPATCHABLE_FROM), new_status="dispatched",
             fields={"started_at": _now()})
 
+    async def _confirmation_is_authorized(
+        self, invocation: dict, *, approved_at: datetime | None = None,
+    ) -> bool:
+        """Require the authoritative confirmation before dispatching.
+
+        The normal CentralAgent path verifies this through ConfirmationManager
+        before calling the dispatcher. This second repository-level guard is
+        intentional: it prevents an accidental direct dispatcher caller from
+        turning an ``awaiting_confirmation`` invocation into an authorized
+        backend or Android execution.
+        """
+        if invocation.get("status") != "awaiting_confirmation":
+            return True
+        confirmation = await self._repo.get_confirmation_by_invocation(
+            invocation["id"], user_id=invocation["user_id"])
+        if confirmation is None or confirmation.get("status") != "approved":
+            return False
+        if confirmation.get("bound_input_hash") != invocation.get("input_hash"):
+            return False
+        expires_at = confirmation.get("expires_at")
+        if isinstance(expires_at, str):
+            try:
+                expires_at = datetime.fromisoformat(expires_at)
+            except ValueError:
+                return False
+        if expires_at is not None:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            now = _now()
+            if expires_at <= now:
+                # The confirmation endpoint already performed the strict
+                # check. Honor only that exact atomic decision timestamp for
+                # the immediate continuation window; never treat an arbitrary
+                # caller-supplied old timestamp as proof.
+                if approved_at is None or approved_at.tzinfo is None:
+                    return False
+                responded_at = confirmation.get("responded_at")
+                if isinstance(responded_at, str):
+                    try:
+                        responded_at = datetime.fromisoformat(responded_at)
+                    except ValueError:
+                        return False
+                if responded_at is None:
+                    return False
+                if responded_at.tzinfo is None:
+                    responded_at = responded_at.replace(tzinfo=timezone.utc)
+                # Only the exact timestamp committed by the atomic backend
+                # decision can bridge a millisecond expiry race. A caller
+                # supplied timestamp that merely falls within the grace window
+                # is not proof of approval.
+                if approved_at != responded_at:
+                    return False
+                if approved_at >= expires_at or abs((now - approved_at).total_seconds()) > 5.0:
+                    return False
+        return True
+
     async def dispatch(self, invocation: dict, manifest: ToolManifest, *,
-                       cancel_event: asyncio.Event | None = None) -> ToolResultEnvelope:
+                       cancel_event: asyncio.Event | None = None,
+                       confirmation_verified_at: datetime | None = None) -> ToolResultEnvelope:
         """Dispatch one authorized backend invocation. Returns the envelope;
         raises ConflictAppError if the invocation was already dispatched
         (duplicate-execution prevention)."""
+        if not await self._confirmation_is_authorized(
+            invocation, approved_at=confirmation_verified_at):
+            raise ConflictAppError(
+                "Invocation has not completed the authoritative confirmation lifecycle.")
         if not await self._claim(invocation):
             raise ConflictAppError(
                 "Invocation has already been dispatched and will not execute again.",
@@ -193,9 +254,14 @@ class ToolDispatcher:
         return ToolResultEnvelope(invocation_id=invocation["id"], status="succeeded", output=output)
 
     async def dispatch_to_device(self, invocation: dict, manifest: ToolManifest, *,
-                                 device_id: str) -> bool:
+                                 device_id: str,
+                                 confirmation_verified_at: datetime | None = None) -> bool:
         """Claim the invocation and hand it to the device-delivery boundary.
         Returns True if delivery was accepted by the transport boundary."""
+        if not await self._confirmation_is_authorized(
+            invocation, approved_at=confirmation_verified_at):
+            raise ConflictAppError(
+                "Invocation has not completed the authoritative confirmation lifecycle.")
         if not await self._claim(invocation):
             raise ConflictAppError("Invocation has already been dispatched and will not execute again.")
         attempt_no = await self._repo.next_attempt_no(invocation_id=invocation["id"])

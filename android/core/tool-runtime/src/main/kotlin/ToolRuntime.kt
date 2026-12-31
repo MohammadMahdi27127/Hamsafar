@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -40,10 +41,75 @@ interface ToolRuntime {
     suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> = emptySet()
 }
 
-data class ToolExecutionAuthorization(
+/**
+ * Narrow capability used at the Android device-action boundary.
+ *
+ * This is deliberately not a signature and must not be described as one: the
+ * authenticated backend/device transport is the trust boundary. The private
+ * constructor prevents UI code or a model-controlled payload from creating a
+ * mutable `confirmed=true` style bypass. Production callers must first
+ * validate the complete device action and then use [fromValidatedDeviceAction]
+ * for the exact request and canonical input hash.
+ */
+class ToolExecutionAuthorization private constructor(
     val invocationId: String,
     val inputHash: String,
-)
+    val toolId: String,
+    val schemaVersion: Int,
+    private val consumed: AtomicBoolean = AtomicBoolean(false),
+) {
+    companion object {
+        /**
+         * Creates an authorization only when the already-validated device
+         * action is bound to this exact request and canonical payload.
+         * Returns null instead of creating a reusable or partial capability.
+         */
+        fun fromValidatedDeviceAction(
+            request: LocalToolRequest,
+            invocationId: String,
+            inputHash: String,
+        ): ToolExecutionAuthorization? {
+            if (request.requestId.isBlank() || invocationId != request.requestId) return null
+            val canonicalHash = runCatching { canonicalToolInputHash(request.payloadJson) }.getOrNull() ?: return null
+            if (inputHash != canonicalHash) return null
+            return ToolExecutionAuthorization(
+                invocationId = invocationId,
+                inputHash = inputHash,
+                toolId = request.toolId,
+                schemaVersion = request.schemaVersion,
+            )
+        }
+    }
+
+    /**
+     * Consume the capability exactly once, immediately before executor entry.
+     * Permission checks happen first so a pending OS permission can be retried
+     * with a freshly validated action without consuming this capability.
+     */
+    internal fun consumeForExecution(): Boolean = consumed.compareAndSet(false, true)
+}
+
+/** Canonical SHA-256 binding used by backend tool invocations. */
+fun canonicalToolInputHash(raw: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest(canonicalToolInputJson(raw).toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+private fun canonicalToolInputJson(raw: String): String =
+    canonicalToolInputValue(JSONObject(raw.ifBlank { "{}" }))
+
+private fun canonicalToolInputValue(value: Any?): String = when (value) {
+    JSONObject.NULL, null -> "null"
+    is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(separator = ",", prefix = "{", postfix = "}") { key ->
+        JSONObject.quote(key) + ":" + canonicalToolInputValue(value.get(key))
+    }
+    is JSONArray -> (0 until value.length()).joinToString(separator = ",", prefix = "[", postfix = "]") {
+        canonicalToolInputValue(value.get(it))
+    }
+    is String -> JSONObject.quote(value)
+    is Boolean, is Number -> value.toString()
+    else -> JSONObject.quote(value.toString())
+}
 
 /**
  * Confirmation is evaluated against the complete request and trusted manifest,
@@ -83,8 +149,11 @@ class DefaultToolRuntime(
         if (request.requestId.isBlank() || request.toolId.isBlank()) {
             return failure("invalid_request", "Tool id and request id are required.")
         }
+        val canonicalHash = runCatching { canonicalToolInputHash(request.payloadJson) }.getOrNull()
         if (authorization.invocationId != request.requestId ||
-            authorization.inputHash != canonicalInputHash(request.payloadJson)
+            authorization.toolId != request.toolId ||
+            authorization.schemaVersion != request.schemaVersion ||
+            canonicalHash == null || authorization.inputHash != canonicalHash
         ) {
             return failure("authorization_mismatch", "The backend authorization does not match this tool request.")
         }
@@ -101,6 +170,9 @@ class DefaultToolRuntime(
         // input. Never mutate, enrich, or re-serialize the payload after its
         // hash has been checked: the executor must receive exactly the input
         // that the backend approved.
+        if (!authorization.consumeForExecution()) {
+            return failure("authorization_replayed", "This device-action authorization has already been consumed.")
+        }
         return try {
             withTimeout(manifest.timeoutMs) { executor.execute(request) }
         } catch (_: TimeoutCancellationException) {
@@ -110,22 +182,6 @@ class DefaultToolRuntime(
         } catch (_: Exception) {
             failure("tool_execution_failed", "The local tool could not complete.", retryable = true)
         }
-    }
-
-    private fun canonicalInputHash(raw: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(canonicalJson(JSONObject(raw.ifBlank { "{}" })).toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-
-    private fun canonicalJson(value: Any?): String = when (value) {
-        JSONObject.NULL, null -> "null"
-        is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(separator = ",", prefix = "{", postfix = "}") { key ->
-            JSONObject.quote(key) + ":" + canonicalJson(value.get(key))
-        }
-        is JSONArray -> (0 until value.length()).joinToString(separator = ",", prefix = "[", postfix = "]") { canonicalJson(value.get(it)) }
-        is String -> JSONObject.quote(value)
-        is Boolean, is Number -> value.toString()
-        else -> JSONObject.quote(value.toString())
     }
 
     override suspend fun invoke(request: LocalToolRequest): LocalToolResult {

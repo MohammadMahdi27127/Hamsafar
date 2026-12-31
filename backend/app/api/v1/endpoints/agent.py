@@ -239,6 +239,11 @@ async def get_pending_confirmation(run_id: str, identity=Depends(require_authent
 
     recovered = await components["confirmations"].recover_pending(
         user_id=user_id, confirmation_id=confirmation["id"], invocation_id=invocation["id"])
+    if recovered.status == "expired":
+        # Lazy expiry must also finalize the invocation/run so a stale
+        # confirmation cannot remain indefinitely actionable.
+        await components["orchestrator"].expire_confirmation_if_due(
+            user_id=user_id, invocation_id=invocation["id"])
     return {
         "run_id": run_id,
         "invocation_id": recovered.invocation_id,

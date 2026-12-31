@@ -1,5 +1,6 @@
 package app.hamsafar.android
 
+import app.hamsafar.android.core.common.AppError
 import app.hamsafar.android.core.common.AppResult
 import app.hamsafar.android.core.network.ApiRequest
 import app.hamsafar.android.core.network.ApiResponse
@@ -9,9 +10,15 @@ import app.hamsafar.android.core.permissions.PermissionGateway
 import app.hamsafar.android.core.permissions.PermissionState
 import app.hamsafar.android.feature.voice.VoiceDeviceActionKind
 import app.hamsafar.android.core.security.DeviceIdentityStore
+import app.hamsafar.android.core.toolapi.LocalToolExecutor
+import app.hamsafar.android.core.toolapi.LocalToolManifest
 import app.hamsafar.android.core.toolapi.LocalToolRequest
 import app.hamsafar.android.core.toolapi.LocalToolResult
+import app.hamsafar.android.core.toolruntime.DefaultToolRuntime
 import app.hamsafar.android.core.toolruntime.ToolRuntime
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +29,42 @@ import java.security.MessageDigest
 import java.time.Instant
 
 class DeviceActionReceiverTest {
+    @Test
+    fun receiverUsesRealDefaultToolRuntimeAndPreservesApprovedPayload() = runBlocking {
+        var executions = 0
+        var received: LocalToolRequest? = null
+        val executor = object : LocalToolExecutor {
+            override val manifest = LocalToolManifest(
+                toolId = "scanner.device_info",
+                schemaVersion = 1,
+                titleKey = "scanner.device_info",
+                descriptionKey = "scanner.device_info",
+                requiresConfirmation = false,
+            )
+
+            override suspend fun execute(request: LocalToolRequest): LocalToolResult {
+                executions += 1
+                received = request
+                return LocalToolResult.Success("{\"text\":\"hello\"}")
+            }
+        }
+        val permissions = object : PermissionGateway {
+            override suspend fun state(permissionId: String) = PermissionState.Granted
+            override suspend fun requestPermission(permissionId: String) = PermissionState.Granted
+        }
+        val receiver = DeviceActionReceiver(
+            RecordingTransport(), Identity(), DefaultToolRuntime(listOf(executor), permissions),
+            InMemoryExecutionStore(),
+        )
+
+        val result = receiver.receive(action())
+
+        assertTrue(result.submitted)
+        assertEquals(1, executions)
+        assertEquals("{\"text\":\"hello\"}", received?.payloadJson)
+        assertEquals("invocation-1", received?.requestId)
+    }
+
     @Test
     fun executionSubmitsResultBeforeAcknowledgement() = runBlocking {
         val transport = RecordingTransport()
@@ -63,29 +106,53 @@ class DeviceActionReceiverTest {
     }
 
     @Test
+    fun interruptedExecutionWithDifferentImmutableActionIsRejected() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"unexpected\":true}"))
+        val store = InMemoryExecutionStore().also { it.markStarted(action()) }
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val mismatched = receiver.receive(action(payloadJson = "{\"text\":\"tampered\"}"))
+
+        assertEquals("action_mismatch", mismatched.errorCode)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.isEmpty())
+        assertEquals(DeviceActionExecutionState.STARTED, store.load("invocation-1")?.state)
+    }
+
+    @Test
     fun localConfirmationAfterBackendDispatchFailsClosed() = runBlocking {
         val transport = RecordingTransport(pendingConfirmationAvailable = false)
         val runtime = RecordingRuntime(result = LocalToolResult.ConfirmationRequired)
         val store = InMemoryExecutionStore()
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
 
-        val pending = receiver.receive(action())
+        val failed = receiver.receive(action())
 
-        assertFalse(pending.submitted)
-        assertTrue(pending.pending)
-        assertEquals(DeviceActionExecutionState.WAITING_CONFIRMATION, store.load("invocation-1")?.state)
-        assertEquals(VoiceDeviceActionKind.CONFIRMATION, receiver.pendingDeviceAction.value?.kind)
-
-        // A dispatched action must never create a second local approval path.
-        // Because the backend has no pending confirmation for this action,
-        // approval is rejected and the executor is not called again.
-        val approved = receiver.approveDeviceAction(receiver.pendingDeviceAction.value!!)
-
-        assertFalse(approved)
+        assertTrue(failed.submitted)
+        assertFalse(failed.pending)
         assertEquals(1, runtime.approvedCalls)
-        assertTrue(store.load("invocation-1")?.state == DeviceActionExecutionState.WAITING_CONFIRMATION)
-        assertTrue(transport.requests.any { it.path.endsWith("/pending-confirmation") })
-        assertTrue(transport.requests.none { it.path.endsWith("/results") })
+        assertEquals(DeviceActionExecutionState.ACKNOWLEDGED, store.load("invocation-1")?.state)
+        assertEquals(null, receiver.pendingDeviceAction.value)
+        assertTrue(transport.requests.any { it.path.endsWith("/results") })
+        assertTrue(transport.requests.any { it.path.endsWith("/ack") })
+        assertTrue(transport.requests.none { it.path.endsWith("/pending-confirmation") })
+        assertTrue(transport.requests.first { it.path.endsWith("/results") }.bodyJson?.contains("BACKEND_CONFIRMATION_MISSING") == true)
+    }
+
+    @Test
+    fun corruptedExecutionStateFailsClosedWithoutReexecution() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"unexpected\":true}"))
+        val store = InMemoryExecutionStore().also { it.corrupted = true }
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val failed = receiver.receive(action())
+
+        assertTrue(failed.submitted)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.first { it.path.endsWith("/results") }.bodyJson?.contains("EXECUTION_STATE_CORRUPT") == true)
+        assertTrue(transport.requests.any { it.path.endsWith("/ack") })
     }
 
     @Test
@@ -95,13 +162,12 @@ class DeviceActionReceiverTest {
         val store = InMemoryExecutionStore()
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
 
-        receiver.receive(action())
-        val rejected = receiver.rejectDeviceAction(receiver.pendingDeviceAction.value!!)
+        val rejected = receiver.receive(action())
 
-        assertFalse(rejected)
+        assertTrue(rejected.submitted)
         assertEquals(1, runtime.approvedCalls)
         assertTrue(transport.requests.none { it.path.endsWith("/reject") })
-        assertNotNull(receiver.pendingDeviceAction.value)
+        assertEquals(null, receiver.pendingDeviceAction.value)
     }
 
     @Test
@@ -170,7 +236,7 @@ class DeviceActionReceiverTest {
         val store = InMemoryExecutionStore()
         val first = DeviceActionReceiver(
             transport, Identity(),
-            RecordingRuntime(LocalToolResult.ConfirmationRequired), store,
+            RecordingRuntime(LocalToolResult.PermissionRequired, permissionIds = setOf("android.permission.READ_CONTACTS")), store,
         )
         first.receive(action())
 
@@ -181,7 +247,7 @@ class DeviceActionReceiverTest {
         recreated.poll()
 
         assertEquals("invocation-1", recreated.pendingDeviceAction.value?.invocationId)
-        assertEquals(VoiceDeviceActionKind.CONFIRMATION, recreated.pendingDeviceAction.value?.kind)
+        assertEquals(VoiceDeviceActionKind.PERMISSION, recreated.pendingDeviceAction.value?.kind)
     }
 
     @Test
@@ -200,6 +266,100 @@ class DeviceActionReceiverTest {
 
         assertEquals(1, runtime.approvedCalls)
         assertTrue(transport.requests.none { it.path.endsWith("/results") })
+    }
+
+    @Test
+    fun invalidDeviceExpiryAndHashFailClosedBeforeRuntime() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, InMemoryExecutionStore())
+
+        assertEquals("device_mismatch", receiver.receive(action(deviceId = "other-device")).errorCode)
+        assertEquals("action_expired", receiver.receive(action(claimExpiresAt = Instant.now().minusSeconds(1).toString())).errorCode)
+        assertEquals("input_hash_mismatch", receiver.receive(action(inputHash = "0".repeat(64))).errorCode)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun redeliveredActionWithDifferentRunOrPayloadIsRejected() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.PermissionRequired)
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        receiver.receive(action())
+        val changed = receiver.receive(action(runId = "different-run", payloadJson = "{\"text\":\"changed\"}"))
+
+        assertEquals("action_mismatch", changed.errorCode)
+        assertEquals(1, runtime.approvedCalls)
+        assertEquals(DeviceActionExecutionState.WAITING_PERMISSION, store.load("invocation-1")?.state)
+    }
+
+    @Test
+    fun resultSubmissionFailureIsRetriedWithoutExecutingAgain() = runBlocking {
+        val transport = RecordingTransport(resultFailures = 1)
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"ok\":true}"))
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val first = receiver.receive(action())
+        assertFalse(first.submitted)
+        assertEquals(1, runtime.approvedCalls)
+        assertEquals(DeviceActionExecutionState.RESULT_STORED, store.load("invocation-1")?.state)
+
+        receiver.poll()
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(store.cleared.contains("invocation-1"))
+        assertEquals(2, transport.requests.count { it.path.endsWith("/results") })
+    }
+
+    @Test
+    fun ackFailureRetriesDurableResultWithoutExecutingAgain() = runBlocking {
+        val transport = RecordingTransport(ackFailures = 1)
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"ok\":true}"))
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val first = receiver.receive(action())
+        assertFalse(first.submitted)
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(store.load("invocation-1")?.result != null)
+
+        receiver.poll()
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(store.cleared.contains("invocation-1"))
+    }
+
+    @Test
+    fun concurrentDuplicateDeliveryExecutesAtMostOnce() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"ok\":true}"))
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        coroutineScope {
+            listOf(
+                async { receiver.receive(action()) },
+                async { receiver.receive(action()) },
+            ).awaitAll()
+        }
+        assertEquals(1, runtime.approvedCalls)
+    }
+
+    @Test
+    fun legacyWaitingConfirmationBecomesDurableContractFailure() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.Success("{\"unexpected\":true}"))
+        val store = InMemoryExecutionStore().also {
+            it.savePending(action(), DeviceActionExecutionState.WAITING_CONFIRMATION, null)
+        }
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val result = receiver.receive(action())
+        assertTrue(result.submitted)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.first { it.path.endsWith("/results") }.bodyJson?.contains("BACKEND_CONFIRMATION_MISSING") == true)
     }
 
     @Test
@@ -224,20 +384,30 @@ class DeviceActionReceiverTest {
         assertTrue(store.cleared.contains("invocation-1"))
     }
 
-    private fun action(claimId: String = "claim-1"): DeviceAction = DeviceAction(
-        invocationId = "invocation-1",
-        runId = "run-1",
-        conversationId = "conversation-1",
-        deviceId = "device-1",
+    private fun action(
+        claimId: String = "claim-1",
+        invocationId: String = "invocation-1",
+        runId: String = "run-1",
+        conversationId: String = "conversation-1",
+        deviceId: String = "device-1",
+        payloadJson: String = "{\"text\":\"hello\"}",
+        inputHash: String = sha256(payloadJson),
+        claimExpiresAt: String? = Instant.now().plusSeconds(60).toString(),
+        expiresAt: String? = Instant.now().plusSeconds(600).toString(),
+    ): DeviceAction = DeviceAction(
+        invocationId = invocationId,
+        runId = runId,
+        conversationId = conversationId,
+        deviceId = deviceId,
         toolName = "scanner.device_info",
         toolVersion = "1",
         inputSchemaVersion = "1",
-        inputHash = sha256("{\"text\":\"hello\"}"),
-        inputPayloadJson = "{\"text\":\"hello\"}",
+        inputHash = inputHash,
+        inputPayloadJson = payloadJson,
         riskLevel = "read_only",
         claimId = claimId,
-        claimExpiresAt = Instant.now().plusSeconds(60).toString(),
-        expiresAt = Instant.now().plusSeconds(600).toString(),
+        claimExpiresAt = claimExpiresAt,
+        expiresAt = expiresAt,
     )
 
     private class Identity : DeviceIdentityStore {
@@ -275,10 +445,20 @@ class DeviceActionReceiverTest {
 
     private class RecordingTransport(
         private val pendingConfirmationAvailable: Boolean = true,
+        private var resultFailures: Int = 0,
+        private var ackFailures: Int = 0,
     ) : HamsafarApiTransport {
         val requests = mutableListOf<ApiRequest>()
         override suspend fun execute(request: ApiRequest): AppResult<ApiResponse> {
             requests += request
+            if (request.path.endsWith("/results") && resultFailures > 0) {
+                resultFailures -= 1
+                return AppResult.Failure(AppError("network", "temporary network failure", retryable = true))
+            }
+            if (request.path.endsWith("/ack") && ackFailures > 0) {
+                ackFailures -= 1
+                return AppResult.Failure(AppError("network", "temporary network failure", retryable = true))
+            }
             return when {
                 request.method == "GET" && request.path.contains("/pending-confirmation") ->
                     AppResult.Success(
@@ -295,9 +475,11 @@ class DeviceActionReceiverTest {
 
     private class InMemoryExecutionStore : DeviceActionExecutionStore {
         private val values = linkedMapOf<String, StoredDeviceExecution>()
+        var corrupted = false
         val cleared = mutableListOf<String>()
 
         override fun load(invocationId: String) = values[invocationId]
+        override fun isCorrupted(invocationId: String) = corrupted
         override fun markStarted(action: DeviceAction) {
             values[action.invocationId] = StoredDeviceExecution(null, action = action)
         }
@@ -319,12 +501,19 @@ class DeviceActionReceiverTest {
                 permissionId = previous?.permissionId,
             )
         }
+        override fun markAcknowledged(action: DeviceAction) {
+            val previous = values[action.invocationId]
+            if (previous != null) {
+                values[action.invocationId] = previous.copy(state = DeviceActionExecutionState.ACKNOWLEDGED)
+            }
+            cleared += action.invocationId
+        }
         override fun clear(invocationId: String) {
             values.remove(invocationId)
             cleared += invocationId
         }
         override fun pending() = values.mapNotNull { (id, execution) ->
-            execution.result?.let { id to it }
+            if (execution.state == DeviceActionExecutionState.RESULT_STORED) execution.result?.let { id to it } else null
         }.toMap()
         override fun pendingActions() = values.values.mapNotNull { execution ->
             if (execution.state == DeviceActionExecutionState.WAITING_CONFIRMATION ||

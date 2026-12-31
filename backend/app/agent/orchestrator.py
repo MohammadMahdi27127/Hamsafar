@@ -343,7 +343,8 @@ class CentralAgent:
             await self._transition(run, "executing_backend_tool", "tool.dispatched", {
                 "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
                 "execution_target": "backend", "risk_level": manifest.risk_level})
-            envelope = await self._dispatcher.dispatch(invocation, manifest, cancel_event=cancel_event)
+            envelope = await self._dispatcher.dispatch(
+                invocation, manifest, cancel_event=cancel_event)
             run = await self._must_get_run(run["id"], user_id)
             if is_terminal(run["status"]):
                 return run  # cancelled/timed out concurrently — DB state wins
@@ -377,6 +378,30 @@ class CentralAgent:
         return await self._must_get_run(run["id"], user_id)
 
     # -- confirmation / device resumes ------------------------------------------
+    async def expire_confirmation_if_due(self, *, user_id: str, invocation_id: str) -> dict:
+        """Finalize an expired pending confirmation without dispatching it.
+
+        Confirmation expiry is lazy, but it must never leave the invocation and
+        run in an indefinitely actionable ``awaiting_confirmation`` state.
+        This method is safe to call from recovery/read paths: all mutations are
+        CAS guarded and a terminal run is returned unchanged.
+        """
+        invocation = await self._repo.get_invocation(invocation_id, user_id=user_id)
+        if invocation is None:
+            raise NotFoundAppError("Invocation not found.")
+        run = await self._must_get_run(invocation["run_id"], user_id)
+        if is_terminal(run["status"]) or invocation["status"] != "awaiting_confirmation":
+            return run
+        confirmation = await self._repo.get_confirmation_by_invocation(
+            invocation_id, user_id=user_id)
+        if confirmation is None:
+            return run
+        await self._repo.expire_confirmation_if_due(confirmation["id"], now=_now())
+        current = await self._repo.get_confirmation(confirmation["id"], user_id=user_id)
+        if current is not None and current["status"] == "expired":
+            await self._expire_confirmation_before_dispatch(run, invocation, current)
+        return await self._must_get_run(run["id"], user_id)
+
     async def resume_after_confirmation(self, *, user_id: str, invocation_id: str,
                                         granted_permissions: frozenset[str] | None = None,
                                         decision_verified_at: datetime | None = None) -> dict:
@@ -413,7 +438,8 @@ class CentralAgent:
                 "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
                 "device_id": run.get("device_id")})
             delivered = await self._dispatcher.dispatch_to_device(
-                invocation, manifest, device_id=str(run["device_id"]))
+                invocation, manifest, device_id=str(run["device_id"]),
+                confirmation_verified_at=decision_verified_at)
             if not delivered:
                 await self._emit(run, "tool.failed", {
                     "invocation_id": invocation["id"], "status": "failed",
@@ -424,7 +450,9 @@ class CentralAgent:
         await self._transition(run, "executing_backend_tool", "tool.dispatched", {
             "invocation_id": invocation["id"], "tool_name": manifest.tool_name,
             "execution_target": "backend", "risk_level": manifest.risk_level})
-        envelope = await self._dispatcher.dispatch(invocation, manifest, cancel_event=cancel_event)
+        envelope = await self._dispatcher.dispatch(
+            invocation, manifest, cancel_event=cancel_event,
+            confirmation_verified_at=decision_verified_at)
         run = await self._must_get_run(run["id"], user_id)
         if is_terminal(run["status"]):
             return run
@@ -570,9 +598,16 @@ class CentralAgent:
                         invocation["id"], user_id=user_id)
                     if conf is None:
                         continue
+                    await self._repo.expire_confirmation_if_due(conf["id"], now=_now())
+                    conf = await self._repo.get_confirmation(conf["id"], user_id=user_id)
+                    if conf is None:
+                        continue
                     if conf["status"] == "rejected":
                         return await self.reject_invocation(
                             user_id=user_id, invocation_id=invocation["id"])
+                    if conf["status"] == "expired":
+                        await self._expire_confirmation_before_dispatch(run, invocation, conf)
+                        return await self._must_get_run(run_id, user_id)
                     if conf["status"] == "approved":
                         expires = conf.get("expires_at")
                         if isinstance(expires, str):
@@ -650,12 +685,12 @@ class CentralAgent:
         run.clear(); run.update(fresh)  # callers reuse this dict; keep it current
         return run
 
-    async def _expire_approved_before_dispatch(
+    async def _expire_confirmation_before_dispatch(
         self, run: dict, invocation: dict, confirmation: dict
     ) -> None:
-        """Fail closed when an approved confirmation expired before dispatch."""
+        """Fail closed when confirmation expires before device/tool dispatch."""
         await self._repo.cas_confirmation_status(
-            confirmation["id"], expected={"approved"}, new_status="expired"
+            confirmation["id"], expected={"pending", "approved"}, new_status="expired"
         )
         moved = await self._repo.cas_invocation_status(
             invocation["id"],
@@ -678,8 +713,14 @@ class CentralAgent:
                 "failed",
                 "CONFIRMATION_EXPIRED",
                 "run.failed",
-                message="Approved confirmation expired before execution started.",
+                message="Confirmation expired before execution started.",
             )
+
+    async def _expire_approved_before_dispatch(
+        self, run: dict, invocation: dict, confirmation: dict
+    ) -> None:
+        # Kept as a narrow compatibility name for the approval-resume path.
+        await self._expire_confirmation_before_dispatch(run, invocation, confirmation)
 
     async def _fail_run(self, run: dict, target: str, error_code: str, event_type: str,
                         message: str | None = None) -> dict:

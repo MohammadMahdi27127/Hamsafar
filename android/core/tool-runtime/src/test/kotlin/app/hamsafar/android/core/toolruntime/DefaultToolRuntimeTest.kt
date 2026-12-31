@@ -15,7 +15,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.security.MessageDigest
 
 class DefaultToolRuntimeTest {
     private class Permissions(private val states: Map<String, PermissionState>) : PermissionGateway {
@@ -123,20 +122,19 @@ class DefaultToolRuntimeTest {
             Permissions(emptyMap()),
         )
         val request = request()
-        val wrong = runtime.invokeAuthorized(
-            request,
-            ToolExecutionAuthorization("different", "bad"),
+        val wrongInvocation = ToolExecutionAuthorization.fromValidatedDeviceAction(
+            request, "different", canonicalToolInputHash(request.payloadJson),
         )
-        assertTrue(wrong is LocalToolResult.Failure)
-        assertEquals("authorization_mismatch", (wrong as LocalToolResult.Failure).error.code)
+        assertEquals(null, wrongInvocation)
         assertTrue(!executed)
 
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest("{}".toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        val hash = canonicalToolInputHash(request.payloadJson)
+        val authorization = requireNotNull(
+            ToolExecutionAuthorization.fromValidatedDeviceAction(request, request.requestId, hash),
+        )
         val allowed = runtime.invokeAuthorized(
             request,
-            ToolExecutionAuthorization(request.requestId, hash),
+            authorization,
         )
         assertTrue(allowed is LocalToolResult.Success)
         assertTrue(executed)
@@ -161,7 +159,11 @@ class DefaultToolRuntimeTest {
 
         val result = runtime.invokeAuthorized(
             original,
-            ToolExecutionAuthorization(original.requestId, canonicalHash(original.payloadJson)),
+            requireNotNull(
+                ToolExecutionAuthorization.fromValidatedDeviceAction(
+                    original, original.requestId, canonicalToolInputHash(original.payloadJson),
+                ),
+            ),
         )
 
         assertTrue(result is LocalToolResult.Success)
@@ -181,6 +183,69 @@ class DefaultToolRuntimeTest {
         assertTrue(!executed)
     }
 
+    @Test fun authorizationCannotBeReusedForAnotherToolOrSchema() = runBlocking {
+        var executed = false
+        val runtime = DefaultToolRuntime(
+            listOf(
+                tool { executed = true; LocalToolResult.Success("read") },
+                tool(id = "other.tool") { executed = true; LocalToolResult.Success("other") },
+            ),
+            Permissions(emptyMap()),
+        )
+        val original = request()
+        val authorization = requireNotNull(
+            ToolExecutionAuthorization.fromValidatedDeviceAction(
+                original, original.requestId, canonicalToolInputHash(original.payloadJson),
+            ),
+        )
+        val differentTool = original.copy(toolId = "other.tool")
+        assertTrue((runtime.invokeAuthorized(differentTool, authorization) as LocalToolResult.Failure).error.code == "authorization_mismatch")
+        val differentSchema = original.copy(schemaVersion = 2)
+        assertTrue((runtime.invokeAuthorized(differentSchema, authorization) as LocalToolResult.Failure).error.code == "authorization_mismatch")
+        assertTrue(!executed)
+    }
+
+    @Test fun authorizationCannotBeReplayedAfterExecution() = runBlocking {
+        var executions = 0
+        val runtime = DefaultToolRuntime(
+            listOf(tool { executions += 1; LocalToolResult.Success("ok") }),
+            Permissions(emptyMap()),
+        )
+        val request = request()
+        val authorization = requireNotNull(
+            ToolExecutionAuthorization.fromValidatedDeviceAction(
+                request, request.requestId, canonicalToolInputHash(request.payloadJson),
+            ),
+        )
+
+        assertTrue(runtime.invokeAuthorized(request, authorization) is LocalToolResult.Success)
+        val replay = runtime.invokeAuthorized(request, authorization)
+        assertEquals("authorization_replayed", (replay as LocalToolResult.Failure).error.code)
+        assertEquals(1, executions)
+    }
+
+    @Test fun mismatchedHashAndMissingPermissionFailBeforeExecutor() = runBlocking {
+        var executed = false
+        val request = request().copy(payloadJson = "{\"text\":\"sensitive\"}")
+        val runtime = DefaultToolRuntime(
+            listOf(tool(permissionIds = setOf("contacts.read")) { executed = true; LocalToolResult.Success("bad") }),
+            Permissions(mapOf("contacts.read" to PermissionState.Denied)),
+        )
+        assertEquals(
+            null,
+            ToolExecutionAuthorization.fromValidatedDeviceAction(
+                request, request.requestId, canonicalToolInputHash("{\"text\":\"tampered\"}"),
+            ),
+        )
+        val authorization = requireNotNull(
+            ToolExecutionAuthorization.fromValidatedDeviceAction(
+                request, request.requestId, canonicalToolInputHash(request.payloadJson),
+            ),
+        )
+        assertEquals(LocalToolResult.PermissionRequired, runtime.invokeAuthorized(request, authorization))
+        assertTrue(!executed)
+    }
+
     @Test fun executorIsNotCalledAfterAuthorizationFailure() = runBlocking {
         var executed = false
         val runtime = DefaultToolRuntime(
@@ -189,28 +254,13 @@ class DefaultToolRuntimeTest {
         )
         val request = request().copy(payloadJson = "{\"value\":1}")
 
-        val result = runtime.invokeAuthorized(
-            request,
-            ToolExecutionAuthorization("wrong", canonicalHash(request.payloadJson)),
+        val authorization = ToolExecutionAuthorization.fromValidatedDeviceAction(
+            request, "wrong", canonicalToolInputHash(request.payloadJson),
         )
 
-        assertTrue(result is LocalToolResult.Failure)
+        assertEquals(null, authorization)
         assertTrue(!executed)
     }
 
-    private fun canonicalHash(raw: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(canonicalJson(org.json.JSONObject(raw)).toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
 
-    private fun canonicalJson(value: Any?): String = when (value) {
-        org.json.JSONObject.NULL, null -> "null"
-        is org.json.JSONObject -> value.keys().asSequence().toList().sorted().joinToString(",", "{", "}") { key ->
-            org.json.JSONObject.quote(key) + ":" + canonicalJson(value.get(key))
-        }
-        is org.json.JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonicalJson(value.get(it)) }
-        is String -> org.json.JSONObject.quote(value)
-        is Boolean, is Number -> value.toString()
-        else -> org.json.JSONObject.quote(value.toString())
-    }
 }

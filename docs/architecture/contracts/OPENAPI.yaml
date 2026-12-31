@@ -234,7 +234,7 @@ paths:
       summary: Approve a pending confirmation (bound to input_hash; canonical per section 69)
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConfirmationDecision' } } } }
       responses:
-        '200': { description: Invocation state, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
+        '200': { description: Agent run continuation state, content: { application/json: { schema: { $ref: '#/components/schemas/AgentContinuationResponse' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
   /agent/invocations/{invocation_id}/reject:
     post:
@@ -244,7 +244,7 @@ paths:
       summary: Reject a pending confirmation (canonical per section 69)
       requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ConfirmationDecision' } } } }
       responses:
-        '200': { description: Invocation state, content: { application/json: { schema: { $ref: '#/components/schemas/ToolInvocation' } } } }
+        '200': { description: Agent run continuation state, content: { application/json: { schema: { $ref: '#/components/schemas/AgentContinuationResponse' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
   /agent/devices/{device_id}/actions:
     get:
@@ -1204,9 +1204,19 @@ components:
         data: { type: object }
     ConfirmationDecision:
       type: object
+      additionalProperties: false
+      required: [confirmation_id, input_hash]
       properties:
-        confirmation_id: { $ref: '#/components/schemas/Uuid', description: canonical binding is by invocation path; if supplied must match the pending confirmation }
-        bound_input_hash: { type: string, pattern: '^[0-9a-f]{64}$', description: client-echoed hash; server compares with stored input_hash }
+        confirmation_id: { $ref: '#/components/schemas/Uuid', description: must match the pending confirmation bound to the invocation path }
+        input_hash: { type: string, pattern: '^[0-9a-f]{64}$', description: client-echoed canonical hash; server compares with the stored invocation hash }
+        token: { type: [string, 'null'], description: optional body transport; the same token may be sent in X-Confirmation-Token }
+    AgentContinuationResponse:
+      type: object
+      additionalProperties: false
+      required: [run_id, status]
+      properties:
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        status: { type: string }
     PendingConfirmationRecovery:
       type: object
       description: Recovered pending confirmation; token is present only when status=pending and is a freshly rotated one-time secret
@@ -1250,17 +1260,16 @@ components:
         expires_at: { type: [string, 'null'], format: date-time }
     ToolResultSubmission:
       type: object
-      required: [invocation_id, status, output, output_schema_version, started_at, finished_at]
-      description: Mirrors TOOL_JSON_SCHEMA ToolResultEnvelope; validated against output schema before acceptance
+      additionalProperties: false
+      required: [invocation_id, status]
+      description: Exact Android result request accepted by the implementation; output is validated against the registered tool manifest before the invocation is resumed.
       properties:
         invocation_id: { $ref: '#/components/schemas/Uuid' }
-        status: { type: string, enum: [succeeded, failed, denied, expired, cancelled] }
-        output: { description: object on success; null/minimal error object otherwise }
-        output_schema_version: { type: string }
+        claim_id: { type: [string, 'null'], minLength: 1, maxLength: 64 }
+        status: { type: string, enum: [succeeded, failed] }
+        output: { type: [object, 'null'] }
         error_code: { type: ["string", "null"] }
-        safe_error_message: { type: ["string", "null"] }
-        started_at: { $ref: '#/components/schemas/Timestamp' }
-        finished_at: { $ref: '#/components/schemas/Timestamp' }
+        error_message: { type: ["string", "null"] }
     CapabilitiesResponse:
       type: object
       properties:
