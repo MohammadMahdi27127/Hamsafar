@@ -162,7 +162,7 @@ class VoiceCompanionOverlayHost(
                 }
 
             speakButton.apply {
-                contentDescription = "???? ???????? ????"
+                contentDescription = "Voice assistant"
                 setImageResource(android.R.drawable.ic_btn_speak_now)
                 setColorFilter(0xFFFFFFFF.toInt())
                 background = GradientDrawable().apply {
@@ -217,8 +217,15 @@ class VoiceCompanionOverlayHost(
 
             speakButton.visibility = if (presentation.canSpeak) VISIBLE else GONE
             cancelButton.visibility = if (presentation.canCancel) VISIBLE else GONE
-            confirmButton.visibility = if (presentation.canConfirm) VISIBLE else GONE
-            rejectButton.visibility = if (presentation.canConfirm) VISIBLE else GONE
+            confirmButton.visibility = if (presentation.canConfirm || presentation.canRequestPermission) VISIBLE else GONE
+            rejectButton.visibility = if (presentation.canConfirm || presentation.canRequestPermission) VISIBLE else GONE
+            if (presentation.canRequestPermission) {
+                confirmButton.text = "\u0627\u0639\u0637\u0627\u06cc \u0645\u062c\u0648\u0632"
+                rejectButton.text = "\u0631\u062f"
+            } else {
+                confirmButton.text = "\u062a\u0623\u06cc\u06cc\u062f"
+                rejectButton.text = "\u0631\u062f"
+            }
         }
 
         private fun labelFor(status: VoiceFrameStatus): String = when (status) {

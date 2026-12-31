@@ -46,6 +46,30 @@ data class VoicePendingConfirmation(
             (confirmationStatus.isNullOrBlank() || confirmationStatus == "pending")
 }
 
+/** A locally pending device action. This is intentionally separate from the
+ * Central Agent confirmation envelope: the backend has already delivered the
+ * invocation and Android is waiting for a foreground user decision or OS
+ * permission before LocalToolRuntime may execute it. */
+enum class VoiceDeviceActionKind { CONFIRMATION, PERMISSION }
+
+data class VoiceDeviceActionPending(
+    val invocationId: String,
+    val runId: String,
+    val conversationId: String,
+    val toolName: String,
+    val summary: String,
+    val kind: VoiceDeviceActionKind,
+    val permissionId: String? = null,
+)
+
+interface VoiceDeviceActionGateway {
+    val pendingDeviceAction: StateFlow<VoiceDeviceActionPending?>
+    suspend fun approveDeviceAction(pending: VoiceDeviceActionPending): Boolean
+    suspend fun rejectDeviceAction(pending: VoiceDeviceActionPending): Boolean
+    suspend fun resolveDevicePermission(pending: VoiceDeviceActionPending, granted: Boolean): Boolean
+    suspend fun refreshDevicePermission(pending: VoiceDeviceActionPending): Boolean = false
+}
+
 data class VoiceCompanionState(
     val phase: VoiceCompanionPhase = VoiceCompanionPhase.DISABLED,
     val enabled: Boolean = false,
@@ -55,6 +79,7 @@ data class VoiceCompanionState(
     val sessionId: Long = 0L,
     val confirmationPrompt: String? = null,
     val pendingConfirmation: VoicePendingConfirmation? = null,
+    val pendingDeviceAction: VoiceDeviceActionPending? = null,
     val audioLevel: Float = 0f,
     val presenceMessage: String = "\u0648\u0636\u0639\u06cc\u062a \u0645\u0648\u062c\u0648\u062f\u06cc\u062a \u062f\u0633\u062a\u06cc\u0627\u0631 \u0628\u0631\u0627\u06cc \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0635\u062f\u0627 \u0645\u0646\u062a\u0638\u0631 \u0627\u0633\u062a."
 )
@@ -113,7 +138,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
     fun beginSession(): Long? {
         if (_state.value.phase !in setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR) || !_state.value.enabled) return null
         generationValue += 1
-        if (!transition(VoiceCompanionPhase.SESSION_STARTING) { it.copy(sessionId = generationValue, error = null, confirmationPrompt = null, pendingConfirmation = null) }) {
+        if (!transition(VoiceCompanionPhase.SESSION_STARTING) { it.copy(sessionId = generationValue, error = null, confirmationPrompt = null, pendingConfirmation = null, pendingDeviceAction = null) }) {
             return null
         }
         return generationValue
@@ -149,6 +174,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
                 assistantText = "",
                 confirmationPrompt = null,
                 pendingConfirmation = null,
+                pendingDeviceAction = null,
                 audioLevel = 0f,
                 error = if (clearError) null else _state.value.error,
             ),
@@ -169,6 +195,7 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
                 assistantText = "",
                 confirmationPrompt = null,
                 pendingConfirmation = null,
+                pendingDeviceAction = null,
                 audioLevel = 0f,
                 error = null,
             ),
@@ -202,20 +229,20 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
         private val LEGAL_TRANSITIONS = mapOf(
             VoiceCompanionPhase.DISABLED to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.CLOSED),
             VoiceCompanionPhase.ELIGIBILITY_CHECK to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.DISABLED),
-            VoiceCompanionPhase.ARMED to setOf(VoiceCompanionPhase.WAKE_CANDIDATE, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ARMED to setOf(VoiceCompanionPhase.WAKE_CANDIDATE, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.WAKE_CANDIDATE to setOf(VoiceCompanionPhase.SPEAKER_VERIFY, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKER_VERIFY to setOf(VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SESSION_STARTING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
-            VoiceCompanionPhase.STANDBY to setOf(VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.STANDBY to setOf(VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.LISTENING to setOf(VoiceCompanionPhase.TRANSCRIBING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.TRANSCRIBING to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.AGENT_PROCESSING to setOf(VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
-            VoiceCompanionPhase.WAITING_PERMISSION to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
-            VoiceCompanionPhase.WAITING_CONFIRMATION to setOf(VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.WAITING_PERMISSION to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.WAITING_CONFIRMATION to setOf(VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.EXECUTING to setOf(VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.RECOVERING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
-            VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
+            VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.ENDING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.DISABLED, VoiceCompanionPhase.CLOSED),
             VoiceCompanionPhase.CLOSED to emptySet(),
         )

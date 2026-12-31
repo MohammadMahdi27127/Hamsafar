@@ -219,10 +219,20 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     /** Authenticated polling receiver for backend-originated Android tools. */
     private val deviceActionExecutionStore: DeviceActionExecutionStore =
-        SharedPreferencesDeviceActionExecutionStore(appContext)
+        SharedPreferencesDeviceActionExecutionStore(appContext) {
+            sessionManager?.currentAccountOwnerKey ?: "signed-out"
+        }
+
+    private val androidPermissionGateway = AndroidPermissionGateway(appContext)
 
     val deviceActionReceiver: DeviceActionReceiver? = apiTransport?.let { transport ->
-        DeviceActionReceiver(transport, deviceIdentityStore, localToolRuntime, deviceActionExecutionStore)
+        DeviceActionReceiver(
+            transport = transport,
+            identityStore = deviceIdentityStore,
+            runtime = localToolRuntime,
+            executionStore = deviceActionExecutionStore,
+            permissionGateway = androidPermissionGateway,
+        )
     }
 
     // Local-first conversation history over the same production database.

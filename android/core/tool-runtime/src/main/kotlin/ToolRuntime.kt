@@ -20,6 +20,12 @@ import kotlinx.coroutines.withTimeout
  */
 interface ToolRuntime {
     suspend fun invoke(request: LocalToolRequest): LocalToolResult
+
+    /** Re-evaluate a request after a user decision without changing its payload. */
+    suspend fun invokeApproved(request: LocalToolRequest): LocalToolResult = invoke(request)
+
+    /** Returns the exact manifest permissions associated with a request. */
+    suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> = emptySet()
 }
 
 /**
@@ -45,6 +51,47 @@ class DefaultToolRuntime(
         .also { map ->
             require(map.size == executors.size) { "Duplicate local tool ids are not allowed." }
         }
+
+    override suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> {
+        val executor = executorsById[request.toolId] ?: return emptySet()
+        return executor.manifest.permissionIds.filterTo(linkedSetOf()) {
+            permissions.state(it) != PermissionState.Granted
+        }
+    }
+
+    override suspend fun invokeApproved(request: LocalToolRequest): LocalToolResult {
+        if (request.requestId.isBlank() || request.toolId.isBlank()) {
+            return failure("invalid_request", "Tool id and request id are required.")
+        }
+        val executor = executorsById[request.toolId]
+            ?: return failure("tool_not_registered", "The requested local tool is not registered.")
+        val manifest = executor.manifest
+        if (request.schemaVersion != manifest.schemaVersion) {
+            return failure("schema_mismatch", "The requested tool schema is not supported.")
+        }
+        for (permissionId in manifest.permissionIds) {
+            if (permissions.state(permissionId) != PermissionState.Granted) return LocalToolResult.PermissionRequired
+        }
+        // Some legacy local executors also expose a `confirmed` payload flag.
+        // The runtime remains the authority; it adds this internal marker only
+        // after the caller has supplied the bound approval.
+        val approvedRequest = request.copy(
+            payloadJson = runCatching {
+                org.json.JSONObject(request.payloadJson.ifBlank { "{}" })
+                    .put("confirmed", true)
+                    .toString()
+            }.getOrDefault(request.payloadJson),
+        )
+        return try {
+            withTimeout(manifest.timeoutMs) { executor.execute(approvedRequest) }
+        } catch (_: TimeoutCancellationException) {
+            failure("tool_timeout", "The local tool exceeded its time limit.", retryable = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failure("tool_execution_failed", "The local tool could not complete.", retryable = true)
+        }
+    }
 
     override suspend fun invoke(request: LocalToolRequest): LocalToolResult {
         if (request.requestId.isBlank() || request.toolId.isBlank()) {

@@ -35,6 +35,8 @@ class VoiceCompanionController(
     private val service: VoiceCompanionServiceController = AndroidVoiceCompanionServiceController(context.applicationContext),
     private val eligibility: VoiceCompanionEligibility = AndroidVoiceCompanionEligibility(context.applicationContext),
     private val machine: VoiceCompanionStateMachine = VoiceCompanionStateMachine(),
+    private val deviceActionGateway: VoiceDeviceActionGateway? = null,
+    private val requestDevicePermission: (String) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(VoiceCompanionPreferences.PREFERENCES_NAME, Context.MODE_PRIVATE)
@@ -47,6 +49,46 @@ class VoiceCompanionController(
     private var frameOpen = false
     private var lockReceiverRegistered = false
     private val frameStateJob: Job = scope.launch { machine.state.collect(service::updateFrameState) }
+    private val deviceActionStateJob: Job? = deviceActionGateway?.let { gateway ->
+        scope.launch {
+            gateway.pendingDeviceAction.collect { pending ->
+                val current = machine.state.value
+                if (current.phase == VoiceCompanionPhase.CLOSED) return@collect
+                if (pending == null) {
+                    if (current.pendingDeviceAction != null) {
+                        if (!machine.transition(VoiceCompanionPhase.STANDBY) {
+                                it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null)
+                            }) {
+                            machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
+                        }
+                    }
+                    return@collect
+                }
+                // The same invocation can legitimately move from an OS
+                // permission gate to a user confirmation gate. Ignore only
+                // an identical pending envelope, not an event whose kind has
+                // changed for the same invocation.
+                if (current.pendingDeviceAction?.invocationId == pending.invocationId &&
+                    current.pendingDeviceAction.kind == pending.kind &&
+                    current.pendingDeviceAction.permissionId == pending.permissionId
+                ) return@collect
+                val target = if (pending.kind == VoiceDeviceActionKind.CONFIRMATION) {
+                    VoiceCompanionPhase.WAITING_CONFIRMATION
+                } else VoiceCompanionPhase.WAITING_PERMISSION
+                if (!machine.transition(target) {
+                        it.copy(
+                            pendingDeviceAction = pending,
+                            confirmationPrompt = pending.summary,
+                            error = null,
+                        )
+                    }) {
+                    machine.update {
+                        it.copy(pendingDeviceAction = pending, confirmationPrompt = pending.summary, error = null)
+                    }
+                }
+            }
+        }
+    }
     val state: StateFlow<VoiceCompanionState> = machine.state
 
     init {
@@ -120,6 +162,7 @@ class VoiceCompanionController(
     fun destroy() {
         disable()
         frameStateJob.cancel()
+        deviceActionStateJob?.cancel()
         recognizer.release()
         speech.release()
         machine.terminate()
@@ -319,7 +362,85 @@ class VoiceCompanionController(
         }
     }
 
+    fun approvePendingDeviceAction() {
+        val gateway = deviceActionGateway ?: return
+        val pending = state.value.pendingDeviceAction ?: return
+        if (pending.kind == VoiceDeviceActionKind.PERMISSION) {
+            val permissionId = pending.permissionId
+            if (permissionId.isNullOrBlank()) {
+                machine.fail("The permission identifier for this request is unavailable.")
+            } else {
+                requestDevicePermission(permissionId)
+            }
+            return
+        }
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            val ok = gateway.approveDeviceAction(pending)
+            if (ok && gateway.pendingDeviceAction.value == null) {
+                machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
+            } else if (!ok) {
+                machine.fail("\u062a\u0623\u06cc\u06cc\u062f \u0639\u0645\u0644\u06cc\u0627\u062a \u062f\u0633\u062a\u06af\u0627\u0647 \u0627\u0646\u062c\u0627\u0645 \u0646\u0634\u062f.")
+            }
+        }
+    }
+
+    fun refreshPendingDevicePermission() {
+        val gateway = deviceActionGateway ?: return
+        val pending = state.value.pendingDeviceAction ?: return
+        if (pending.kind != VoiceDeviceActionKind.PERMISSION) return
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            val ok = gateway.refreshDevicePermission(pending)
+            if (ok && gateway.pendingDeviceAction.value == null) {
+                machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
+            }
+        }
+    }
+
+    fun onDevicePermissionResult(granted: Boolean) {
+        val gateway = deviceActionGateway ?: return
+        val pending = state.value.pendingDeviceAction ?: return
+        if (pending.kind != VoiceDeviceActionKind.PERMISSION) return
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            val ok = gateway.resolveDevicePermission(pending, granted)
+            if (ok && gateway.pendingDeviceAction.value == null) {
+                machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
+            } else if (!ok) {
+                machine.fail(
+                    if (granted) "\u0645\u062c\u0648\u0632 \u062f\u0627\u062f\u0647 \u0634\u062f\u060c \u0627\u0645\u0627 \u0627\u0628\u0632\u0627\u0631 \u0647\u0646\u0648\u0632 \u0622\u0645\u0627\u062f\u0647\u0654 \u0627\u062f\u0627\u0645\u0647 \u0646\u06cc\u0633\u062a."
+                    else "\u0645\u062c\u0648\u0632 \u0644\u0627\u0632\u0645 \u0631\u062f \u0634\u062f\u061b \u0639\u0645\u0644\u06cc\u0627\u062a \u0627\u062c\u0631\u0627 \u0646\u0634\u062f."
+                )
+            }
+        }
+    }
+
+    fun rejectPendingDeviceAction() {
+        val gateway = deviceActionGateway ?: return
+        val pending = state.value.pendingDeviceAction ?: return
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            val ok = gateway.rejectDeviceAction(pending)
+            if (ok && gateway.pendingDeviceAction.value == null) {
+                machine.update {
+                    it.copy(
+                        pendingDeviceAction = null,
+                        confirmationPrompt = null,
+                        error = "\u062f\u0631\u062e\u0648\u0627\u0633\u062a \u062f\u0633\u062a\u06af\u0627\u0647 \u0631\u062f \u0634\u062f\u061b \u0647\u06cc\u0686 \u0639\u0645\u0644\u06cc\u0627\u062a\u06cc \u0627\u062c\u0631\u0627 \u0646\u0634\u062f.",
+                    )
+                }
+            } else if (!ok) {
+                machine.fail("\u0631\u062f \u06a9\u0631\u062f\u0646 \u062f\u0631\u062e\u0648\u0627\u0633\u062a \u062f\u0633\u062a\u06af\u0627\u0647 \u0627\u0646\u062c\u0627\u0645 \u0646\u0634\u062f.")
+            }
+        }
+    }
+
     fun confirmPendingAction() {
+        if (state.value.pendingDeviceAction != null) {
+            approvePendingDeviceAction()
+            return
+        }
         val current = state.value
         val pending = current.pendingConfirmation
         if (current.phase != VoiceCompanionPhase.WAITING_CONFIRMATION ||
@@ -363,6 +484,10 @@ class VoiceCompanionController(
     }
 
     fun rejectPendingAction() {
+        if (state.value.pendingDeviceAction != null) {
+            rejectPendingDeviceAction()
+            return
+        }
         val current = state.value
         val pending = current.pendingConfirmation
         if (current.phase != VoiceCompanionPhase.WAITING_CONFIRMATION || pending?.isBound != true) return

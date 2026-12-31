@@ -28,6 +28,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:tool-api"))
     implementation(project(":core:network"))
+    implementation(project(":core:permissions"))
     implementation(project(":core:designsystem"))
     // Room-backed local store (entities/DAO/migration in :core:database)
     // and WorkManager jobs (Phase 7 completion).

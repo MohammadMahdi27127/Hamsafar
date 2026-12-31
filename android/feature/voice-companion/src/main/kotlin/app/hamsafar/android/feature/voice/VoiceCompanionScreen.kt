@@ -30,13 +30,20 @@ fun VoiceCompanionScreen(controller: VoiceCompanionController, onRequestMicropho
         state.error?.let { Text(it, fontSize = 13.sp) }
         if (state.transcript.isNotBlank()) Text("شما: ${state.transcript}", fontSize = 15.sp)
         if (state.assistantText.isNotBlank()) Text("هم‌سفر: ${state.assistantText}", fontSize = 15.sp)
-        if (state.phase == VoiceCompanionPhase.WAITING_CONFIRMATION && state.confirmationPrompt != null) Card(Modifier.fillMaxWidth()) {
+        if ((state.phase == VoiceCompanionPhase.WAITING_CONFIRMATION || state.pendingDeviceAction != null) && state.confirmationPrompt != null) Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("این عملیات به تأیید صریح شما نیاز دارد", fontWeight = FontWeight.SemiBold)
+                val permissionPending = state.pendingDeviceAction?.kind == VoiceDeviceActionKind.PERMISSION
+                Text(
+                    if (permissionPending) "\u0645\u062c\u0648\u0632 \u0627\u0646\u062f\u0631\u0648\u06cc\u062f \u0644\u0627\u0632\u0645 \u0627\u0633\u062a"
+                    else "\u062a\u0623\u06cc\u06cc\u062f \u0634\u0645\u0627 \u0644\u0627\u0632\u0645 \u0627\u0633\u062a",
+                    fontWeight = FontWeight.SemiBold,
+                )
                 Text(state.confirmationPrompt!!, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = controller::confirmPendingAction) { Text("تأیید") }
-                    OutlinedButton(onClick = controller::rejectPendingAction) { Text("رد") }
+                    Button(onClick = controller::confirmPendingAction) {
+                        Text(if (permissionPending) "\u0627\u0639\u0637\u0627\u06cc \u0645\u062c\u0648\u0632" else "\u062a\u0623\u06cc\u06cc\u062f")
+                    }
+                    OutlinedButton(onClick = controller::rejectPendingAction) { Text("\u0631\u062f") }
                 }
             }
         }

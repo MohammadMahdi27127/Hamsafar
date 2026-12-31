@@ -5,12 +5,17 @@ import app.hamsafar.android.core.network.ApiRequest
 import app.hamsafar.android.core.network.ApiResponse
 import app.hamsafar.android.core.network.DeviceAction
 import app.hamsafar.android.core.network.HamsafarApiTransport
+import app.hamsafar.android.core.permissions.PermissionGateway
+import app.hamsafar.android.core.permissions.PermissionState
+import app.hamsafar.android.feature.voice.VoiceDeviceActionKind
 import app.hamsafar.android.core.security.DeviceIdentityStore
 import app.hamsafar.android.core.toolapi.LocalToolRequest
 import app.hamsafar.android.core.toolapi.LocalToolResult
 import app.hamsafar.android.core.toolruntime.ToolRuntime
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
@@ -42,7 +47,7 @@ class DeviceActionReceiverTest {
     fun interruptedExecutionIsNotExecutedAgain() = runBlocking {
         val transport = RecordingTransport()
         val runtime = RecordingRuntime(LocalToolResult.Success("{\"unexpected\":true}"))
-        val store = InMemoryExecutionStore().also { it.markStarted("invocation-1") }
+        val store = InMemoryExecutionStore().also { it.markStarted(action()) }
         val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
 
         val result = receiver.receive(action())
@@ -54,6 +59,155 @@ class DeviceActionReceiverTest {
             listOf("/api/v1/agent/devices/device-1/results", "/api/v1/agent/devices/device-1/actions/invocation-1/ack"),
             transport.requests.map { it.path },
         )
+    }
+
+    @Test
+    fun confirmationRequiredIsPersistedAsPendingAndApprovalResumesSameInvocation() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(
+            result = LocalToolResult.ConfirmationRequired,
+            approvedResult = LocalToolResult.Success("{\"approved\":true}"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        val pending = receiver.receive(action())
+
+        assertFalse(pending.submitted)
+        assertTrue(pending.pending)
+        assertEquals(DeviceActionExecutionState.WAITING_CONFIRMATION, store.load("invocation-1")?.state)
+        assertEquals(VoiceDeviceActionKind.CONFIRMATION, receiver.pendingDeviceAction.value?.kind)
+        assertTrue(transport.requests.isEmpty())
+
+        val approved = receiver.approveDeviceAction(receiver.pendingDeviceAction.value!!)
+
+        assertTrue(approved)
+        assertEquals(1, runtime.calls)
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(store.cleared.contains("invocation-1"))
+        assertEquals(
+            listOf("/api/v1/agent/devices/device-1/results", "/api/v1/agent/devices/device-1/actions/invocation-1/ack"),
+            transport.requests.map { it.path },
+        )
+    }
+
+    @Test
+    fun confirmationRejectionSubmitsTruthfulFailureWithoutExecutingTool() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(result = LocalToolResult.ConfirmationRequired)
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        receiver.receive(action())
+        val rejected = receiver.rejectDeviceAction(receiver.pendingDeviceAction.value!!)
+
+        assertTrue(rejected)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.first().bodyJson?.contains("USER_REJECTED") == true)
+        assertEquals(null, receiver.pendingDeviceAction.value)
+    }
+
+    @Test
+    fun permissionRequiredIsPendingAndDenialSubmitsPermissionFailure() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(
+            result = LocalToolResult.PermissionRequired,
+            permissionIds = setOf("android.permission.READ_CONTACTS"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(
+            transport = transport,
+            identityStore = Identity(),
+            runtime = runtime,
+            executionStore = store,
+            permissionGateway = FakePermissionGateway(PermissionState.Denied),
+        )
+
+        receiver.receive(action())
+        val pending = receiver.pendingDeviceAction.value
+        assertNotNull(pending)
+        assertEquals(VoiceDeviceActionKind.PERMISSION, pending?.kind)
+        assertEquals("android.permission.READ_CONTACTS", pending?.permissionId)
+        assertEquals(DeviceActionExecutionState.WAITING_PERMISSION, store.load("invocation-1")?.state)
+
+        val denied = receiver.resolveDevicePermission(pending!!, granted = false)
+
+        assertTrue(denied)
+        assertEquals(0, runtime.approvedCalls)
+        assertTrue(transport.requests.first().bodyJson?.contains("PERMISSION_DENIED") == true)
+    }
+
+    @Test
+    fun permissionGrantCanAdvanceSameInvocationToConfirmationWithoutFailure() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(
+            result = LocalToolResult.PermissionRequired,
+            followUpResult = LocalToolResult.ConfirmationRequired,
+            permissionIds = setOf("android.permission.READ_CONTACTS"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(
+            transport = transport,
+            identityStore = Identity(),
+            runtime = runtime,
+            executionStore = store,
+            permissionGateway = FakePermissionGateway(PermissionState.Granted),
+        )
+
+        val initial = receiver.receive(action())
+        assertTrue(initial.pending)
+        val permissionPending = receiver.pendingDeviceAction.value!!
+        assertEquals(VoiceDeviceActionKind.PERMISSION, permissionPending.kind)
+
+        assertTrue(receiver.resolveDevicePermission(permissionPending, granted = true))
+
+        val next = receiver.pendingDeviceAction.value
+        assertNotNull(next)
+        assertEquals(VoiceDeviceActionKind.CONFIRMATION, next?.kind)
+        assertEquals(DeviceActionExecutionState.WAITING_CONFIRMATION, store.load("invocation-1")?.state)
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun pendingActionIsRestoredAfterReceiverRecreation() = runBlocking {
+        val transport = RecordingTransport()
+        val store = InMemoryExecutionStore()
+        val first = DeviceActionReceiver(
+            transport, Identity(),
+            RecordingRuntime(LocalToolResult.ConfirmationRequired), store,
+        )
+        first.receive(action())
+
+        val recreated = DeviceActionReceiver(
+            transport, Identity(),
+            RecordingRuntime(), store,
+        )
+        recreated.poll()
+
+        assertEquals("invocation-1", recreated.pendingDeviceAction.value?.invocationId)
+        assertEquals(VoiceDeviceActionKind.CONFIRMATION, recreated.pendingDeviceAction.value?.kind)
+    }
+
+    @Test
+    fun redeliveryWithFreshClaimDoesNotExecuteInitialToolTwice() = runBlocking {
+        val transport = RecordingTransport()
+        val runtime = RecordingRuntime(
+            result = LocalToolResult.ConfirmationRequired,
+            approvedResult = LocalToolResult.Success("{\"ok\":true}"),
+        )
+        val store = InMemoryExecutionStore()
+        val receiver = DeviceActionReceiver(transport, Identity(), runtime, store)
+
+        receiver.receive(action(claimId = "claim-1"))
+        val redelivered = receiver.receive(action(claimId = "claim-2"))
+
+        assertTrue(redelivered.pending)
+        assertEquals(1, runtime.calls)
+        assertEquals("claim-2", store.load("invocation-1")?.action?.claimId)
+
+        assertTrue(receiver.approveDeviceAction(receiver.pendingDeviceAction.value!!))
+        assertEquals(1, runtime.approvedCalls)
+        assertTrue(transport.requests.first { it.path.endsWith("/results") }.bodyJson?.contains("claim-2") == true)
     }
 
     @Test
@@ -78,7 +232,7 @@ class DeviceActionReceiverTest {
         assertTrue(store.cleared.contains("invocation-1"))
     }
 
-    private fun action(): DeviceAction = DeviceAction(
+    private fun action(claimId: String = "claim-1"): DeviceAction = DeviceAction(
         invocationId = "invocation-1",
         runId = "run-1",
         conversationId = "conversation-1",
@@ -89,7 +243,7 @@ class DeviceActionReceiverTest {
         inputHash = sha256("{\"text\":\"hello\"}"),
         inputPayloadJson = "{\"text\":\"hello\"}",
         riskLevel = "read_only",
-        claimId = "claim-1",
+        claimId = claimId,
         claimExpiresAt = Instant.now().plusSeconds(60).toString(),
         expiresAt = Instant.now().plusSeconds(600).toString(),
     )
@@ -102,12 +256,26 @@ class DeviceActionReceiverTest {
 
     private class RecordingRuntime(
         private val result: LocalToolResult = LocalToolResult.Success("{}"),
+        private val approvedResult: LocalToolResult? = null,
+        private val followUpResult: LocalToolResult? = null,
+        private val permissionIds: Set<String> = emptySet(),
     ) : ToolRuntime {
         var calls = 0
+        var approvedCalls = 0
         override suspend fun invoke(request: LocalToolRequest): LocalToolResult {
             calls++
-            return result
+            return if (calls > 1) followUpResult ?: result else result
         }
+        override suspend fun invokeApproved(request: LocalToolRequest): LocalToolResult {
+            approvedCalls++
+            return approvedResult ?: result
+        }
+        override suspend fun requiredPermissionIds(request: LocalToolRequest): Set<String> = permissionIds
+    }
+
+    private class FakePermissionGateway(private val current: PermissionState) : PermissionGateway {
+        override suspend fun state(permissionId: String): PermissionState = current
+        override suspend fun requestPermission(permissionId: String): PermissionState = current
     }
 
     private class RecordingTransport : HamsafarApiTransport {
@@ -123,11 +291,26 @@ class DeviceActionReceiverTest {
         val cleared = mutableListOf<String>()
 
         override fun load(invocationId: String) = values[invocationId]
-        override fun markStarted(invocationId: String) {
-            values[invocationId] = StoredDeviceExecution(null)
+        override fun markStarted(action: DeviceAction) {
+            values[action.invocationId] = StoredDeviceExecution(null, action = action)
         }
+        override fun savePending(action: DeviceAction, state: DeviceActionExecutionState, permissionId: String?) {
+            values[action.invocationId] = StoredDeviceExecution(
+                result = null,
+                state = state,
+                action = action,
+                permissionId = permissionId,
+            )
+        }
+
         override fun saveResult(invocationId: String, result: StoredDeviceResult) {
-            values[invocationId] = StoredDeviceExecution(result)
+            val previous = values[invocationId]
+            values[invocationId] = StoredDeviceExecution(
+                result = result,
+                state = DeviceActionExecutionState.RESULT_STORED,
+                action = previous?.action,
+                permissionId = previous?.permissionId,
+            )
         }
         override fun clear(invocationId: String) {
             values.remove(invocationId)
@@ -136,6 +319,13 @@ class DeviceActionReceiverTest {
         override fun pending() = values.mapNotNull { (id, execution) ->
             execution.result?.let { id to it }
         }.toMap()
+        override fun pendingActions() = values.values.mapNotNull { execution ->
+            if (execution.state == DeviceActionExecutionState.WAITING_CONFIRMATION ||
+                execution.state == DeviceActionExecutionState.WAITING_PERMISSION
+            ) {
+                execution.action?.let { PendingStoredDeviceAction(it, execution.state, execution.permissionId) }
+            } else null
+        }
     }
 
     private companion object {

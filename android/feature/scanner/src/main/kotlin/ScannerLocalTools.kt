@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import app.hamsafar.android.core.common.AppError
+import app.hamsafar.android.core.permissions.AndroidToolPermissionIds
 import app.hamsafar.android.core.toolapi.LocalToolExecutor
 import app.hamsafar.android.core.toolapi.LocalToolManifest
 import app.hamsafar.android.core.toolapi.LocalToolRequest
@@ -34,12 +35,17 @@ class ScannerLocalTools(
     private val collectors: ScannerCollectors,
     private val clockIso: () -> String,
 ) {
-    private fun manifest(toolId: String, title: String) = LocalToolManifest(
+    private fun manifest(
+        toolId: String,
+        title: String,
+        permissionIds: Set<String> = emptySet(),
+    ) = LocalToolManifest(
         toolId = toolId,
         schemaVersion = 1,
         titleKey = title,
         descriptionKey = title,
         requiresConfirmation = false,
+        permissionIds = permissionIds,
     )
 
     private fun envelope(
@@ -216,7 +222,7 @@ class ScannerLocalTools(
             }
         },
         object : LocalToolExecutor {
-            override val manifest = manifest("scanner.get_usage_stats", "Usage stats")
+            override val manifest = manifest("scanner.get_usage_stats", "Usage stats", setOf(AndroidToolPermissionIds.USAGE_ACCESS))
             override suspend fun execute(request: LocalToolRequest): LocalToolResult {
                 val windowHours = payload(request).optInt("window_hours", 24).coerceIn(1, 720)
                 val (snapshot, coverage) = collectors.usage.collect(windowHours)
@@ -251,7 +257,7 @@ class ScannerLocalTools(
             }
         },
         object : LocalToolExecutor {
-            override val manifest = manifest("scanner.find_large_files", "Find large files")
+            override val manifest = manifest("scanner.find_large_files", "Find large files", setOf(AndroidToolPermissionIds.MEDIA_READ))
             override suspend fun execute(request: LocalToolRequest): LocalToolResult {
                 val body = payload(request)
                 val minSize = body.optLong("min_size_bytes", 1_000_000_000L).coerceAtLeast(0)
@@ -277,7 +283,7 @@ class ScannerLocalTools(
             }
         },
         object : LocalToolExecutor {
-            override val manifest = manifest("scanner.find_old_files", "Find old files")
+            override val manifest = manifest("scanner.find_old_files", "Find old files", setOf(AndroidToolPermissionIds.MEDIA_READ))
             override suspend fun execute(request: LocalToolRequest): LocalToolResult {
                 val body = payload(request)
                 val days = body.optInt("older_than_days", 365).coerceAtLeast(0)

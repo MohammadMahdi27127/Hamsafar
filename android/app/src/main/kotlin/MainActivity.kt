@@ -564,6 +564,8 @@ private fun HamsafarAppHost(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val context = LocalContext.current
     val voiceScope = rememberCoroutineScope()
+    var requestDevicePermissionLauncher by remember { mutableStateOf<androidx.activity.result.ActivityResultLauncher<String>?>(null) }
+    var requestDevicePermissionsLauncher by remember { mutableStateOf<androidx.activity.result.ActivityResultLauncher<Array<String>>?>(null) }
     val voiceController = remember(container) {
         VoiceCompanionController(
             context = context.applicationContext,
@@ -571,11 +573,36 @@ private fun HamsafarAppHost(
             gateway = container.voiceConversationGateway,
             recognizer = AndroidVoiceSpeechRecognizer(context.applicationContext),
             speech = AndroidVoiceSpeechSynthesizer(context.applicationContext),
+            deviceActionGateway = container.deviceActionReceiver,
+            requestDevicePermission = { permission ->
+                if (permission == app.hamsafar.android.core.permissions.AndroidPermissionGateway.PERMISSION_USAGE_ACCESS) {
+                    context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                } else if (permission == app.hamsafar.android.core.permissions.AndroidToolPermissionIds.MEDIA_READ) {
+                    requestDevicePermissionsLauncher?.launch(
+                        if (android.os.Build.VERSION.SDK_INT >= 33) {
+                            arrayOf(
+                                android.Manifest.permission.READ_MEDIA_IMAGES,
+                                android.Manifest.permission.READ_MEDIA_VIDEO,
+                                android.Manifest.permission.READ_MEDIA_AUDIO,
+                            )
+                        } else {
+                            arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                        },
+                    )
+                } else {
+                    requestDevicePermissionLauncher?.launch(permission)
+                }
+            },
         )
     }
     val lifecycleOwner = context as? LifecycleOwner
     DisposableEffect(voiceController, lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) voiceController.recheckEligibility() }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                voiceController.recheckEligibility()
+                voiceController.refreshPendingDevicePermission()
+            }
+        }
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose {
             lifecycleOwner?.lifecycle?.removeObserver(observer)
@@ -584,6 +611,16 @@ private fun HamsafarAppHost(
     }
     val requestMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { voiceController.recheckEligibility() }
     val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { voiceController.recheckEligibility() }
+    val devicePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        voiceController.onDevicePermissionResult(granted)
+    }
+    val devicePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result ->
+        voiceController.onDevicePermissionResult(result.values.any { it })
+    }
+    LaunchedEffect(devicePermissionLauncher) { requestDevicePermissionLauncher = devicePermissionLauncher }
+    LaunchedEffect(devicePermissionsLauncher) { requestDevicePermissionsLauncher = devicePermissionsLauncher }
 
     // Cold-start & warm-start Google OAuth return handling: navigate straight
     // to Connected Accounts and verify the actual state against the backend.

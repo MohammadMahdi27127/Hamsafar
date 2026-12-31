@@ -21,3 +21,10 @@ sealed interface PermissionState {
     /** Device/Android version cannot provide this capability — report as unknown, not success. */
     data object Unsupported : PermissionState
 }
+
+
+/** Stable capability ids used by local tool manifests. */
+object AndroidToolPermissionIds {
+    const val USAGE_ACCESS = "android.permission.PACKAGE_USAGE_STATS"
+    const val MEDIA_READ = "hamsafar.permission.MEDIA_READ"
+}

@@ -19,6 +19,7 @@ data class VoiceFramePresentation(
     val canSpeak: Boolean,
     val canCancel: Boolean,
     val canConfirm: Boolean,
+    val canRequestPermission: Boolean,
 ) {
     companion object {
         fun from(state: VoiceCompanionState): VoiceFramePresentation {
@@ -39,8 +40,11 @@ data class VoiceFramePresentation(
             }
             // Confirmation controls appear only for an actual pending confirmation
             // bound to the session; never for a bare phase.
-            val canConfirm = status == VoiceFrameStatus.WAITING_CONFIRMATION &&
-                state.confirmationPrompt != null && state.pendingConfirmation?.isBound == true
+            val canConfirm = (status == VoiceFrameStatus.WAITING_CONFIRMATION &&
+                state.confirmationPrompt != null && state.pendingConfirmation?.isBound == true) ||
+                (state.pendingDeviceAction?.kind == VoiceDeviceActionKind.CONFIRMATION &&
+                    state.pendingDeviceAction.summary.isNotBlank())
+            val canRequestPermission = state.pendingDeviceAction?.kind == VoiceDeviceActionKind.PERMISSION
             val canSpeak = status == VoiceFrameStatus.IDLE || status == VoiceFrameStatus.ERROR
             val canCancel = status != VoiceFrameStatus.IDLE
             return VoiceFramePresentation(
@@ -48,12 +52,14 @@ data class VoiceFramePresentation(
                 transcript = state.transcript,
                 response = state.assistantText,
                 detail = state.confirmationPrompt
+                    ?: state.pendingDeviceAction?.summary
                     ?: state.error
                     ?: if (status == VoiceFrameStatus.IDLE) state.presenceMessage else "",
                 audioLevel = if (status == VoiceFrameStatus.LISTENING) state.audioLevel.coerceIn(0f, 1f) else 0f,
                 canSpeak = canSpeak,
                 canCancel = canCancel,
                 canConfirm = canConfirm,
+                canRequestPermission = canRequestPermission,
             )
         }
     }

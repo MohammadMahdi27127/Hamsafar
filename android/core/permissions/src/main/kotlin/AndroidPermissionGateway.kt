@@ -19,7 +19,7 @@ class AndroidPermissionGateway(context: Context) : PermissionGateway {
         val normalized = permissionId.trim()
         if (normalized.isBlank()) return PermissionState.Unsupported
 
-        if (normalized == PERMISSION_USAGE_ACCESS || normalized == android.Manifest.permission.PACKAGE_USAGE_STATS) {
+        if (normalized == AndroidToolPermissionIds.USAGE_ACCESS || normalized == android.Manifest.permission.PACKAGE_USAGE_STATS) {
             val appOps = appContext.getSystemService(AppOpsManager::class.java)
                 ?: return PermissionState.Unsupported
             val mode = if (Build.VERSION.SDK_INT >= 29) {
@@ -39,6 +39,23 @@ class AndroidPermissionGateway(context: Context) : PermissionGateway {
             return if (mode == AppOpsManager.MODE_ALLOWED) PermissionState.Granted else PermissionState.Denied
         }
 
+        if (normalized == AndroidToolPermissionIds.MEDIA_READ) {
+            val candidates = if (Build.VERSION.SDK_INT >= 33) {
+                listOf(
+                    android.Manifest.permission.READ_MEDIA_IMAGES,
+                    android.Manifest.permission.READ_MEDIA_VIDEO,
+                    android.Manifest.permission.READ_MEDIA_AUDIO,
+                )
+            } else {
+                listOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            return when {
+                candidates.any { ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED } -> PermissionState.Granted
+                candidates.all { ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_DENIED } -> PermissionState.Denied
+                else -> PermissionState.Unsupported
+            }
+        }
+
         return when (ContextCompat.checkSelfPermission(appContext, normalized)) {
             PackageManager.PERMISSION_GRANTED -> PermissionState.Granted
             PackageManager.PERMISSION_DENIED -> PermissionState.Denied
@@ -50,6 +67,6 @@ class AndroidPermissionGateway(context: Context) : PermissionGateway {
     override suspend fun requestPermission(permissionId: String): PermissionState = state(permissionId)
 
     companion object {
-        const val PERMISSION_USAGE_ACCESS = "android.permission.PACKAGE_USAGE_STATS"
+        const val PERMISSION_USAGE_ACCESS = AndroidToolPermissionIds.USAGE_ACCESS
     }
 }
