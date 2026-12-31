@@ -333,9 +333,11 @@ class BackendChatCompletionProvider(
      *
      * - [deviceId]: the server-registered device id of this device.
      * - [invocationId]: from the backend confirmation or device-action payload.
-     * - [status]: `"success"` or `"error"`.
+     * - [claimId]: the exact delivery claim returned by the action poll.
+     * - [status]: backend wire status, `"succeeded"` or `"failed"`. Legacy
+     *   aliases are normalized and never sent to the backend.
      * - [output]: tool-result payload (optional).
-     * - [errorCode] / [errorMessage]: only when [status] is `"error"`.
+     * - [errorCode] / [errorMessage]: only when [status] is `"failed"`.
      */
     suspend fun submitDeviceResult(
         deviceId: String,
@@ -344,10 +346,17 @@ class BackendChatCompletionProvider(
         output: Map<String, Any>? = null,
         errorCode: String? = null,
         errorMessage: String? = null,
+        claimId: String? = null,
     ): Boolean {
+        val wireStatus = when (status.trim().lowercase()) {
+            "success", "succeeded" -> "succeeded"
+            "error", "failed" -> "failed"
+            else -> return false
+        }
         val body = JSONObject()
             .put("invocation_id", invocationId)
-            .put("status", status)
+            .put("status", wireStatus)
+        claimId?.takeIf { it.isNotBlank() }?.let { body.put("claim_id", it) }
         if (output != null) {
             val outputJson = JSONObject()
             output.forEach { (k, v) -> outputJson.put(k, v) }

@@ -26,6 +26,9 @@ import kotlinx.coroutines.sync.withLock
 class ChatRepositoryVoiceGateway(
     private val repository: ChatRepository,
     private val conversationStore: VoiceConversationStore? = null,
+    /** Current authenticated owner. A change invalidates in-memory voice state
+     * before a new request can reuse the previous account's conversation. */
+    private val ownerKeyProvider: () -> String? = { null },
     private val recoveryPollIntervalMs: Long = 250L,
     private val maxRecoveryPolls: Int = 40,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
@@ -33,6 +36,8 @@ class ChatRepositoryVoiceGateway(
 
     /** Prevent duplicate recovery requests from repeated lifecycle callbacks. */
     private val recoveryMutex = Mutex()
+    private val accountScopeLock = Any()
+    private var scopedOwnerKey: String? = ownerKeyProvider()
 
     private var pending: PendingConfirmation? = null
     /** Backend conversation identity retained across spoken turns and process death. */
@@ -43,6 +48,8 @@ class ChatRepositoryVoiceGateway(
     private var deviceActionConversationId: String? = null
 
     override fun streamResponse(transcript: String): Flow<VoiceConversationEvent> = flow {
+        ensureAccountScope()
+        val ownerAtStart = ownerKeyProvider()
         pending = null
         resolvedPending = null
         deviceActionConversationId = null
@@ -50,6 +57,10 @@ class ChatRepositoryVoiceGateway(
 
         val messages = listOf(ChatProviderMessage(ChatRole.USER, transcript))
         repository.streamConversation(messages, conversationId = conversationId).collect { event ->
+            // A session/account switch invalidates callbacks from the old
+            // request. Do not let an old run repopulate the new account's
+            // conversation identity or UI event stream.
+            if (ownerKeyProvider() != ownerAtStart) return@collect
             when (event) {
                 is ChatRepository.Event.Delta -> emit(VoiceConversationEvent.Delta(event.text))
                 ChatRepository.Event.Done -> emit(VoiceConversationEvent.Completed)
@@ -100,10 +111,13 @@ class ChatRepositoryVoiceGateway(
         }
         // ChatRepository updates this only after the provider has observed the
         // server's accepted conversation id. Never invent a local id.
-        repository.lastConversationId?.let { rememberConversation(it) }
+        if (ownerKeyProvider() == ownerAtStart) {
+            repository.lastConversationId?.let { rememberConversation(it) }
+        }
     }
 
     override fun startNewConversation() {
+        ensureAccountScope()
         conversationId = null
         pending = null
         resolvedPending = null
@@ -111,10 +125,13 @@ class ChatRepositoryVoiceGateway(
         conversationStore?.clear()
     }
 
-    override suspend fun cancelActiveTurn(): Boolean =
-        repository.cancelActiveRun(conversationId ?: conversationStore?.load())
+    override suspend fun cancelActiveTurn(): Boolean {
+        ensureAccountScope()
+        return repository.cancelActiveRun(conversationId ?: conversationStore?.load())
+    }
 
     override suspend fun recoverActiveRun(): VoiceRecoveryResult = recoveryMutex.withLock {
+        ensureAccountScope()
         val id = conversationId
             ?: conversationStore?.load()
             ?: repository.outstandingRunConversationIds().firstOrNull()
@@ -124,6 +141,7 @@ class ChatRepositoryVoiceGateway(
     }
 
     override suspend fun resolveConfirmation(approve: Boolean): Boolean {
+        ensureAccountScope()
         // A pending confirmation is single-use in this adapter. Once the
         // Central Agent accepts the decision, a repeated tap cannot replay it.
         val confirmation = pending ?: return false
@@ -137,6 +155,7 @@ class ChatRepositoryVoiceGateway(
     }
 
     override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome = recoveryMutex.withLock {
+        ensureAccountScope()
         val confirmation = resolvedPending
             ?: return@withLock VoiceDecisionOutcome.Failure("The confirmation continuation is no longer available.")
         when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false)) {
@@ -161,6 +180,7 @@ class ChatRepositoryVoiceGateway(
     }
 
     override suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome = recoveryMutex.withLock {
+        ensureAccountScope()
         val id = deviceActionConversationId ?: conversationId
             ?: return@withLock VoiceDecisionOutcome.Failure("The device operation conversation id is unavailable.")
         when (val outcome = reconcile(id, stopOnDeviceAction = false)) {
@@ -220,6 +240,24 @@ class ChatRepositoryVoiceGateway(
         // The run remains durable in AgentRunStore. Exhausting this local
         // polling budget is therefore recoverable, not a terminal failure.
         return VoiceRecoveryResult.InProgress
+    }
+
+    /**
+     * The gateway is process-lifetime state in the app container. Fence its
+     * transient fields when authentication changes so a loaded conversation
+     * cannot cross an account boundary before the durable namespace listener
+     * runs.
+     */
+    private fun ensureAccountScope() {
+        val owner = ownerKeyProvider()
+        synchronized(accountScopeLock) {
+            if (owner == scopedOwnerKey) return
+            scopedOwnerKey = owner
+            conversationId = null
+            pending = null
+            resolvedPending = null
+            deviceActionConversationId = null
+        }
     }
 
     private fun rememberConversation(id: String?) {

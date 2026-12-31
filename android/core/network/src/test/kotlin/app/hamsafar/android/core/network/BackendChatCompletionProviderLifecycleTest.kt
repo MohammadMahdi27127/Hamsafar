@@ -383,6 +383,26 @@ class BackendChatCompletionProviderLifecycleTest {
     }
 
     @Test
+    fun `device result helper sends canonical status claim and rejects unknown status`() = runBlocking {
+        val transport = LifecycleFakeTransport { AppResult.Success(ApiResponse(200, "{}")) }
+        val provider = BackendChatCompletionProvider(transport)
+
+        assertTrue(provider.submitDeviceResult(
+            deviceId = "device-1",
+            invocationId = "invocation-1",
+            status = "success",
+            claimId = "claim-1",
+            output = mapOf("ok" to true),
+        ))
+        val request = transport.requests.single()
+        assertTrue(request.bodyJson?.contains("\"status\":\"succeeded\"") == true)
+        assertTrue(request.bodyJson?.contains("\"claim_id\":\"claim-1\"") == true)
+
+        assertTrue(!provider.submitDeviceResult("device-1", "invocation-2", "unknown"))
+        assertEquals(1, transport.requests.size)
+    }
+
+    @Test
     fun `confirmInvocation returns false on transport failure`() = runBlocking {
         val transport = LifecycleFakeTransport {
             AppResult.Success(ApiResponse(500, """{"error":"server error"}"""))

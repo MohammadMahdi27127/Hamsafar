@@ -115,6 +115,31 @@ class ChatRepositoryVoiceGatewayTest {
         assertEquals("conversation-a", thirdProvider.requests.single().conversationId)
     }
 
+    @Test fun accountSwitchInvalidatesLoadedConversationOnSameGateway() = runBlocking {
+        var owner: String? = "account-a"
+        val store = InMemoryAccountScopedVoiceConversationStore { owner }
+        val provider = RecordingProvider(
+            events = flowOf(
+                ChatStreamEvent.WaitingForUser(
+                    status = "awaiting_device",
+                    invocationId = "inv-a",
+                    runId = "run-a",
+                    conversationId = "conversation-a",
+                ),
+            ),
+        )
+        val gateway = ChatRepositoryVoiceGateway(
+            ChatRepository(provider),
+            conversationStore = store,
+            ownerKeyProvider = { owner },
+        )
+        gateway.streamResponse("account A").toList()
+        owner = "account-b"
+        gateway.streamResponse("account B").toList()
+
+        assertEquals(null, provider.requests[1].conversationId)
+    }
+
     @Test fun explicitNewConversationClearsDurableIdentity() = runBlocking {
         val store = InMemoryVoiceConversationStore()
         val provider = RecordingProvider(

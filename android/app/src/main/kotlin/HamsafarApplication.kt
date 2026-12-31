@@ -80,6 +80,7 @@ class HamsafarApplication : Application(), Configuration.Provider {
             if (!shouldPollDeviceActions()) return
             devicePollJob = applicationScope.launch {
                 val ownerAtStart = sessionManager?.currentAccountOwnerKey
+                var consecutiveFailures = 0
                 while (isActive && shouldPollDeviceActions()) {
                     val receiver = container.deviceActionReceiver
                     val session = sessionManager
@@ -95,16 +96,56 @@ class HamsafarApplication : Application(), Configuration.Provider {
                             if (!isActive || !shouldPollDeviceActions() ||
                                 session.currentAccountOwnerKey != ownerAtStart
                             ) return@withLock
-                            runCatching {
+                            try {
                                 when (val polled = receiver.poll()) {
-                                    is app.hamsafar.android.core.common.AppResult.Success ->
-                                        polled.value.actions.forEach { action -> receiver.receive(action) }
-                                    is app.hamsafar.android.core.common.AppResult.Failure -> Unit
+                                    is app.hamsafar.android.core.common.AppResult.Success -> {
+                                        consecutiveFailures = 0
+                                        polled.value.actions.forEach { action ->
+                                            try {
+                                                receiver.receive(action)
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: Exception) {
+                                                consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(6)
+                                                // The durable receiver keeps the result retryable. Do not
+                                                // terminate the polling loop because one action failed.
+                                                android.util.Log.w(
+                                                    "HamsafarDevicePoll",
+                                                    "device action processing failed; retrying durably",
+                                                    failure,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    is app.hamsafar.android.core.common.AppResult.Failure -> {
+                                        consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(6)
+                                        android.util.Log.w(
+                                            "HamsafarDevicePoll",
+                                            "device action poll failed code=${polled.error.code} retryable=${polled.error.retryable}",
+                                        )
+                                    }
                                 }
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(6)
+                                android.util.Log.w(
+                                    "HamsafarDevicePoll",
+                                    "device action poll raised an exception; backing off",
+                                    failure,
+                                )
                             }
                         }
                     }
-                    delay(5_000L)
+                    // Network/server failures must not become a silent busy
+                    // loop. The receiver's durable result state makes retries
+                    // safe, so bounded exponential backoff is appropriate.
+                    val delayMs = if (consecutiveFailures == 0) {
+                        5_000L
+                    } else {
+                        (5_000L shl (consecutiveFailures - 1)).coerceAtMost(60_000L)
+                    }
+                    delay(delayMs)
                 }
             }
         }

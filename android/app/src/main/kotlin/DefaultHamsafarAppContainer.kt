@@ -206,7 +206,11 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         SharedPreferencesVoiceConversationStore(appContext) { sessionManager?.currentAccountOwnerKey }
 
     override val voiceConversationGateway: VoiceConversationGateway =
-        ChatRepositoryVoiceGateway(chatRepository, conversationStore = voiceConversationStore)
+        ChatRepositoryVoiceGateway(
+            chatRepository,
+            conversationStore = voiceConversationStore,
+            ownerKeyProvider = { sessionManager?.currentAccountOwnerKey },
+        )
 
     /**
      * One app-owned local runtime for Android tools. Scanner executors are
