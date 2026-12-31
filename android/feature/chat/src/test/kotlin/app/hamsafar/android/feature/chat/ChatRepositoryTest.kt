@@ -82,6 +82,7 @@ class ChatRepositoryTest {
                 ChatRepository.Event.Failed(
                     ChatProviderError.NotConfigured.safeMessage,
                     retryable = false,
+                    code = ChatProviderError.NotConfigured.code,
                 ),
             ),
             events,
@@ -101,6 +102,7 @@ class ChatRepositoryTest {
                 ChatRepository.Event.Failed(
                     ChatProviderError.Unauthorized.safeMessage,
                     retryable = false,
+                    code = ChatProviderError.Unauthorized.code,
                 ),
             ),
             events,
@@ -137,7 +139,11 @@ class ChatRepositoryTest {
         assertEquals(
             listOf(
                 ChatRepository.Event.Delta("partial"),
-                ChatRepository.Event.Failed(ChatProviderError.NetworkError.safeMessage, retryable = true),
+                ChatRepository.Event.Failed(
+                    ChatProviderError.NetworkError.safeMessage,
+                    retryable = true,
+                    code = ChatProviderError.NetworkError.code,
+                ),
             ),
             events,
         )

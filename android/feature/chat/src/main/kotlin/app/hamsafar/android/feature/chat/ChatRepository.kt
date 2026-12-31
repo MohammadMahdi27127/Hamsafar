@@ -41,7 +41,7 @@ class ChatRepository(
     sealed interface Event {
         data class Delta(val text: String) : Event
         data object Done : Event
-        data class Failed(val safeMessage: String, val retryable: Boolean) : Event
+        data class Failed(val safeMessage: String, val retryable: Boolean, val code: String? = null) : Event
 
         /**
          * The backend run is blocked on user confirmation or a device action.
@@ -58,7 +58,7 @@ class ChatRepository(
     ): Flow<Event> = flow {
         if (messages.none { it.role == ChatRole.USER }) {
             ChatDiagnostics.w("streamConversation rejected: no user message in history")
-            emit(Event.Failed("No user message to send.", retryable = false))
+            emit(Event.Failed("No user message to send.", retryable = false, code = ChatProviderError.InvalidRequest.code))
             return@flow
         }
         val request = ChatCompletionRequest(
@@ -102,7 +102,8 @@ class ChatRepository(
                     val canFallback = !sawDelta &&
                         error != ChatProviderError.NotConfigured &&
                         error != ChatProviderError.Unauthorized &&
-                        error != ChatProviderError.Forbidden
+                        error != ChatProviderError.Forbidden &&
+                        error != ChatProviderError.ConversationUnavailable
                     if (canFallback) {
                         when (val result = provider.complete(request)) {
                             is ChatCompletionOutcome.Success -> {
@@ -110,14 +111,14 @@ class ChatRepository(
                                 emit(Event.Done)
                             }
                             is ChatCompletionOutcome.Failure -> {
-                                emit(Event.Failed(result.error.safeMessage, result.error.retryable))
+                                emit(Event.Failed(result.error.safeMessage, result.error.retryable, result.error.code))
                             }
                             is ChatCompletionOutcome.WaitingForUser -> {
                                 emit(Event.WaitingForUser(result.toPendingConfirmation()))
                             }
                         }
                     } else {
-                        emit(Event.Failed(error.safeMessage, error.retryable))
+                        emit(Event.Failed(error.safeMessage, error.retryable, error.code))
                     }
                 }
             }
@@ -138,6 +139,10 @@ class ChatRepository(
         if (resumable.pendingRun(conversationId) == null) return null
         return resumable.recoverPending(conversationId)
     }
+
+    /** Request cancellation of the active Central Agent run without replaying it. */
+    suspend fun cancelActiveRun(): Boolean =
+        (provider as? ResumableChatCompletionProvider)?.cancelActiveRun() ?: false
 
     /**
      * Submit an approve/reject decision for [confirmation] against the correct

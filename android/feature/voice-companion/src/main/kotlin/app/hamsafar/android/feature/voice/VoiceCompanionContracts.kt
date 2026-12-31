@@ -237,15 +237,15 @@ class VoiceCompanionStateMachine(initial: VoiceCompanionState = VoiceCompanionSt
             VoiceCompanionPhase.WAKE_CANDIDATE to setOf(VoiceCompanionPhase.SPEAKER_VERIFY, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKER_VERIFY to setOf(VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.ARMED, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SESSION_STARTING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
-            VoiceCompanionPhase.STANDBY to setOf(VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.STANDBY to setOf(VoiceCompanionPhase.LISTENING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.LISTENING to setOf(VoiceCompanionPhase.TRANSCRIBING, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.TRANSCRIBING to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.AGENT_PROCESSING to setOf(VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
-            VoiceCompanionPhase.WAITING_PERMISSION to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
+            VoiceCompanionPhase.WAITING_PERMISSION to setOf(VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.WAITING_CONFIRMATION to setOf(VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.AGENT_PROCESSING, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.EXECUTING to setOf(VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.ERROR),
             VoiceCompanionPhase.SPEAKING to setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.ERROR),
-            VoiceCompanionPhase.RECOVERING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
+            VoiceCompanionPhase.RECOVERING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.EXECUTING, VoiceCompanionPhase.SPEAKING, VoiceCompanionPhase.ERROR, VoiceCompanionPhase.ENDING),
             VoiceCompanionPhase.ERROR to setOf(VoiceCompanionPhase.ELIGIBILITY_CHECK, VoiceCompanionPhase.RECOVERING, VoiceCompanionPhase.SESSION_STARTING, VoiceCompanionPhase.WAITING_PERMISSION, VoiceCompanionPhase.WAITING_CONFIRMATION, VoiceCompanionPhase.ENDING, VoiceCompanionPhase.DISABLED),
             VoiceCompanionPhase.ENDING to setOf(VoiceCompanionPhase.ARMED, VoiceCompanionPhase.DISABLED, VoiceCompanionPhase.CLOSED),
             VoiceCompanionPhase.CLOSED to emptySet(),
@@ -280,9 +280,31 @@ interface VoiceProfileStore {
     suspend fun clear()
 }
 
+sealed interface VoiceRecoveryResult {
+    data object None : VoiceRecoveryResult
+    data object InProgress : VoiceRecoveryResult
+    data class Reply(val text: String) : VoiceRecoveryResult
+    data class Confirmation(val pending: VoicePendingConfirmation) : VoiceRecoveryResult
+    data class DeviceAction(val summary: String, val pending: VoicePendingConfirmation?) : VoiceRecoveryResult
+    data class Failure(val message: String) : VoiceRecoveryResult
+}
+
 interface VoiceConversationGateway {
     fun streamResponse(transcript: String): kotlinx.coroutines.flow.Flow<VoiceConversationEvent>
     suspend fun resolveConfirmation(approve: Boolean): Boolean
+
+    /** Reset only the active voice conversation identity; no run is replayed. */
+    fun startNewConversation() = Unit
+
+    /** Reconcile the durable voice run after process recreation/resume. */
+    suspend fun recoverActiveRun(): VoiceRecoveryResult = VoiceRecoveryResult.None
+
+    /** Cancel the authoritative backend run, when one is active. */
+    suspend fun cancelActiveTurn(): Boolean = false
+
+    /** Reconcile an already-dispatched device action with its original run. */
+    suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome =
+        VoiceDecisionOutcome.Failure("The device operation continuation could not be retrieved.")
 
     /**
      * After an approved confirmation the Central Agent run resumes server-side.

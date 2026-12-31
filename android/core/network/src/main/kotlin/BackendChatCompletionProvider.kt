@@ -44,6 +44,13 @@ class BackendChatCompletionProvider(
     @Volatile
     override var lastConversationId: String? = null
 
+    /** Server run currently owned by this provider call, when known. */
+    @Volatile
+    private var activeRunId: String? = null
+
+    @Volatile
+    private var activeConversationId: String? = null
+
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionOutcome {
         val userText = request.messages
             .lastOrNull { it.role == ChatRole.USER }
@@ -94,6 +101,42 @@ class BackendChatCompletionProvider(
     override suspend fun pendingRun(conversationId: String): AgentRunRef? =
         runStore?.load(conversationId)
 
+    override suspend fun cancelActiveRun(): Boolean {
+        // Claim the id before the network call. A second stop/cancel tap sees
+        // no active id and cannot issue a duplicate cancellation request.
+        val cancelled = synchronized(this) {
+            val id = activeRunId ?: return@synchronized null
+            activeRunId = null
+            id to activeConversationId
+        } ?: return false
+        val runId = cancelled.first
+        val conversationId = cancelled.second
+        val result = transport.execute(
+            ApiRequest(
+                method = "POST",
+                path = "/api/v1/agent/runs/$runId/cancel",
+                headers = JSON_HEADERS,
+            ),
+        )
+        val accepted = when (result) {
+            is AppResult.Success -> result.value.statusCode in 200..299
+            is AppResult.Failure -> false
+        }
+        if (!accepted) {
+            // Keep cancellation retryable after a transport/HTTP failure. The
+            // run itself was not re-executed and the caller may retry safely.
+            synchronized(this) {
+                if (activeRunId == null) {
+                    activeRunId = runId
+                    activeConversationId = conversationId
+                }
+            }
+        } else if (conversationId != null) {
+            runStore?.clear(conversationId, runId)
+        }
+        return accepted
+    }
+
     override suspend fun recoverPending(conversationId: String): ChatRecoveryResult {
         val ref = runStore?.load(conversationId) ?: return ChatRecoveryResult.None
 
@@ -116,6 +159,8 @@ class BackendChatCompletionProvider(
 
         val runId = ref.runId
             ?: return ChatRecoveryResult.Unreachable(ChatProviderError.MalformedResponse)
+        activeRunId = runId
+        activeConversationId = ref.conversationId
         val runResult = transport.execute(
             ApiRequest(method = "GET", path = "/api/v1/agent/runs/$runId"),
         )
@@ -146,6 +191,7 @@ class BackendChatCompletionProvider(
                 when (val reply = fetchAssistantReply(ref.conversationId, ref.userMessageId)) {
                     is ChatCompletionOutcome.Success -> {
                         runStore?.clear(conversationId, runId)
+                        clearActiveRun(runId)
                         ChatRecoveryResult.Completed(reply.text, runId)
                     }
                     is ChatCompletionOutcome.Failure -> reply.error.toRecoveryResult()
@@ -160,6 +206,7 @@ class BackendChatCompletionProvider(
             }
             AgentRunPhase.FAILED, AgentRunPhase.CANCELLED -> {
                 runStore?.clear(conversationId, runId)
+                clearActiveRun(runId)
                 ChatRecoveryResult.Failed(ChatProviderError.RunFailed(status ?: "failed"))
             }
             AgentRunPhase.RETRYABLE -> {
@@ -308,6 +355,9 @@ class BackendChatCompletionProvider(
         ChatDiagnostics.d("run create response: status=${created.statusCode}")
         if (created.statusCode !in 200..299) {
             ChatDiagnostics.w("run create rejected: status=${created.statusCode}")
+            if (created.statusCode == 404 && ref.conversationId.isNotBlank()) {
+                return failure(ChatProviderError.ConversationUnavailable)
+            }
             return failure(mapHttpError(created.statusCode))
         }
         val accepted = parseObject(created.bodyJson)
@@ -321,6 +371,8 @@ class BackendChatCompletionProvider(
             .takeIf { it.isNotBlank() }
             ?: return failure(ChatProviderError.MalformedResponse)
         lastConversationId = conversationId
+        activeRunId = runId
+        activeConversationId = conversationId
         val userMessageId = accepted.optString("user_message_id").takeIf { it.isNotBlank() }
 
         // Persist the accepted run id before polling so process death can't lose it.
@@ -394,6 +446,7 @@ class BackendChatCompletionProvider(
                     val reply = fetchAssistantReply(latest.conversationId, latest.userMessageId)
                     if (reply is ChatCompletionOutcome.Success) {
                         runStore?.clear(latest.conversationId, runId)
+                        clearActiveRun(runId)
                     } else {
                         runStore?.save(latest)
                     }
@@ -407,6 +460,7 @@ class BackendChatCompletionProvider(
                 }
                 AgentRunPhase.FAILED, AgentRunPhase.CANCELLED -> {
                     runStore?.clear(latest.conversationId, runId)
+                    clearActiveRun(runId)
                     return failure(ChatProviderError.RunFailed(status))
                 }
                 AgentRunPhase.RETRYABLE -> {
@@ -422,6 +476,15 @@ class BackendChatCompletionProvider(
             sleeper(pollIntervalMs)
         }
         return failure(ChatProviderError.RunFailed("timed_out"))
+    }
+
+    private fun clearActiveRun(runId: String) {
+        synchronized(this) {
+            if (activeRunId == runId) {
+                activeRunId = null
+                activeConversationId = null
+            }
+        }
     }
 
     private suspend fun fetchAssistantReply(

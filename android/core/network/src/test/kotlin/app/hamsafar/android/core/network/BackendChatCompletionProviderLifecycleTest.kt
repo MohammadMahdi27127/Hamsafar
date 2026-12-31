@@ -242,6 +242,34 @@ class BackendChatCompletionProviderLifecycleTest {
         assertNull("stale run ref should be cleared", store.load("conv-gone"))
     }
 
+    @Test
+    fun `cancelActiveRun posts backend cancel once and clears durable ref`() = runBlocking {
+        val store = InMemoryAgentRunStore()
+        store.save(AgentRunRef(
+            runId = "run-cancel",
+            conversationId = "conv-cancel",
+            clientMessageId = "client-cancel",
+            lastKnownStatus = "calling_model",
+        ))
+        val transport = LifecycleFakeTransport { request ->
+            when {
+                request.method == "GET" && request.path == "/api/v1/agent/runs/run-cancel" ->
+                    AppResult.Success(ApiResponse(200, "{\"status\":\"calling_model\"}"))
+                request.method == "POST" && request.path == "/api/v1/agent/runs/run-cancel/cancel" ->
+                    AppResult.Success(ApiResponse(200, "{\"status\":\"cancelled\"}"))
+                else -> error("unexpected: ${request.method} ${request.path}")
+            }
+        }
+        val provider = BackendChatCompletionProvider(transport, runStore = store, maxPolls = 1, sleeper = {})
+        val recovered = provider.recoverPending("conv-cancel")
+        assertTrue("recovered=$recovered requests=${transport.requests}", recovered is ChatRecoveryResult.InProgress)
+
+        assertTrue(provider.cancelActiveRun())
+        assertTrue(!provider.cancelActiveRun())
+        assertEquals(1, transport.requests.count { it.path == "/api/v1/agent/runs/run-cancel/cancel" })
+        assertNull(store.load("conv-cancel"))
+    }
+
     // ── Confirm / reject submission ────────────────────────────────────────────
 
     @Test

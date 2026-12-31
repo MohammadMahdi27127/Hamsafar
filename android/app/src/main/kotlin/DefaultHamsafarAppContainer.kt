@@ -21,6 +21,7 @@ import app.hamsafar.android.core.network.HamsafarApiTransport
 import app.hamsafar.android.core.network.OkHttpHamsafarApiTransport
 import app.hamsafar.android.core.network.SessionManager
 import app.hamsafar.android.core.network.SharedPreferencesAgentRunStore
+import app.hamsafar.android.core.network.SharedPreferencesVoiceConversationStore
 import app.hamsafar.android.core.network.UnavailableChatCompletionProvider
 import app.hamsafar.android.core.permissions.AndroidPermissionGateway
 import app.hamsafar.android.core.toolruntime.DefaultToolRuntime
@@ -200,8 +201,12 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
 
     override val chatRepository: ChatRepository = ChatRepository(chatCompletionProvider)
 
+    /** Durable, account-scoped active conversation identity for Voice Companion. */
+    val voiceConversationStore: SharedPreferencesVoiceConversationStore =
+        SharedPreferencesVoiceConversationStore(appContext) { sessionManager?.currentAccountOwnerKey }
+
     override val voiceConversationGateway: VoiceConversationGateway =
-        ChatRepositoryVoiceGateway(chatRepository)
+        ChatRepositoryVoiceGateway(chatRepository, conversationStore = voiceConversationStore)
 
     /**
      * One app-owned local runtime for Android tools. Scanner executors are
@@ -324,6 +329,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         val switchedOrSignedOut = previousOwnerKey != null && previousOwnerKey != currentOwnerKey
         if (switchedOrSignedOut) {
             agentRunStore.clearAll()
+            voiceConversationStore.clear()
             googleAccountsController.resetOnSignOut()
         }
     }

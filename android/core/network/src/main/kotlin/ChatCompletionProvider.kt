@@ -138,6 +138,12 @@ sealed interface ChatProviderError {
         override val retryable: Boolean = false
     }
 
+    data object ConversationUnavailable : ChatProviderError {
+        override val code: String = "ai_conversation_unavailable"
+        override val safeMessage: String = "The previous conversation is no longer available. Start a new conversation."
+        override val retryable: Boolean = false
+    }
+
     data object EmptyResponse : ChatProviderError {
         override val code: String = "ai_empty_response"
         override val safeMessage: String = "The assistant returned an empty response."

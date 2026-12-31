@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +45,10 @@ class VoiceCompanionController(
             preferences.getString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, null).orEmpty(),
         ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE
     private var responseJob: Job? = null
+    private var cancelJob: Job? = null
     private var wakeJob: Job? = null
+    /** True while the original Agent run is waiting for an Android action result. */
+    private var deviceContinuationActive = false
     private var frameOpen = false
     private var lockReceiverRegistered = false
     private val frameStateJob: Job = scope.launch { machine.state.collect(service::updateFrameState) }
@@ -55,7 +59,11 @@ class VoiceCompanionController(
                 if (current.phase == VoiceCompanionPhase.CLOSED) return@collect
                 if (pending == null) {
                     if (current.pendingDeviceAction != null) {
-                        if (!machine.transition(VoiceCompanionPhase.STANDBY) {
+                        // Do not move to STANDBY before the original Agent Run
+                        // continuation has produced its final answer.
+                        if (deviceContinuationActive) {
+                            machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
+                        } else if (!machine.transition(VoiceCompanionPhase.STANDBY) {
                                 it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null)
                             }) {
                             machine.update { it.copy(pendingDeviceAction = null, confirmationPrompt = null, error = null) }
@@ -139,8 +147,69 @@ class VoiceCompanionController(
         }
     }
 
+    /** Re-enable the persisted companion after process recreation, then recover its run. */
+    fun resumePersistedSession() {
+        if (state.value.enabled || state.value.phase == VoiceCompanionPhase.CLOSED) return
+        if (!preferences.getBoolean(KEY_ENABLED, false)) return
+        enable(onReady = ::recoverActiveRun)
+    }
+
+    /** Reconcile a persisted Voice Companion run after process recreation/resume. */
+    fun recoverActiveRun() {
+        val current = state.value
+        if (!current.enabled || current.phase == VoiceCompanionPhase.CLOSED) return
+        if (current.phase !in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)) return
+        if (!machine.transition(VoiceCompanionPhase.RECOVERING)) return
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            try {
+                when (val result = gateway.recoverActiveRun()) {
+                VoiceRecoveryResult.None -> machine.transition(VoiceCompanionPhase.STANDBY)
+                VoiceRecoveryResult.InProgress -> machine.fail("The previous run is still processing.")
+                is VoiceRecoveryResult.Reply -> {
+                    val answer = result.text.trim()
+                    if (answer.isBlank()) machine.fail("The Central Agent returned an empty response.")
+                    else {
+                        machine.update { it.copy(assistantText = answer, error = null) }
+                        speakAnswer(answer, state.value.sessionId)
+                    }
+                }
+                is VoiceRecoveryResult.Confirmation -> machine.transition(VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                    it.copy(confirmationPrompt = result.pending.summary, pendingConfirmation = result.pending, error = null)
+                }
+                is VoiceRecoveryResult.DeviceAction -> {
+                    deviceContinuationActive = true
+                    machine.transition(VoiceCompanionPhase.EXECUTING) {
+                        it.copy(confirmationPrompt = result.summary, pendingConfirmation = result.pending, error = null)
+                    }
+                    continueDeviceAction(state.value.sessionId)
+                }
+                    is VoiceRecoveryResult.Failure -> machine.fail(result.message)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (machine.accepts(current.sessionId)) {
+                    machine.fail(failure.message ?: "The Central Agent recovery failed.")
+                }
+            }
+        }
+    }
+
+    /** Explicitly starts a fresh Central Agent conversation for the next turn. */
+    fun startNewConversation() {
+        gateway.startNewConversation()
+        machine.update { it.copy(transcript = "", assistantText = "", pendingConfirmation = null, confirmationPrompt = null, error = null) }
+    }
+
+    private fun cancelBackendTurnIfNeeded() {
+        cancelJob?.cancel()
+        cancelJob = scope.launch { gateway.cancelActiveTurn() }
+    }
+
     /** Full shutdown: user disabled the feature (toggle, notification action or frame close). */
     fun disable() {
+        cancelBackendTurnIfNeeded()
         responseJob?.cancel()
         responseJob = null
         wakeJob?.cancel()
@@ -164,7 +233,20 @@ class VoiceCompanionController(
     fun dismissFrame() = disable()
 
     fun destroy() {
-        disable()
+        // Activity/process recreation is not a user cancellation. Leave the
+        // durable AgentRun untouched so the next controller can reconcile it.
+        responseJob?.cancel()
+        responseJob = null
+        wakeJob?.cancel()
+        wakeJob = null
+        cancelJob?.cancel()
+        recognizer.cancel()
+        service.endAudioCapture()
+        speech.stop()
+        wakeWordEngine.stop()
+        unregisterLockReceiver()
+        service.dismissFrame()
+        service.stop()
         frameStateJob.cancel()
         deviceActionStateJob?.cancel()
         recognizer.release()
@@ -336,6 +418,17 @@ class VoiceCompanionController(
      * When the feature is not enabled this behaves as a full stop.
      */
     fun stop() {
+        val currentPhase = state.value.phase
+        if (currentPhase in setOf(
+                VoiceCompanionPhase.AGENT_PROCESSING,
+                VoiceCompanionPhase.WAITING_CONFIRMATION,
+                VoiceCompanionPhase.WAITING_PERMISSION,
+                VoiceCompanionPhase.EXECUTING,
+                VoiceCompanionPhase.RECOVERING,
+            )) {
+            cancelBackendTurnIfNeeded()
+        }
+        deviceContinuationActive = false
         responseJob?.cancel()
         responseJob = null
         wakeJob?.cancel()
@@ -574,8 +667,10 @@ class VoiceCompanionController(
         }
         responseJob?.cancel()
         responseJob = scope.launch {
-            if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING)) return@launch
+            try {
+                if (!machine.transitionForGeneration(id, VoiceCompanionPhase.AGENT_PROCESSING)) return@launch
             val result = StringBuilder()
+            var deviceActionRequired = false
             gateway.streamResponse(text).collect { event ->
                 if (!machine.accepts(id)) return@collect
                 when (event) {
@@ -595,12 +690,12 @@ class VoiceCompanionController(
                             error = if (event.pending?.isBound == true) null else "\u0627\u0637\u0644\u0627\u0639\u0627\u062a \u06a9\u0627\u0641\u06cc \u0628\u0631\u0627\u06cc \u062a\u0623\u06cc\u06cc\u062f \u0627\u0632 \u0633\u0648\u06cc \u0633\u0631\u0648\u0631 \u062f\u0631\u06cc\u0627\u0641\u062a \u0646\u0634\u062f."
                         )
                     }
-                    is VoiceConversationEvent.DeviceActionRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_PERMISSION) {
-                        it.copy(
-                            confirmationPrompt = event.summary,
-                            pendingConfirmation = event.pending,
-                            error = "\u0627\u062c\u0631\u0627\u06cc \u0627\u0628\u0632\u0627\u0631 \u062f\u0633\u062a\u06af\u0627\u0647 \u062f\u0631 \u0645\u0633\u06cc\u0631 \u062c\u0627\u0631\u06cc \u0648\u0635\u0644 \u0646\u06cc\u0633\u062a."
-                        )
+                    is VoiceConversationEvent.DeviceActionRequired -> {
+                        deviceActionRequired = true
+                        deviceContinuationActive = true
+                        machine.transitionForGeneration(id, VoiceCompanionPhase.EXECUTING) {
+                            it.copy(confirmationPrompt = event.summary, pendingConfirmation = event.pending, error = null)
+                        }
                     }
                     is VoiceConversationEvent.UserInputRequired -> machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_PERMISSION) {
                         it.copy(
@@ -611,6 +706,40 @@ class VoiceCompanionController(
                     }
                     is VoiceConversationEvent.Failed -> machine.fail(event.message, id)
                 }
+            }
+                if (deviceActionRequired && machine.accepts(id)) {
+                    continueDeviceAction(id)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (machine.accepts(id)) {
+                    machine.fail(failure.message ?: "ارتباط با Central Agent برقرار نشد.", id)
+                }
+            }
+        }
+    }
+
+    private suspend fun continueDeviceAction(id: Long) {
+        when (val outcome = gateway.awaitOutcomeAfterDeviceAction()) {
+            is VoiceDecisionOutcome.Reply -> {
+                deviceContinuationActive = false
+                val answer = outcome.text.trim()
+                if (answer.isBlank()) machine.fail("The Central Agent returned an empty response.", id)
+                else {
+                    machine.updateForGeneration(id) { it.copy(assistantText = answer, pendingConfirmation = null, confirmationPrompt = null, error = null) }
+                    speakAnswer(answer, id)
+                }
+            }
+            is VoiceDecisionOutcome.NeedsConfirmation -> {
+                deviceContinuationActive = false
+                machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                    it.copy(confirmationPrompt = outcome.pending.summary, pendingConfirmation = outcome.pending, error = null)
+                }
+            }
+            is VoiceDecisionOutcome.Failure -> {
+                deviceContinuationActive = false
+                machine.fail(outcome.message, id)
             }
         }
     }

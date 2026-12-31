@@ -1,73 +1,91 @@
 package app.hamsafar.android
 
 import app.hamsafar.android.core.network.ChatProviderMessage
+import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
+import app.hamsafar.android.core.network.VoiceConversationStore
 import app.hamsafar.android.feature.chat.ChatRepository
+import app.hamsafar.android.feature.chat.PendingConfirmation
 import app.hamsafar.android.feature.voice.VoiceConversationEvent
 import app.hamsafar.android.feature.voice.VoiceConversationGateway
 import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
 import app.hamsafar.android.feature.voice.VoicePendingConfirmation
-import app.hamsafar.android.feature.chat.PendingConfirmation
-import app.hamsafar.android.core.network.ChatRecoveryResult
-import kotlinx.coroutines.flow.Flow
+import app.hamsafar.android.feature.voice.VoiceRecoveryResult
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 /**
- * Adapter that routes a voice transcript into the existing Central Agent
- * conversation path. It reuses [ChatRepository] (the single Agent boundary)
- * instead of creating a second conversation engine: the transcript becomes a
- * normal user turn, and streaming deltas / confirmation waits are mapped onto
- * the voice companion's own event vocabulary.
- *
- * No raw audio, speaker embeddings or extracted personal data cross this
- * boundary — only the recognized transcript text the user actually spoke.
+ * Adapter that routes a voice transcript through the existing ChatRepository
+ * and authenticated Central Agent provider. Conversation identity is durable
+ * and account-scoped; run recovery and cancellation remain on the same
+ * repository/provider boundary rather than creating a voice-only agent.
  */
 class ChatRepositoryVoiceGateway(
     private val repository: ChatRepository,
+    private val conversationStore: VoiceConversationStore? = null,
     private val recoveryPollIntervalMs: Long = 250L,
     private val maxRecoveryPolls: Int = 40,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
 ) : VoiceConversationGateway {
 
     private var pending: PendingConfirmation? = null
-    /** Backend conversation identity is retained across spoken turns. */
+    /** Backend conversation identity retained across spoken turns and process death. */
     private var conversationId: String? = null
-    /** The exact operation whose decision was accepted and is now being reconciled. */
+    /** Exact operation whose decision was accepted and is being reconciled. */
     private var resolvedPending: PendingConfirmation? = null
+    /** Conversation whose already-dispatched device action must resume the run. */
+    private var deviceActionConversationId: String? = null
 
     override fun streamResponse(transcript: String): Flow<VoiceConversationEvent> = flow {
         pending = null
         resolvedPending = null
+        deviceActionConversationId = null
+        conversationId = conversationId ?: conversationStore?.load()
+
         val messages = listOf(ChatProviderMessage(ChatRole.USER, transcript))
         repository.streamConversation(messages, conversationId = conversationId).collect { event ->
             when (event) {
                 is ChatRepository.Event.Delta -> emit(VoiceConversationEvent.Delta(event.text))
                 ChatRepository.Event.Done -> emit(VoiceConversationEvent.Completed)
-                is ChatRepository.Event.Failed -> emit(VoiceConversationEvent.Failed(event.safeMessage))
+                is ChatRepository.Event.Failed -> {
+                    if (event.code == "ai_conversation_unavailable") {
+                        startNewConversation()
+                    }
+                    emit(VoiceConversationEvent.Failed(event.safeMessage))
+                }
                 is ChatRepository.Event.WaitingForUser -> {
-                    conversationId = event.confirmation.conversationId
+                    rememberConversation(event.confirmation.conversationId)
                     pending = event.confirmation
                     val voicePending = event.confirmation.toVoicePendingConfirmation()
                     when (event.confirmation.kind) {
                         app.hamsafar.android.feature.chat.PendingActionKind.CONFIRMATION ->
                             emit(
                                 VoiceConversationEvent.ConfirmationRequired(
-                                    summary = event.confirmation.summary ?: "\u0627\u06cc\u0646 \u0639\u0645\u0644\u06cc\u0627\u062a \u0628\u0647 \u062a\u0623\u06cc\u06cc\u062f \u0635\u0631\u06cc\u062d \u0634\u0645\u0627 \u0646\u06cc\u0627\u0632 \u062f\u0627\u0631\u062f.",
+                                    summary = event.confirmation.summary
+                                        ?: "This operation requires your explicit confirmation.",
                                     pending = voicePending,
                                 ),
                             )
-                        app.hamsafar.android.feature.chat.PendingActionKind.DEVICE_ACTION ->
+                        app.hamsafar.android.feature.chat.PendingActionKind.DEVICE_ACTION -> {
+                            deviceActionConversationId = event.confirmation.conversationId
+                            // awaiting_device is not a local confirmation. The
+                            // receiver has already been authorized by Backend;
+                            // the UI must show execution/reconciliation, not ask
+                            // for a second approval.
                             emit(
                                 VoiceConversationEvent.DeviceActionRequired(
-                                    summary = event.confirmation.summary ?: "\u0627\u062c\u0631\u0627\u06cc \u0627\u0628\u0632\u0627\u0631 \u0631\u0648\u06cc \u062f\u0633\u062a\u06af\u0627\u0647 \u062f\u0631 \u0627\u064a\u0646 \u0645\u0631\u062d\u0644\u0647 \u0645\u0645\u06a9\u0646 \u0646\u06cc\u0633\u062a.",
+                                    summary = event.confirmation.summary
+                                        ?: "I am executing the device tool.",
                                     pending = voicePending,
                                 ),
                             )
+                        }
                         app.hamsafar.android.feature.chat.PendingActionKind.USER_INPUT ->
                             emit(
                                 VoiceConversationEvent.UserInputRequired(
-                                    prompt = event.confirmation.summary ?: "\u0628\u0631\u0627\u06cc \u0627\u062f\u0627\u0645\u0647 \u06cc\u06a9 \u0648\u0631\u0648\u062f\u06cc \u0628\u06cc\u0634\u062a\u0631 \u0644\u0627\u0632\u0645 \u0627\u0633\u062a.",
+                                    prompt = event.confirmation.summary
+                                        ?: "More input is required to continue.",
                                     pending = voicePending,
                                 ),
                             )
@@ -75,7 +93,25 @@ class ChatRepositoryVoiceGateway(
                 }
             }
         }
-        conversationId = repository.lastConversationId ?: conversationId
+        // ChatRepository updates this only after the provider has observed the
+        // server's accepted conversation id. Never invent a local id.
+        repository.lastConversationId?.let { rememberConversation(it) }
+    }
+
+    override fun startNewConversation() {
+        conversationId = null
+        pending = null
+        resolvedPending = null
+        deviceActionConversationId = null
+        conversationStore?.clear()
+    }
+
+    override suspend fun cancelActiveTurn(): Boolean = repository.cancelActiveRun()
+
+    override suspend fun recoverActiveRun(): VoiceRecoveryResult {
+        val id = conversationId ?: conversationStore?.load() ?: return VoiceRecoveryResult.None
+        conversationId = id
+        return reconcile(id, stopOnDeviceAction = true)
     }
 
     override suspend fun resolveConfirmation(approve: Boolean): Boolean {
@@ -93,39 +129,88 @@ class ChatRepositoryVoiceGateway(
 
     override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome {
         val confirmation = resolvedPending
-            ?: return VoiceDecisionOutcome.Failure("\u062a\u0623\u06cc\u06cc\u062f \u0645\u0646\u062a\u0638\u0631 \u0627\u0639\u062a\u0628\u0627\u0631 \u0646\u06cc\u0633\u062a \u06cc\u0627 \u0628\u0647 \u067e\u0627\u06cc\u0627\u0646 \u0631\u0633\u06cc\u062f\u0647 \u0627\u0633\u062a.")
+            ?: return VoiceDecisionOutcome.Failure("The confirmation continuation is no longer available.")
+        return when (val outcome = reconcile(confirmation.conversationId, stopOnDeviceAction = false)) {
+            is VoiceRecoveryResult.Reply -> {
+                resolvedPending = null
+                VoiceDecisionOutcome.Reply(outcome.text)
+            }
+            is VoiceRecoveryResult.Confirmation -> {
+                pending = outcome.pending.toPendingConfirmation()
+                resolvedPending = null
+                VoiceDecisionOutcome.NeedsConfirmation(outcome.pending)
+            }
+            is VoiceRecoveryResult.Failure -> {
+                resolvedPending = null
+                VoiceDecisionOutcome.Failure(outcome.message)
+            }
+            VoiceRecoveryResult.None -> VoiceDecisionOutcome.Failure("The Central Agent continuation was not found.")
+            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.Failure("The server did not return the result in time.")
+            is VoiceRecoveryResult.DeviceAction ->
+                VoiceDecisionOutcome.Failure("The device operation did not complete in time.")
+        }
+    }
+
+    override suspend fun awaitOutcomeAfterDeviceAction(): VoiceDecisionOutcome {
+        val id = deviceActionConversationId ?: conversationId
+            ?: return VoiceDecisionOutcome.Failure("The device operation conversation id is unavailable.")
+        return when (val outcome = reconcile(id, stopOnDeviceAction = false)) {
+            is VoiceRecoveryResult.Reply -> VoiceDecisionOutcome.Reply(outcome.text)
+            is VoiceRecoveryResult.Confirmation -> {
+                pending = outcome.pending.toPendingConfirmation()
+                VoiceDecisionOutcome.NeedsConfirmation(outcome.pending)
+            }
+            is VoiceRecoveryResult.Failure -> VoiceDecisionOutcome.Failure(outcome.message)
+            VoiceRecoveryResult.None -> VoiceDecisionOutcome.Failure("The device operation continuation was not found.")
+            VoiceRecoveryResult.InProgress -> VoiceDecisionOutcome.Failure("The device operation result did not arrive in time.")
+            is VoiceRecoveryResult.DeviceAction -> VoiceDecisionOutcome.Failure("The device operation is still running.")
+        }
+    }
+
+    private suspend fun reconcile(id: String, stopOnDeviceAction: Boolean): VoiceRecoveryResult {
         val polls = maxRecoveryPolls.coerceAtLeast(1)
         for (attempt in 0 until polls) {
-            val recovery = repository.recoverOutstandingRun(confirmation.conversationId)
-                ?: return VoiceDecisionOutcome.Failure("\u067e\u06cc\u0648\u0646\u062f \u0628\u0627 \u062a\u0623\u06cc\u06cc\u062f \u0627\u0632 \u062f\u0633\u062a \u0631\u0641\u062a\u0647 \u0627\u0633\u062a.")
-            when (recovery) {
+            when (val recovery = repository.recoverOutstandingRun(id)) {
+                null, ChatRecoveryResult.None ->
+                    return VoiceRecoveryResult.Failure("The Central Agent run was not found.")
                 is ChatRecoveryResult.InProgress -> {
                     if (attempt + 1 < polls) sleeper(recoveryPollIntervalMs)
                 }
                 is ChatRecoveryResult.Completed -> {
-                    pending = null
-                    resolvedPending = null
-                    return VoiceDecisionOutcome.Reply(recovery.text)
+                    rememberConversation(id)
+                    return VoiceRecoveryResult.Reply(recovery.text)
                 }
                 is ChatRecoveryResult.WaitingForUser -> {
+                    rememberConversation(recovery.conversationId)
                     val next = recovery.toVoicePendingConfirmation()
-                    pending = next.toPendingConfirmation()
-                    resolvedPending = null
-                    return VoiceDecisionOutcome.NeedsConfirmation(next)
+                    if (recovery.status == "awaiting_confirmation") {
+                        pending = next.toPendingConfirmation()
+                        return VoiceRecoveryResult.Confirmation(next)
+                    }
+                    if (recovery.status == "awaiting_device" && stopOnDeviceAction) {
+                        deviceActionConversationId = recovery.conversationId
+                        return VoiceRecoveryResult.DeviceAction(
+                            summary = recovery.summary ?: "I am executing the device tool.",
+                            pending = next,
+                        )
+                    }
+                    if (recovery.status == "awaiting_device") {
+                        if (attempt + 1 < polls) sleeper(recoveryPollIntervalMs)
+                        continue
+                    }
+                    return VoiceRecoveryResult.Failure("Additional input is required to continue.")
                 }
-                is ChatRecoveryResult.Failed -> {
-                    resolvedPending = null
-                    return VoiceDecisionOutcome.Failure(recovery.error.safeMessage)
-                }
-                is ChatRecoveryResult.Unreachable ->
-                    return VoiceDecisionOutcome.Failure(recovery.error.safeMessage)
-                ChatRecoveryResult.None -> {
-                    resolvedPending = null
-                    return VoiceDecisionOutcome.Failure("\u067e\u0627\u0633\u062e\u06cc \u0628\u0631\u0627\u06cc \u0627\u06cc\u0646 \u0639\u0645\u0644\u06cc\u0627\u062a \u06cc\u0627\u0641\u062a \u0646\u0634\u062f.")
-                }
+                is ChatRecoveryResult.Failed -> return VoiceRecoveryResult.Failure(recovery.error.safeMessage)
+                is ChatRecoveryResult.Unreachable -> return VoiceRecoveryResult.Failure(recovery.error.safeMessage)
             }
         }
-        return VoiceDecisionOutcome.Failure("\u067e\u0627\u0633\u062e \u0627\u0632 \u0633\u0631\u0648\u0631 \u062f\u0631 \u0645\u0647\u0644\u062a \u0645\u0646\u0627\u0633\u0628 \u062f\u0631\u06cc\u0627\u0641\u062a \u0646\u0634\u062f. \u0627\u0645\u06a9\u0627\u0646 \u062a\u0644\u0627\u0634 \u0645\u062c\u062f\u062f \u0628\u0627 \u0642\u06cc \u0645\u0627\u0646\u062f\u0646 \u0648\u0636\u0639\u06cc\u062a \u0648\u062c\u0648\u062f \u062f\u0627\u0631\u062f.")
+        return VoiceRecoveryResult.Failure("The server did not return the result in time.")
+    }
+
+    private fun rememberConversation(id: String?) {
+        val clean = id?.trim()?.takeIf { it.isNotBlank() } ?: return
+        conversationId = clean
+        conversationStore?.save(clean)
     }
 }
 
@@ -141,7 +226,7 @@ private fun ChatRecoveryResult.WaitingForUser.toVoicePendingConfirmation() = Voi
     confirmationStatus = confirmationStatus,
 )
 
-private fun PendingConfirmation.toVoicePendingConfirmation() = app.hamsafar.android.feature.voice.VoicePendingConfirmation(
+private fun PendingConfirmation.toVoicePendingConfirmation() = VoicePendingConfirmation(
     runId = runId,
     conversationId = conversationId,
     invocationId = invocationId,
@@ -152,7 +237,6 @@ private fun PendingConfirmation.toVoicePendingConfirmation() = app.hamsafar.andr
     status = status,
     confirmationStatus = confirmationStatus,
 )
-
 
 private fun VoicePendingConfirmation.toPendingConfirmation() = PendingConfirmation(
     runId = runId,

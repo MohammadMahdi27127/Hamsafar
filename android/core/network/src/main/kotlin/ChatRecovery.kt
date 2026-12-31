@@ -51,6 +51,13 @@ interface ResumableChatCompletionProvider : ChatCompletionProvider {
 
     /** Reconcile the outstanding run for [conversationId] with the backend. */
     suspend fun recoverPending(conversationId: String): ChatRecoveryResult
+
+    /**
+     * Cancel the currently active backend run, if this provider accepted one.
+     * The operation is idempotent at the provider boundary: a second caller
+     * does not issue another POST while the first cancellation is in flight.
+     */
+    suspend fun cancelActiveRun(): Boolean = false
 }
 
 /**
