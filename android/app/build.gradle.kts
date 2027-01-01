@@ -34,6 +34,69 @@ val backendDevAuthEnabledProp: Boolean =
 val backendResearchDeepEnabledProp: Boolean =
     localProp("hamsafarResearchDeepEnabled").toBooleanStrictOrNull() ?: false
 
+// ---------------------------------------------------------------------------
+// Voice assets (Sherpa ONNX AAR + local models)
+//
+// These are large binaries that are never committed. They are acquired through
+// the pinned, SHA-256 verified pipeline in scripts/voice-assets/. The lock file
+// scripts/voice-assets/voice-assets.lock is the single source of truth for the
+// URLs and digests.
+//
+// The checks below turn the previous cryptic failure
+//   "ExtractAarTransform: .voice-assets/sherpa-onnx-1.13.8.aar (No such file...)"
+// into an actionable message, and they refuse to package an APK whose models
+// are missing instead of silently shipping an app that cannot listen.
+// ---------------------------------------------------------------------------
+val voiceAssetsDir: File = rootProject.file("../.voice-assets")
+val sherpaAar: File = File(voiceAssetsDir, "sherpa-onnx-1.13.8.aar")
+
+fun voiceAssetsHint(): String = buildString {
+    appendLine("Fetch the pinned, checksum-verified assets first:")
+    appendLine("  Windows : powershell -ExecutionPolicy Bypass -File scripts/voice-assets/fetch-voice-assets.ps1")
+    appendLine("  Linux/CI: scripts/voice-assets/fetch-voice-assets.sh")
+    appendLine("Pinned URLs and SHA-256 digests: scripts/voice-assets/voice-assets.lock")
+}
+
+fun requireVoiceAsset(file: File, why: String) {
+    if (!file.exists()) {
+        throw GradleException(
+            "Missing voice asset required for $why:\n  ${file.absolutePath}\n${voiceAssetsHint()}",
+        )
+    }
+}
+
+/** Artifacts the app cannot function without; only enforced for packaging. */
+val requiredModelAssets = listOf(
+    "fa.tzf.gz" to "Persian Tyni ASR model",
+    "silero_vad.onnx.gz" to "Silero VAD model",
+    "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" to "speaker-verification model",
+)
+
+/** The real application APK/AAB tasks, and nothing else. */
+val APPLICATION_PACKAGING = Regex("^(assemble|bundle)(Debug|Release)$")
+
+// Runs after the task graph is built and before any task executes, so the
+// dependency path is guaranteed valid before Gradle resolves the AAR.
+gradle.taskGraph.whenReady {
+    val appTasks = allTasks.filter { it.project == project }.map { it.name }
+    val compilesOrTests = appTasks.any {
+        it.startsWith("compile") || it.startsWith("lint") || it.contains("UnitTest")
+    }
+    // Only the real application APK/AAB needs the models. Test-only packaging
+    // (unit-test and instrumentation APKs) and the classpath "bundle*Jar"
+    // helpers must not require them, so CI can compile and test with just the
+    // pinned AAR.
+    val packagesApplication = appTasks.any { APPLICATION_PACKAGING.matches(it) }
+    if (compilesOrTests || packagesApplication) {
+        requireVoiceAsset(sherpaAar, "compiling and testing the app module")
+    }
+    if (packagesApplication) {
+        requiredModelAssets.forEach { (name, description) ->
+            requireVoiceAsset(File(voiceAssetsDir, "speech-models/$name"), "packaging the $description")
+        }
+    }
+}
+
 android {
     sourceSets.getByName("main").assets.srcDir("../../.voice-assets/speech-models")
     // Local Tyni JNI bridge built from the downloaded Apache-2.0 tinyasr source.

@@ -258,6 +258,16 @@ interface WakeWordEngine {
     val availabilityMessage: String
     suspend fun start(wakeName: String, onDetected: suspend (ByteArray) -> Unit): Result<Unit>
     fun stop()
+
+    /**
+     * Asynchronous runtime failures that happen after [start] already returned
+     * successfully (model load, microphone loss, ASR error). Without this the
+     * controller would keep reporting a listening state for a dead session.
+     * Implementations that cannot fail asynchronously keep the no-op default.
+     */
+    var onRuntimeFailure: (String) -> Unit
+        get() = {}
+        set(_) = Unit
 }
 
 interface SpeakerVerificationEngine {

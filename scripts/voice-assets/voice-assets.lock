@@ -1,0 +1,35 @@
+# Hamsafar voice assets lock file.
+#
+# Every line is: <name>|<url>|<sha256>|<target-path-relative-to-repo-root>|<scope>
+#
+#   scope = required  -> needed to compile and unit-test the Android app
+#   scope = full      -> additionally needed to package a complete debug APK
+#
+# Rules for editing this file:
+#   * URLs must be immutable: a GitHub release tag, or a Hugging Face commit SHA.
+#     Never use a moving branch such as `main` or a `latest` tag.
+#   * sha256 must be the hash of the exact bytes the URL serves.
+#   * Never bump a version or a model revision without a recorded technical reason.
+#
+# Verified on the reference commit 673e271 (see the Phase 1 report):
+#   * sherpa-onnx-1.13.8.aar matches the official v1.13.8 release digest.
+#   * 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx matches the official
+#     speaker-recongition-models release digest.
+#   * fa.tzf.gz / silero_vad.onnx.gz are pinned to the TinyASR model commit
+#     688bb321efd4609a4ff1378647faba0a6ce4e48e. The decompressed fa.tzf is
+#     byte-identical to the model already validated on the Redmi Note 8 Pro
+#     (sha256 a80a02ad9ebf8d07b44ab748f7117a76406dab060b4db24d919095e4aab18d8e);
+#     only the gzip container differs, and the app decodes gzip on install.
+#
+# NOT listed here (no verified public pinned source; see the Phase 1 report):
+#   * .voice-assets/speech-models/vits-piper-fa_IR-mana-medium.zip
+#     Upstream model: https://huggingface.co/MahtaFetrat/Mana-Persian-Piper
+#     The zip also bundles espeak-ng-data, which is repackaged locally.
+#   * .voice-assets/tinyasr/jniLibs/<abi>/libtinyasr_jni.so and libc++_shared.so
+#     Built locally from the Apache-2.0 tinyasr sources (dkaraush/tinyasr)
+#     with the Android NDK. They are produced artifacts, not downloads.
+
+sherpa-onnx-1.13.8.aar|https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar|633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96|.voice-assets/sherpa-onnx-1.13.8.aar|required
+3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx|https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx|e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25|.voice-assets/speech-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx|full
+fa.tzf.gz|https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/fa.tzf.gz|88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f|.voice-assets/speech-models/fa.tzf.gz|full
+silero_vad.onnx.gz|https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/silero_vad.onnx.gz|4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13|.voice-assets/speech-models/silero_vad.onnx.gz|full

@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.os.Process
 import android.os.Handler
 import android.os.Looper
+import app.hamsafar.android.core.common.VoiceRuntimeReadiness
 import java.io.BufferedInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
@@ -23,6 +24,13 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** Provider-neutral status for the locally installed speech engine. */
 sealed interface SpeechEngineStatus {
@@ -73,6 +81,22 @@ object SharedTyniAsrEngine {
             }
         }
     }
+
+    /** The concrete runtime, when it has already been created. */
+    fun runtime(): TyniAsrEngine? = instance as? TyniAsrEngine
+
+    /**
+     * Typed readiness of the shared runtime. [VoiceRuntimeReadiness.NotConfigured]
+     * until [verifyRuntime] has actually probed the native runtime.
+     */
+    fun readiness(): VoiceRuntimeReadiness = runtime()?.readiness?.value ?: VoiceRuntimeReadiness.NotConfigured
+
+    /**
+     * Probes the real native runtime (model load + session create/free) once and
+     * caches the typed result. Never reports Ready from asset presence alone.
+     */
+    suspend fun verifyRuntime(context: Context): VoiceRuntimeReadiness =
+        (get(context) as? TyniAsrEngine)?.verifyRuntime() ?: VoiceRuntimeReadiness.NotConfigured
 }
 
 /** Persian normalization that preserves user wording while unifying keyboard variants. */
@@ -163,6 +187,80 @@ class TyniAsrEngine(
                 else -> SpeechEngineStatus.Ready
             }
         }
+
+    private val _readiness = MutableStateFlow<VoiceRuntimeReadiness>(VoiceRuntimeReadiness.NotConfigured)
+
+    /**
+     * Typed readiness of the real native runtime. Stays
+     * [VoiceRuntimeReadiness.NotConfigured] until [verifyRuntime] has actually
+     * loaded the model and created a recognition session, so a packaged asset
+     * is never reported as a working engine.
+     */
+    val readiness: StateFlow<VoiceRuntimeReadiness> = _readiness.asStateFlow()
+
+    private val verifyMutex = Mutex()
+
+    /**
+     * Performs a real end-to-end runtime check once: installs the models,
+     * loads the native model, creates a recognition session and frees both.
+     * The typed result is cached; the heavy work never runs on the caller's
+     * thread and never runs while a capture session owns the runtime.
+     */
+    suspend fun verifyRuntime(): VoiceRuntimeReadiness {
+        _readiness.value.takeIf { it.isReady }?.let { return it }
+        if (running.get()) return _readiness.value
+        return verifyMutex.withLock {
+            _readiness.value.takeIf { it.isReady }?.let { return@withLock it }
+            if (running.get()) return@withLock _readiness.value
+            val result = withContext(Dispatchers.Default) { probeRuntime() }
+            _readiness.value = result
+            result
+        }
+    }
+
+    private fun probeRuntime(): VoiceRuntimeReadiness {
+        if (!TyniNativeBridge.ensureLoaded()) {
+            return VoiceRuntimeReadiness.NativeLibraryUnavailable(
+                "tinyasr_jni",
+                TyniNativeBridge.error(),
+            )
+        }
+        try {
+            installModelsFromAssets(context, modelDirectory)
+        } catch (missing: FileNotFoundException) {
+            return VoiceRuntimeReadiness.AssetMissing(missing.message ?: "fa.tzf")
+        } catch (failure: Throwable) {
+            return VoiceRuntimeReadiness.ModelLoadFailed(
+                "fa.tzf",
+                failure.message ?: failure.javaClass.simpleName,
+            )
+        }
+        val asr = File(modelDirectory, "fa.tzf")
+        val vad = File(modelDirectory, "silero_vad.onnx")
+        if (!asr.isFile || asr.length() == 0L) return VoiceRuntimeReadiness.AssetMissing("fa.tzf")
+        if (!vad.isFile || vad.length() == 0L) return VoiceRuntimeReadiness.AssetMissing("silero_vad.onnx")
+        val handle = synchronized(nativeLock) {
+            TyniNativeBridge.createModel(asr.absolutePath, vad.absolutePath, 1)
+        }
+        if (handle == 0L) {
+            return VoiceRuntimeReadiness.ModelLoadFailed("fa.tzf", "بارگذاری مدل توسط موتور native رد شد.")
+        }
+        return try {
+            val session = synchronized(nativeLock) { TyniNativeBridge.createSession(handle, "fa") }
+            if (session == 0L) {
+                VoiceRuntimeReadiness.InitializationFailed("جلسهٔ تشخیص گفتار ساخته نشد.")
+            } else {
+                synchronized(nativeLock) { TyniNativeBridge.freeSession(session) }
+                VoiceRuntimeReadiness.Ready
+            }
+        } catch (failure: Throwable) {
+            VoiceRuntimeReadiness.InitializationFailed(
+                failure.message ?: failure.javaClass.simpleName,
+            )
+        } finally {
+            synchronized(nativeLock) { TyniNativeBridge.freeModel(handle) }
+        }
+    }
 
     override fun start(localeTag: String, callbacks: AsrRecognitionCallbacks): Boolean {
         if (localeTag.lowercase() !in setOf("fa-ir", "fa", "fa_ir")) {

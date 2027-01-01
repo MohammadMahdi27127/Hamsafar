@@ -406,6 +406,16 @@ class VoiceCompanionController(
         if (state.value.phase != VoiceCompanionPhase.ARMED) return
         wakeJob?.cancel()
         val wakeGeneration = machine.generation
+        // An asynchronous engine failure must never leave a false "listening"
+        // state: report the real reason and stop claiming the phrase is heard.
+        wakeWordEngine.onRuntimeFailure = { message ->
+            if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.ARMED) {
+                service.endAudioCapture()
+                machine.update {
+                    it.copy(presenceMessage = message.ifBlank { "گوش دادن برای کلمهٔ بیدارباش متوقف شد." })
+                }
+            }
+        }
         wakeJob = scope.launch {
             val audioFocus = service.beginAudioCapture()
             if (audioFocus.isFailure) {

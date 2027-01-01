@@ -98,6 +98,17 @@ dist/
 *.db-journal
 
 # -------------------------
+# Voice assets (large binaries, never committed)
+# -------------------------
+# The Sherpa ONNX AAR, the Tyni/Silero/Persian ASR models, the Mana Piper TTS
+# archive and the locally built Tyni JNI libraries live here. They are fetched
+# or built locally, never tracked. Reproduce them with:
+#   scripts/voice-assets/fetch-voice-assets.ps1   (Windows)
+#   scripts/voice-assets/fetch-voice-assets.sh    (Linux/macOS/CI)
+# The pinned URLs and SHA-256 digests are in scripts/voice-assets/voice-assets.lock.
+.voice-assets/
+
+# -------------------------
 # Logs / temporary files
 # -------------------------
 *.log

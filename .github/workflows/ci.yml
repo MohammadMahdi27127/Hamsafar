@@ -455,6 +455,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache voice assets (pinned AAR)
+        uses: actions/cache@v4
+        with:
+          path: .voice-assets
+          key: voice-assets-${{ runner.os }}-${{ hashFiles('scripts/voice-assets/voice-assets.lock') }}
+      - name: Prepare voice assets (pinned + SHA-256 verified)
+        run: |
+          chmod +x scripts/voice-assets/fetch-voice-assets.sh
+          scripts/voice-assets/fetch-voice-assets.sh --scope required
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -514,6 +523,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache voice assets (pinned AAR)
+        uses: actions/cache@v4
+        with:
+          path: .voice-assets
+          key: voice-assets-${{ runner.os }}-${{ hashFiles('scripts/voice-assets/voice-assets.lock') }}
+      - name: Prepare voice assets (pinned + SHA-256 verified)
+        run: |
+          chmod +x scripts/voice-assets/fetch-voice-assets.sh
+          scripts/voice-assets/fetch-voice-assets.sh --scope required
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

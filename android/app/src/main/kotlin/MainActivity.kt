@@ -99,6 +99,7 @@ import app.hamsafar.android.feature.chat.ChatScreen
 import app.hamsafar.android.feature.chat.ChatWorkspaceMode
 import app.hamsafar.android.feature.chat.ConversationHistoryScreen
 import app.hamsafar.android.feature.chat.ConversationType
+import app.hamsafar.android.feature.chat.SharedTyniAsrEngine
 import app.hamsafar.android.feature.mytasks.MyTasksScreen
 import app.hamsafar.android.feature.calendar.CalendarConversions
 import app.hamsafar.android.feature.calendar.CalendarSystemId
@@ -1275,14 +1276,32 @@ private fun SettingsRouteHost(
     }
     var voiceEnrollmentInProgress by remember { mutableStateOf(false) }
     var voiceEnrollmentStatus by remember { mutableStateOf<String?>(null) }
+    var voiceRuntimeReady by remember { mutableStateOf(false) }
+    var voiceRuntimeMessage by remember { mutableStateOf<String?>(null) }
     val microphoneGranted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    val voiceEnrollmentEngineAvailable = container.voiceProfileEnrollment.isAvailable
     val enrollmentScope = rememberCoroutineScope()
+
+    // Probe the real audio runtimes when this screen opens. Nothing is reported
+    // as ready until the Tyni native model/session probe and the Sherpa
+    // embedding extractor have actually succeeded; the exact failure reason is
+    // shown instead of silently hiding the feature.
+    LaunchedEffect(container) {
+        voiceRuntimeReady = false
+        voiceRuntimeMessage = "در حال بررسی موتور صوتی…"
+        val tyni = SharedTyniAsrEngine.verifyRuntime(context.applicationContext)
+        val sherpa = container.voiceSpeakerVerification.ensureReady()
+        voiceRuntimeReady = tyni.isReady && sherpa.isReady
+        voiceRuntimeMessage = when {
+            !tyni.isReady -> tyni.message
+            !sherpa.isReady -> sherpa.message
+            else -> "برای ثبت نمونهٔ صدا آماده است."
+        }
+    }
 
     fun runVoiceEnrollment() {
         if (voiceEnrollmentInProgress) return
-        if (!voiceEnrollmentEngineAvailable) {
-            voiceEnrollmentStatus = container.voiceProfileEnrollment.availabilityMessage
+        if (!voiceRuntimeReady) {
+            voiceEnrollmentStatus = voiceRuntimeMessage ?: "موتور صوتی آماده نیست."
             return
         }
         voiceEnrollmentInProgress = true
@@ -1326,11 +1345,10 @@ private fun SettingsRouteHost(
             }
         },
         onOpenVoiceCompanion = onOpenVoiceCompanion,
-        voiceEnrollmentAvailable = voiceEnrollmentEngineAvailable && !voiceEnrollmentInProgress,
+        voiceEnrollmentAvailable = voiceRuntimeReady && !voiceEnrollmentInProgress,
         voiceEnrollmentMessage = voiceEnrollmentStatus ?: when {
             !microphoneGranted -> "\u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647\u0654 \u0635\u0648\u062a\u06cc\u060c \u0627\u0628\u062a\u062f\u0627 \u0627\u062c\u0627\u0632\u0647\u0654 \u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0631\u0627 \u0628\u062f\u0647\u06cc\u062f."
-            voiceEnrollmentEngineAvailable -> "\u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647 \u0622\u0645\u0627\u062f\u0647 \u0627\u0633\u062a."
-            else -> container.voiceProfileEnrollment.availabilityMessage
+            else -> voiceRuntimeMessage ?: "در حال بررسی موتور صوتی…"
         },
         onEnrollVoice = {
             if (!voiceEnrollmentInProgress) {
