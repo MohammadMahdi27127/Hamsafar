@@ -69,6 +69,10 @@ TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     RunStatus.POLICY_EVALUATION: frozenset({
         RunStatus.AWAITING_CONFIRMATION, RunStatus.AWAITING_DEVICE,
         RunStatus.EXECUTING_BACKEND_TOOL, RunStatus.BLOCKED,
+        # A recoverable permission/capability denial ends as a terminal
+        # invocation result that is fed back to the Central Agent (the denied
+        # operation itself is never dispatched), exactly like a tool result.
+        RunStatus.PROCESSING_TOOL_RESULT,
         RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.TIMED_OUT,
     }),
     RunStatus.AWAITING_CONFIRMATION: frozenset({

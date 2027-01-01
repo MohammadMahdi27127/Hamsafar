@@ -470,18 +470,28 @@ def test_unknown_tool_and_invalid_input_fail_run(tmp_path):
     _scenario(tmp_path, scenario)
 
 
-def test_policy_deny_blocks_run_without_execution(tmp_path):
+def test_recoverable_permission_deny_never_executes_and_explains(tmp_path):
+    """Phase 5.6: a known-missing permission is a safe, recoverable denial.
+
+    The tool never executes, the invocation stays terminal denied, and the
+    Central Agent receives a structured denial result it can explain."""
     async def scenario(c):
         await c["engine"].dispose()
         c = await _make_runtime(tmp_path, [
-            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})])])
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(text="The echo tool cannot run without the echo.use permission.")])
         agent = c["orchestrator"]
         run = await agent.start_run(user_id=USER, user_text="echo x")
         finished = await agent.execute(run["id"], user_id=USER, granted_permissions=frozenset())
-        assert finished["status"] == "blocked"
+        assert finished["status"] == "completed"
         assert c["calls"]["echo"] == 0
         invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
         assert invocations[0]["status"] == "denied"
+        assert invocations[0]["error_code"] == "PERMISSION_REQUIRED"
+        events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
+        failed = [e for e in events if e["event_type"] == "tool.failed"]
+        assert failed and "missing_permission:echo.use" in failed[-1]["payload"]["reasons"]
+        assert "run.completed" in [e["event_type"] for e in events]
         return c
     _scenario(tmp_path, scenario)
 
@@ -518,20 +528,24 @@ def test_permission_free_backend_tool_reaches_execution_with_unknown_grants(tmp_
 
 
 def test_permission_requiring_tool_denied_on_unknown_grants_at_runtime(tmp_path):
+    """Phase 5.6: unknown grant state remains fail-closed (the tool never
+    executes) but is explained conversationally instead of a generic failure."""
     async def scenario(c):
         await c["engine"].dispose()
         c = await _make_runtime(tmp_path, [
-            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})])])
+            ProviderResponse(tool_calls=[ToolCallProposal("echo", "1", {"text": "x"})]),
+            ProviderResponse(text="Permission status could not be verified; nothing was executed.")])
         agent = c["orchestrator"]
         run = await agent.start_run(user_id=USER, user_text="echo x")
         finished = await agent.execute(run["id"], user_id=USER, granted_permissions=None)
-        assert finished["status"] == "blocked"
+        assert finished["status"] == "completed"
         assert c["calls"]["echo"] == 0
         events = await c["repository"].list_events(user_id=USER, run_id=run["id"])
         failed = [e for e in events if e["event_type"] == "tool.failed"]
         assert failed and "permissions_unknown" in failed[-1]["payload"]["reasons"]
         invocations = await c["repository"].list_invocations_for_run(user_id=USER, run_id=run["id"])
         assert invocations[0]["status"] == "denied"
+        assert invocations[0]["error_code"] == "PERMISSION_REQUIRED"
         return c
     _scenario(tmp_path, scenario)
 

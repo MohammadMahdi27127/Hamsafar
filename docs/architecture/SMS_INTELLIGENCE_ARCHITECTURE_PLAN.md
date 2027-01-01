@@ -33,7 +33,7 @@ android/feature/sms/
 │   ├── SmsSenderResolver.kt  (pending — sender normalization)
 │   ├── SmsNotifier.kt        (pending — notification channels + posting)
 │   ├── SmsPermissions.kt     (pending — permission gateway integration)
-│   ├── SmsTools.kt           (pending — Central Agent tool implementations)
+│   ├── SmsReadTools.kt       (local-first sms.read_messages device tool)
 │   ├── SmsDashboardScreen.kt (pending — Compose UI)
 │   └── SmsRuleDetailsScreen.kt (pending)
 └── src/test/kotlin/          (pending — unit tests)

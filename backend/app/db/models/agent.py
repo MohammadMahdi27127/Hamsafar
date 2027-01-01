@@ -93,8 +93,11 @@ class Device(Base):
     # Phase 4 capability synchronization: {capability_id: state} as reported by
     # the authenticated device. ``None`` means "never reported" (unknown ->
     # policy fails closed); the observed_at timestamp orders reports so a stale
-    # one can never overwrite newer state.
-    capabilities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # one can never overwrite newer state. Canonical cross-database JSON
+    # convention: JSONB on PostgreSQL (see 0002/0019 migrations).
+    capabilities: Mapped[dict | None] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"), nullable=True,
+    )
     capabilities_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now)

@@ -8,7 +8,7 @@ Canonical source: Architecture §47. `NN`=NOT NULL, `Y`=nullable. All ids `UUID`
 `id UUID NN PK` · `phone_e164 VARCHAR(20) Y` unique-partial normalized E.164 · `email VARCHAR(254) Y` unique-partial on lower(email) · `display_name VARCHAR(120) Y` · `timezone VARCHAR(64) NN` IANA, default UTC · `locale VARCHAR(16) Y` · `status VARCHAR(24) NN` active/suspended/deletion_pending/deleted · `created_at, updated_at NN` · `deleted_at Y`
 
 ### devices
-`id UUID NN PK` · `user_id UUID NN FK` · `UQ(user_id,id)` · `installation_id UUID NN UQ(user_id,installation_id)` · `platform VARCHAR(20) NN` android only · `app_version, os_version VARCHAR(40) Y` · `device_label VARCHAR(120) Y` user-editable, not hardware id · `last_seen_at Y` · `status VARCHAR(16) NN` active/revoked · `created_at, updated_at NN`
+`id UUID NN PK` · `user_id UUID NN FK` · `UQ(user_id,id)` · `installation_id UUID NN UQ(user_id,installation_id)` · `platform VARCHAR(20) NN` android only · `app_version, os_version VARCHAR(40) Y` · `device_label VARCHAR(120) Y` user-editable, not hardware id · `last_seen_at Y` · `status VARCHAR(16) NN` active/revoked · `capabilities JSONB Y` device-reported capability states {id→granted/denied/not_determined/unsupported}; NULL = no report recorded (policy fails closed) · `capabilities_observed_at Y` timestamp of the most recent accepted capability report; NULL = none · `created_at, updated_at NN`
 
 ### sessions
 `id UUID NN PK` · `user_id UUID NN FK` · `UQ(user_id,id)` · `device_id UUID Y` composite FK→devices · `token_family_id UUID NN` · `refresh_token_hash TEXT NN UQ` raw token never stored · `status VARCHAR(16) NN` active/rotated/revoked/expired · `created_at, expires_at NN` expires>created · `last_used_at, revoked_at Y` · `revoke_reason VARCHAR(80) Y`

@@ -18,7 +18,7 @@ import kotlinx.serialization.json.jsonObject
  *   - version must be a positive integer (the shared wire format uses it as the
  *     rule revision; the backend increments it on each edit, so revisions > 1
  *     must round-trip instead of being rejected)
- *   - status must be a known SmsRuleStatus (lifecycle transitions enforced by SmsTools)
+ *   - status must be a known SmsRuleStatus (lifecycle transitions enforced by validateStatusTransition)
  *   - conditions/actions must contain no raw body fields (raw SMS never enters a rule spec)
  */
 object SmsRuleCodec {
@@ -32,7 +32,7 @@ object SmsRuleCodec {
 
     private val forbiddenBodyKeys = setOf("body", "rawBody", "messageBody", "rawText", "message")
 
-    /** Legal lifecycle transitions used by SmsTools for status changes. */
+    /** Legal lifecycle transitions used for rule status changes. */
     private val allowedTransitions: Map<SmsRuleStatus, Set<SmsRuleStatus>> = mapOf(
         SmsRuleStatus.proposed to setOf(SmsRuleStatus.approved, SmsRuleStatus.deleted, SmsRuleStatus.failed),
         SmsRuleStatus.approved to setOf(SmsRuleStatus.active, SmsRuleStatus.deleted, SmsRuleStatus.failed),

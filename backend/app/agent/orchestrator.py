@@ -63,6 +63,52 @@ NON_TERMINAL = {s.value for s in RunStatus if s not in (
     RunStatus.TIMED_OUT, RunStatus.REJECTED, RunStatus.BLOCKED, RunStatus.NEEDS_USER_INPUT,
 )}
 
+# Phase 5.6: narrowly-scoped, safe categories of policy denial that may be
+# returned to the Central Agent as a terminal tool result so the model can
+# explain the situation to the user in natural language. Security denials
+# (unknown tools, expired invocations, missing device, version mismatch,
+# confirmation bypass attempts, ...) keep the existing hard-deny behavior;
+# nothing here changes whether a tool may execute.
+#
+# reason prefix -> (error_code, safe user-facing explanation)
+_PERMISSION_DENIAL_RECOVERY: dict[str, tuple[str, str]] = {
+    "capability_denied": (
+        "PERMISSION_DENIED",
+        "The required Android permission was denied, so the operation was not executed.",
+    ),
+    "capability_unsupported": (
+        "UNSUPPORTED_CAPABILITY",
+        "This device does not support the capability required by the requested operation.",
+    ),
+    "missing_permission": (
+        "PERMISSION_REQUIRED",
+        "The required Android permission has not been granted yet, so the operation was not executed.",
+    ),
+    "permissions_unknown": (
+        "PERMISSION_REQUIRED",
+        "The device permission state could not be verified, so the operation was not executed.",
+    ),
+}
+_RECOVERABLE_DENIAL_CODES = frozenset(code for code, _ in _PERMISSION_DENIAL_RECOVERY.values())
+
+
+def _permission_denial_recovery(reasons) -> tuple[str, str] | None:
+    """Map an all-permission denial to ``(error_code, safe_message)``.
+
+    Returns ``None`` (hard deny) when any reason is not a known permission /
+    capability category: a mixed or security denial must stay terminal.
+    """
+    if not reasons:
+        return None
+    mapped: tuple[str, str] | None = None
+    for reason in reasons:
+        entry = _PERMISSION_DENIAL_RECOVERY.get(str(reason).split(":", 1)[0])
+        if entry is None:
+            return None
+        if mapped is None:
+            mapped = entry
+    return mapped
+
 
 class CentralAgent:
     def __init__(self, *, repository, gateway: ProviderRegistry,
@@ -298,6 +344,9 @@ class CentralAgent:
                                        {"status": "processing_tool_result"})
                 continue
             run = await self._must_get_run(run["id"], user_id)
+            # The same (tool, input) proposal maps to one durable invocation;
+            # a stored denial means this exact call was already answered.
+            invocation_was_already_denied = invocation["status"] == "denied"
             await self._transition(run, "policy_evaluation", "run.progress", {"status": "policy_evaluation"})
             decision = await self._policy.evaluate(
                 manifest, requested_version=proposal.tool_version,
@@ -310,16 +359,56 @@ class CentralAgent:
                 run["id"], manifest.tool_name, manifest.tool_version,
                 manifest.execution_target, decision.outcome, list(decision.reasons))
             if decision.outcome == DENY:
+                reasons = list(decision.reasons)
+                recovery = _permission_denial_recovery(reasons)
+                if recovery is not None and (
+                    invocation_was_already_denied
+                    or await self._permission_denial_already_answered(
+                        user_id=user_id, run_id=run["id"], tool_name=manifest.tool_name,
+                        invocation_id=invocation["id"],
+                    )
+                ):
+                    # The denied invocation is terminal and the model already
+                    # received a conversational denial for this tool in this
+                    # run: a repeated call is a retry loop, not a new question.
+                    recovery = None
+                denied_code = recovery[0] if recovery is not None else "POLICY_DENIED"
                 await self._repo.cas_invocation_status(
                     invocation["id"], expected={"queued"}, new_status="denied",
-                    fields={"finished_at": _now(), "error_code": "POLICY_DENIED"})
+                    fields={"finished_at": _now(), "error_code": denied_code})
                 await self._emit(run, "tool.failed", {
                     "invocation_id": invocation["id"], "status": "denied",
-                    "error_code": "POLICY_DENIED", "reasons": list(decision.reasons)})
-                await self._transition(run, "blocked", None, {},
-                                       fields={"finished_at": _now(), "error_code": "POLICY_DENIED",
-                                               "safe_error_message": "Tool invocation denied by policy."})
-                return await self._must_get_run(run["id"], user_id)
+                    "error_code": denied_code, "reasons": reasons})
+                if recovery is None:
+                    await self._transition(run, "blocked", None, {},
+                                           fields={"finished_at": _now(), "error_code": "POLICY_DENIED",
+                                                   "safe_error_message": "Tool invocation denied by policy."})
+                    return await self._must_get_run(run["id"], user_id)
+                # Safe permission/capability denial: the invocation is already
+                # terminal, nothing was dispatched, and no device action can be
+                # created for it. Hand the denial back as a tool result so the
+                # Central Agent can explain it in natural language; the model
+                # gains no execution capability from this result.
+                result_entry = {
+                    "invocation_id": invocation["id"], "status": "failed",
+                    "output": None, "error_code": recovery[0],
+                    "error_message": recovery[1],
+                }
+                if proposal.call_id:
+                    result_entry["_tool_call_id"] = proposal.call_id
+                    result_entry["_assistant_tool_call"] = {
+                        "id": proposal.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": manifest.tool_name,
+                            "version": manifest.tool_version,
+                            "arguments": dict(proposal.arguments),
+                        },
+                    }
+                results = [result_entry]
+                await self._transition(run, "processing_tool_result", "run.progress",
+                                       {"status": "processing_tool_result"})
+                continue
             if decision.outcome == CONFIRMATION_REQUIRED:
                 await self._repo.cas_invocation_status(
                     invocation["id"], expected={"queued"}, new_status="awaiting_confirmation")
@@ -675,6 +764,32 @@ class CentralAgent:
         if run is None:
             raise NotFoundAppError("Run not found.")
         return run
+
+    async def _permission_denial_already_answered(self, *, user_id: str, run_id: str,
+                                                  tool_name: str, invocation_id: str) -> bool:
+        """True when this run already carried a conversational permission denial.
+
+        A denied invocation is terminal; the same tool must not be answered
+        conversationally a second time in the same run. History lookups fail
+        closed (treated as already answered) so a repository error can never
+        extend the recovery path.
+        """
+        try:
+            invocations = await self._repo.list_invocations_for_run(
+                user_id=user_id, run_id=run_id)
+        except Exception:
+            logger.exception("permission_denial_history_lookup_failed run=%s", run_id)
+            return True
+        for existing in invocations:
+            if existing["id"] == invocation_id:
+                continue
+            if existing.get("tool_name") != tool_name:
+                continue
+            if existing.get("status") != "denied":
+                continue
+            if existing.get("error_code") in _RECOVERABLE_DENIAL_CODES:
+                return True
+        return False
 
     async def _emit(self, run: dict, event_type: str, payload: dict) -> dict:
         return await self._repo.append_event(
