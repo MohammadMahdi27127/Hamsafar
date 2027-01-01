@@ -346,15 +346,13 @@ class DeviceActionReceiver(
         )
     }
 
-    private fun pendingSummary(action: DeviceAction): String {
-        val payload = action.inputPayloadJson.trim().replace("\\s+".toRegex(), " ")
-        val details = payload.take(220).let { if (payload.length > 220) "$it?" else it }
-        return if (details.isBlank() || details == "{}") {
-            "\u0627\u0628\u0632\u0627\u0631 \u062f\u0633\u062a\u06af\u0627\u0647 \u00ab${action.toolName}\u00bb \u0628\u0631\u0627\u06cc \u0627\u062f\u0627\u0645\u0647 \u0628\u0647 \u062a\u0635\u0645\u06cc\u0645 \u0634\u0645\u0627 \u0646\u06cc\u0627\u0632 \u062f\u0627\u0631\u062f."
-        } else {
-            "\u0627\u0628\u0632\u0627\u0631 \u062f\u0633\u062a\u06af\u0627\u0647 \u00ab${action.toolName}\u00bb \u0628\u0631\u0627\u06cc \u0627\u062f\u0627\u0645\u0647 \u0628\u0647 \u062a\u0635\u0645\u06cc\u0645 \u0634\u0645\u0627 \u0646\u06cc\u0627\u0632 \u062f\u0627\u0631\u062f. \u0648\u0631\u0648\u062f\u06cc: $details"
-        }
-    }
+    /**
+     * Safe, redacted display summary for a pending action (Stage 1 closure).
+     * Raw payload text is never shown: sensitive values are redacted and the
+     * remaining parameters are rendered structurally with explicit limits.
+     */
+    private fun pendingSummary(action: DeviceAction): String =
+        DeviceActionSummary.summary(action.toolName, action.inputPayloadJson)
 
     private suspend fun submitResult(deviceId: String, invocationId: String, claimId: String, result: StoredDeviceResult): Boolean {
         val body = JSONObject().put("invocation_id", invocationId).put("claim_id", claimId).put("status", result.status)
