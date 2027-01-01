@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from minio import Minio
 from minio.error import S3Error
 from sqlalchemy import create_engine, func, select, text
@@ -226,7 +227,11 @@ def test_postgres18_schema_and_real_s3_round_trip(pg_urls, storage_config):
                     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
                 ))).scalars())
             assert str(version).split(".")[0] == "18"
-            assert head == "0014_merge_search_otp"
+            cfg = Config("alembic.ini")
+            cfg.set_main_option("script_location", "migrations")
+            expected_head = ScriptDirectory.from_config(cfg).get_current_head()
+            assert expected_head is not None
+            assert head == expected_head
             assert {"storage_quotas", "storage_objects", "storage_reservations"} <= tables
 
             provider = _provider(storage_config)

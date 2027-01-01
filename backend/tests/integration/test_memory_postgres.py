@@ -25,6 +25,7 @@ import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import make_url
@@ -281,7 +282,9 @@ def test_migration_0007_backfills_existing_users():
             count = conn.execute(text(
                 "SELECT count(*) FROM memory_profiles"
             )).scalar_one()
-        assert head == "0014_merge_search_otp"
+        expected_head = ScriptDirectory.from_config(cfg).get_current_head()
+        assert expected_head is not None
+        assert head == expected_head
         assert count == 2
     finally:
         engine.dispose()

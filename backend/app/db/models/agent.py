@@ -199,6 +199,7 @@ class ToolInvocation(Base):
         UniqueConstraint("user_id", "id", name="uq_invocations_user_id_id"),
         ForeignKeyConstraint(["user_id", "run_id"], ["agent_runs.user_id", "agent_runs.id"], name="fk_invocations_run"),
         UniqueConstraint("user_id", "idempotency_key", name="uq_invocations_user_idempotency"),
+        Index("uq_tool_invocations_delivery_claim_id", "delivery_claim_id", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=_uuid)
@@ -226,7 +227,7 @@ class ToolInvocation(Base):
     device_action_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
-    delivery_claim_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    delivery_claim_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     delivery_claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     delivery_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
