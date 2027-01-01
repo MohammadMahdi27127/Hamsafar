@@ -24,6 +24,6 @@ class SpeakerProfileTest {
     @Test fun wakeFlowNeverTreatsUnavailableModelAsVerified() {
         assertEquals(WakeDecision.PROCEED, WakeFlowPolicy.decide(SpeakerVerificationResult.Verified))
         assertEquals(WakeDecision.REJECT_AND_REARM, WakeFlowPolicy.decide(SpeakerVerificationResult.NotVerified))
-        assertEquals(WakeDecision.PROCEED_WITHOUT_VOICE_AUTH, WakeFlowPolicy.decide(SpeakerVerificationResult.ModelUnavailable))
+        assertEquals(WakeDecision.REJECT_AND_REARM, WakeFlowPolicy.decide(SpeakerVerificationResult.ModelUnavailable))
     }
 }

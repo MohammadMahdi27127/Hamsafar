@@ -64,11 +64,6 @@ enum class WakeDecision {
     /** Verification ran and failed: reject and keep listening for the wake word. */
     REJECT_AND_REARM,
 
-    /**
-     * No enrolled profile (or no model): proceed, but never claim the
-     * assistant is voice-authenticated; the user is informed instead.
-     */
-    PROCEED_WITHOUT_VOICE_AUTH,
 }
 
 /**
@@ -81,6 +76,6 @@ object WakeFlowPolicy {
         SpeakerVerificationResult.NotVerified,
         SpeakerVerificationResult.LowConfidence -> WakeDecision.REJECT_AND_REARM
         SpeakerVerificationResult.ModelUnavailable,
-        SpeakerVerificationResult.ProfileNotEnrolled -> WakeDecision.PROCEED_WITHOUT_VOICE_AUTH
+        SpeakerVerificationResult.ProfileNotEnrolled -> WakeDecision.REJECT_AND_REARM
     }
 }

@@ -24,6 +24,7 @@ androidx-test-rules = "1.5.0"
 # Time4J is a maintained pure-Java date/time library; its PersianCalendar
 # and HijriCalendar (Umalqura variant) replace hand-written formulas.
 time4j = "5.9.3"
+porcupine = "5.0.0"
 
 # Phase 8 (SMS Intelligence): JSON serialization of rule specs.
 kotlinx-serialization = "1.7.3"
@@ -47,6 +48,7 @@ sqlite-jdbc = { group = "org.xerial", name = "sqlite-jdbc", version.ref = "sqlit
 markdown-m3 = { group = "com.mikepenz", name = "multiplatform-markdown-renderer-m3", version.ref = "markdown" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
 time4j-base = { group = "net.time4j", name = "time4j-base", version.ref = "time4j" }
+picovoice-porcupine-android = { group = "ai.picovoice", name = "porcupine-android", version.ref = "porcupine" }
 androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidx-test-core" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidx-test-runner" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidx-test-ext-junit" }

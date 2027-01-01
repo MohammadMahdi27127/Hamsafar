@@ -4,3 +4,5 @@
 # hamsafarBackendBaseUrl=
 # Development-only session bootstrap (debug builds only; release always disables it)
 # hamsafarDevAuthEnabled=true
+# Picovoice Porcupine AccessKey (local-only; never commit the real value)
+# picovoiceAccessKey=

@@ -33,6 +33,11 @@ val backendDevAuthEnabledProp: Boolean =
     localProp("hamsafarDevAuthEnabled").toBooleanStrictOrNull() ?: false
 val backendResearchDeepEnabledProp: Boolean =
     localProp("hamsafarResearchDeepEnabled").toBooleanStrictOrNull() ?: false
+// Picovoice credentials are local-only. They are intentionally empty unless
+// the developer supplies picovoiceAccessKey in ignored local.properties or
+// PICOVOICE_ACCESS_KEY in the environment. Never commit the resulting value.
+val picovoiceAccessKey: String =
+    localProp("picovoiceAccessKey").ifBlank { System.getenv("PICOVOICE_ACCESS_KEY")?.trim().orEmpty() }
 
 // ---------------------------------------------------------------------------
 // Voice assets (Sherpa ONNX AAR + local models)
@@ -117,6 +122,7 @@ android {
         buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(""))
         buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
         buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
+        buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(""))
     }
 
     buildTypes {
@@ -132,11 +138,13 @@ android {
                 "BACKEND_RESEARCH_DEEP_ENABLED",
                 backendResearchDeepEnabledProp.toString(),
             )
+            buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(picovoiceAccessKey))
         }
         release {
             buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
             buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
             buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
+            buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(""))
         }
     }
 
@@ -155,6 +163,7 @@ android {
 
 dependencies {
     implementation(files("../../.voice-assets/sherpa-onnx-1.13.8.aar"))
+    implementation(libs.picovoice.porcupine.android)
     implementation(project(":core:common"))
     implementation(project(":core:model"))
     implementation(project(":core:network"))

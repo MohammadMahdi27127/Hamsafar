@@ -224,7 +224,7 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
         ownerKeyProvider = { sessionManager?.currentAccountOwnerKey },
     )
     val voiceSpeakerVerification = SherpaSpeakerVerificationEngine(appContext, voiceProfileStore)
-    val voiceWakeWordEngine = TyniWakeWordEngine(appContext)
+    val voiceWakeWordEngine = PorcupineWakeWordEngine(appContext)
     val voiceProfileEnrollment = TyniVoiceProfileEnrollment(appContext, voiceSpeakerVerification)
 
     /**

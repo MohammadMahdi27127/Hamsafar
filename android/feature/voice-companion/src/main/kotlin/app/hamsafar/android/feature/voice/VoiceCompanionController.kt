@@ -137,9 +137,12 @@ class VoiceCompanionController(
                         failEnable(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.")
                     } else {
                         preferences.edit().putBoolean(KEY_ENABLED, true).commit()
+                        // Keep the machine in STANDBY until Porcupine has
+                        // actually initialized and the shared capture owner has
+                        // started. ARMED is a runtime claim, not a preference.
                         machine.enableSucceeded(
                             presenceMessage(),
-                            target = if (wakeWordEngine.isAvailable) VoiceCompanionPhase.ARMED else VoiceCompanionPhase.STANDBY,
+                            target = VoiceCompanionPhase.STANDBY,
                         )
                         registerLockReceiver()
                         startWakeListening()
@@ -403,16 +406,16 @@ class VoiceCompanionController(
      */
     private fun startWakeListening() {
         if (!wakeWordEngine.isAvailable) return
-        if (state.value.phase != VoiceCompanionPhase.ARMED) return
+        if (state.value.phase !in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)) return
         wakeJob?.cancel()
         val wakeGeneration = machine.generation
-        // An asynchronous engine failure must never leave a false "listening"
-        // state: report the real reason and stop claiming the phrase is heard.
         wakeWordEngine.onRuntimeFailure = { message ->
             if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.ARMED) {
                 service.endAudioCapture()
+                wakeWordEngine.stop()
+                machine.cancel(VoiceCompanionPhase.STANDBY)
                 machine.update {
-                    it.copy(presenceMessage = message.ifBlank { "گوش دادن برای کلمهٔ بیدارباش متوقف شد." })
+                    it.copy(presenceMessage = message.ifBlank { "\u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0631\u0627\u06cc \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0645\u062a\u0648\u0642\u0641 \u0634\u062f." })
                 }
             }
         }
@@ -420,27 +423,50 @@ class VoiceCompanionController(
             val audioFocus = service.beginAudioCapture()
             if (audioFocus.isFailure) {
                 if (machine.accepts(wakeGeneration)) {
-                    machine.update { it.copy(presenceMessage = "\u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0628\u0631\u0627\u06cc \u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0647 \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u062f\u0631 \u062f\u0633\u062a\u0631\u0633 \u0646\u06cc\u0633\u062a.") }
+                    machine.cancel(VoiceCompanionPhase.STANDBY)
+                    machine.update {
+                        it.copy(presenceMessage = "\u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0628\u0631\u0627\u06cc \u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0647 \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u062f\u0631 \u062f\u0633\u062a\u0631\u0633 \u0646\u06cc\u0633\u062a.")
+                    }
                 }
                 return@launch
             }
             val result = wakeWordEngine.start(configuredWakePhrase) { audio ->
                 service.endAudioCapture()
-                handleWakeDetection(audio)
+                handleWakeDetection(audio, wakeGeneration)
             }
-            result.onFailure { failure ->
+            if (result.isSuccess) {
+                if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.STANDBY) {
+                    machine.transitionForGeneration(wakeGeneration, VoiceCompanionPhase.ARMED) {
+                        it.copy(error = null, presenceMessage = presenceMessage())
+                    }
+                } else if (!machine.accepts(wakeGeneration) || state.value.phase != VoiceCompanionPhase.ARMED) {
+                    // A manual turn, disable, or account switch won the race.
+                    wakeWordEngine.stop()
+                    service.endAudioCapture()
+                }
+            } else {
                 service.endAudioCapture()
-                if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.ARMED) {
+                if (machine.accepts(wakeGeneration) &&
+                    state.value.phase in setOf(VoiceCompanionPhase.STANDBY, VoiceCompanionPhase.ARMED)
+                ) {
+                    if (state.value.phase == VoiceCompanionPhase.ARMED) {
+                        machine.cancel(VoiceCompanionPhase.STANDBY)
+                    }
                     machine.update {
-                        it.copy(presenceMessage = failure.message ?: "گوش دادن برای کلمهٔ بیدارباش متوقف شد.")
+                        it.copy(
+                            presenceMessage = result.exceptionOrNull()?.message
+                                ?: "\u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0631\u0627\u06cc \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0645\u062a\u0648\u0642\u0641 \u0634\u062f.",
+                        )
                     }
                 }
             }
         }
     }
 
-    private suspend fun handleWakeDetection(audio: ByteArray) {
-        val id = machine.generation
+    private suspend fun handleWakeDetection(audio: ByteArray, wakeGeneration: Long) {
+        // A detection belongs to the generation that armed Porcupine. An old
+        // callback must not affect a newer ARMED session.
+        val id = wakeGeneration
         if (state.value.phase != VoiceCompanionPhase.ARMED || !machine.accepts(id)) return
         if (!machine.transitionForGeneration(id, VoiceCompanionPhase.WAKE_CANDIDATE)) return
         wakeWordEngine.stop()
@@ -450,14 +476,6 @@ class VoiceCompanionController(
         when (decision) {
             WakeDecision.PROCEED -> {
                 if (machine.transitionForGeneration(id, VoiceCompanionPhase.SESSION_STARTING)) launchSession(id)
-            }
-            WakeDecision.PROCEED_WITHOUT_VOICE_AUTH -> {
-                if (machine.transitionForGeneration(id, VoiceCompanionPhase.SESSION_STARTING) {
-                        it.copy(presenceMessage = "احراز هویت صوتی فعال نیست؛ پاسخ‌ها پس از بررسی متن اجرا می‌شوند.")
-                    }
-                ) {
-                    launchSession(id)
-                }
             }
             WakeDecision.REJECT_AND_REARM -> {
                 machine.transitionForGeneration(id, VoiceCompanionPhase.ARMED) {

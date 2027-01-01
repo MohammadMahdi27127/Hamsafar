@@ -7,7 +7,7 @@ import org.junit.Test
 class VoiceCompanionPreferencesTest {
     @Test
     fun normalizesAndAcceptsWakePhrase() {
-        assertEquals("هم‌سفر من", VoiceCompanionPreferences.normalizeWakePhrase("  هم‌سفر   من  "))
+        assertEquals("Computer Wake", VoiceCompanionPreferences.normalizeWakePhrase("  Computer   Wake  "))
     }
 
     @Test

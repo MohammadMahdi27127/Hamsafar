@@ -48,6 +48,42 @@ data class AsrRecognitionCallbacks(
     val onError: (String) -> Unit = {},
 )
 
+/** Callbacks for the process-wide microphone capture owner without ASR. */
+data class PcmCaptureCallbacks(
+    val onListening: () -> Unit = {},
+    val onAudioLevel: (Float) -> Unit = {},
+    val onPcm: (FloatArray) -> Unit = {},
+    val onError: (String) -> Unit = {},
+)
+
+/**
+ * The one authoritative AudioRecord owner. Acoustic consumers such as
+ * Porcupine use this contract instead of creating a second recorder.
+ */
+interface PcmCaptureSession {
+    fun stop()
+    fun cancel()
+}
+
+interface PcmCaptureOwner {
+    /** Legacy boolean entry point retained for existing speech consumers. */
+    fun startCapture(callbacks: PcmCaptureCallbacks): Boolean
+
+    /** Session-scoped capture handle for acoustic consumers. */
+    fun startCaptureSession(callbacks: PcmCaptureCallbacks): PcmCaptureSession? =
+        if (startCapture(callbacks)) {
+            object : PcmCaptureSession {
+                override fun stop() = stopCapture()
+                override fun cancel() = cancelCapture()
+            }
+        } else {
+            null
+        }
+
+    fun stopCapture()
+    fun cancelCapture()
+}
+
 /** Shared speech-to-text contract used by chat, dictation and Voice Companion. */
 interface SpeechToTextEngine {
     val status: SpeechEngineStatus
@@ -97,6 +133,9 @@ object SharedTyniAsrEngine {
      */
     suspend fun verifyRuntime(context: Context): VoiceRuntimeReadiness =
         (get(context) as? TyniAsrEngine)?.verifyRuntime() ?: VoiceRuntimeReadiness.NotConfigured
+
+    /** The same exclusive capture owner used by Tyni, without starting ASR. */
+    fun pcmCapture(context: Context): PcmCaptureOwner? = get(context) as? PcmCaptureOwner
 }
 
 /** Persian normalization that preserves user wording while unifying keyboard variants. */
@@ -160,7 +199,7 @@ private object TyniNativeBridge {
 class TyniAsrEngine(
     private val context: Context,
     private val modelDirectory: File = File(context.filesDir, "tinyasr"),
-) : SpeechToTextEngine {
+) : SpeechToTextEngine, PcmCaptureOwner {
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "hamsafar-tyni-asr").apply { priority = Thread.NORM_PRIORITY }
     }
@@ -170,6 +209,9 @@ class TyniAsrEngine(
     private var modelHandle = 0L
     private var sessionHandle = 0L
     private var callbacks = AsrRecognitionCallbacks()
+    private var pcmCallbacks = PcmCaptureCallbacks()
+    private val captureGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activeCaptureGeneration = 0L
     private val finishRequested = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     private val nativeLock = Any()
@@ -274,13 +316,52 @@ class TyniAsrEngine(
             return false
         }
         this.callbacks = callbacks
+        this.pcmCallbacks = PcmCaptureCallbacks()
+        activeCaptureGeneration = 0L
         finishRequested.set(false)
+        lastCommittedText = ""
         if (released.get()) {
             running.set(false)
             return false
         }
         task = worker.submit { captureAndRecognize() }
         return true
+    }
+
+    /** Starts the same AudioRecord owner without starting Tyni ASR. */
+    override fun startCapture(callbacks: PcmCaptureCallbacks): Boolean =
+        startCaptureSession(callbacks) != null
+
+    override fun startCaptureSession(callbacks: PcmCaptureCallbacks): PcmCaptureSession? {
+        if (!running.compareAndSet(false, true)) return null
+        if (released.get()) {
+            running.set(false)
+            return null
+        }
+        val generation = captureGeneration.incrementAndGet()
+        activeCaptureGeneration = generation
+        pcmCallbacks = callbacks
+        this.callbacks = AsrRecognitionCallbacks()
+        finishRequested.set(false)
+        task = worker.submit { capturePcmOnly(generation) }
+        return object : PcmCaptureSession {
+            override fun stop() = stopCapture(generation)
+            override fun cancel() = cancelCapture(generation)
+        }
+    }
+
+    override fun stopCapture() = stop()
+
+    override fun cancelCapture() = cancel()
+
+    private fun stopCapture(generation: Long) {
+        if (activeCaptureGeneration != generation) return
+        stop()
+    }
+
+    private fun cancelCapture(generation: Long) {
+        if (activeCaptureGeneration != generation) return
+        cancel()
     }
 
     override fun stop() {
@@ -406,6 +487,74 @@ class TyniAsrEngine(
             freeSession()
             running.set(false)
             finishRequested.set(false)
+        }
+    }
+
+    /** Captures PCM for an acoustic consumer without starting a second engine. */
+    private fun capturePcmOnly(generation: Long) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        val currentCallbacks = pcmCallbacks
+        try {
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                currentCallbacks.onError("اجازهٔ دسترسی به میکروفون داده نشد.")
+                return
+            }
+            if (!running.get() || released.get()) return
+            val minBuffer = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBuffer <= 0) {
+                currentCallbacks.onError("میکروفون در دسترس نیست.")
+                return
+            }
+            val bufferSize = (minBuffer * 2).coerceAtLeast(SAMPLE_RATE / 5)
+            val audio = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+            recorder = audio
+            audio.startRecording()
+            if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                currentCallbacks.onError("ضبط صدای محلی شروع نشد.")
+                return
+            }
+            currentCallbacks.onListening()
+            val pcm = ShortArray(bufferSize / 2)
+            val floats = FloatArray(pcm.size)
+            while (running.get() && !Thread.currentThread().isInterrupted && !finishRequested.get()) {
+                val count = audio.read(pcm, 0, pcm.size)
+                if (count < 0) {
+                    currentCallbacks.onError("خواندن صدای میکروفون شکست خورد.")
+                    break
+                }
+                if (count == 0) continue
+                for (i in 0 until count) floats[i] = pcm[i].toFloat() / Short.MAX_VALUE
+                val frame = floats.copyOf(count)
+                currentCallbacks.onAudioLevel(SpeechAudioLevel.from(frame))
+                currentCallbacks.onPcm(frame)
+            }
+        } catch (t: Throwable) {
+            if (running.get() && !finishRequested.get()) {
+                currentCallbacks.onError(
+                    if (t is SecurityException) "اجازهٔ دسترسی به میکروفون داده نشد."
+                    else "ضبط صدای محلی انجام نشد.",
+                )
+            }
+        } finally {
+            runCatching { recorder?.stop() }
+            runCatching { recorder?.release() }
+            recorder = null
+            running.set(false)
+            finishRequested.set(false)
+            if (activeCaptureGeneration == generation) {
+                activeCaptureGeneration = 0L
+                pcmCallbacks = PcmCaptureCallbacks()
+            }
         }
     }
 
