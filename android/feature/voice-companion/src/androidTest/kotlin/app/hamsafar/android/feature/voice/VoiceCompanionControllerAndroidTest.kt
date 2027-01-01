@@ -155,6 +155,66 @@ class VoiceCompanionControllerAndroidTest {
     }
 
     @Test
+    fun accountScopeChangeClearsActionablePendingConfirmation() = runBlocking {
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+        assertEquals(VoiceCompanionPhase.WAITING_CONFIRMATION, controller.state.value.phase)
+        assertTrue(controller.state.value.pendingConfirmation?.isBound == true)
+
+        // The authenticated account changed: the previous account's
+        // confirmation must no longer be visible or actionable.
+        controller.onAccountScopeChanged()
+
+        val state = controller.state.value
+        assertTrue(state.phase != VoiceCompanionPhase.WAITING_CONFIRMATION)
+        assertEquals(null, state.pendingConfirmation)
+        assertEquals(null, state.confirmationPrompt)
+    }
+
+    @Test
+    fun failedApprovalKeepsTheExactConfirmationRetryable() = runBlocking {
+        gateway.resolveResult = false
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+        val pendingBefore = controller.state.value.pendingConfirmation
+
+        controller.confirmPendingAction()
+
+        val state = controller.state.value
+        assertEquals(VoiceCompanionPhase.WAITING_CONFIRMATION, state.phase)
+        assertEquals(pendingBefore, state.pendingConfirmation)
+        assertTrue(state.pendingConfirmation?.isBound == true)
+        assertTrue(!state.error.isNullOrBlank())
+        assertFalse(gateway.confirmCalls > 1)
+    }
+
+    private fun boundConfirmation() = VoicePendingConfirmation(
+        runId = "run-1",
+        conversationId = "conversation-1",
+        invocationId = "invocation-1",
+        confirmationId = "confirmation-1",
+        boundInputHash = "hash-1",
+        token = "token-1",
+        summary = "guarded@1 (android): {\"text\":\"secret\"}",
+        status = "awaiting_confirmation",
+        confirmationStatus = "pending",
+    )
+
+    @Test
     fun cancellationDuringSpeechInvalidatesCompletionCallback() = runBlocking {
         controller.enable()
         controller.startExplicitTurn()
@@ -344,8 +404,13 @@ class VoiceCompanionControllerAndroidTest {
 
     private class FakeGateway : VoiceConversationGateway {
         private val events = MutableSharedFlow<VoiceConversationEvent>(extraBufferCapacity = 16)
+        var resolveResult: Boolean = true
+        var confirmCalls: Int = 0
         override fun streamResponse(transcript: String) = events
-        override suspend fun resolveConfirmation(approve: Boolean) = true
+        override suspend fun resolveConfirmation(approve: Boolean): Boolean {
+            confirmCalls += 1
+            return resolveResult
+        }
         fun emit(event: VoiceConversationEvent) { events.tryEmit(event) }
     }
 }

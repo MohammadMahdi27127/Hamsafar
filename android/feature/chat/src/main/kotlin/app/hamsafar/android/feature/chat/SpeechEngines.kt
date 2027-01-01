@@ -47,6 +47,32 @@ interface SpeechToTextEngine {
     fun release()
 }
 
+/**
+ * Process-wide Tyni runtime shared by every microphone surface (chat voice,
+ * composer dictation and Voice Companion). One native model instance serves
+ * all of them; the engine's single-session guard is therefore also the
+ * cross-surface microphone owner (a second surface gets BUSY instead of a
+ * second AudioRecord). Callers never release this instance: it lives for the
+ * process, matching the app's existing lifecycle.
+ */
+object SharedTyniAsrEngine {
+    @Volatile
+    private var instance: SpeechToTextEngine? = null
+
+    fun get(context: Context): SpeechToTextEngine {
+        val current = instance
+        if (current != null) return current
+        return synchronized(this) {
+            val existing = instance
+            if (existing != null) {
+                existing
+            } else {
+                TyniAsrEngine(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}
+
 /** Persian normalization that preserves user wording while unifying keyboard variants. */
 object PersianTextNormalizer {
     fun normalize(input: String): String = input
@@ -142,7 +168,9 @@ class TyniAsrEngine(
             return false
         }
         if (!running.compareAndSet(false, true)) {
-            callbacks.onError("تشخیص گفتار مشغول است.")
+            // Another surface owns the shared microphone. Report failure
+            // without emitting a second error: the controller maps a
+            // non-started engine while Ready to SpeechRecognitionError.BUSY.
             return false
         }
         this.callbacks = callbacks

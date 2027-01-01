@@ -267,6 +267,40 @@ class VoiceCompanionController(
      */
     fun dismissFrame() = disable()
 
+    /**
+     * Account-scope fencing for the confirmation UI.
+     *
+     * When the authenticated account changes, the previous account's pending
+     * confirmation (and its visible conversation state) must never remain
+     * actionable in the new account. This clears only the UI/session state:
+     * the durable Agent Run stays with its original owner and is recoverable
+     * after that account signs back in; nothing is cancelled or approved here.
+     */
+    fun onAccountScopeChanged() {
+        responseJob?.cancel()
+        responseJob = null
+        speechStartJob?.cancel()
+        speechStartJob = null
+        recoveryGeneration += 1
+        recoveryJob?.cancel()
+        recoveryJob = null
+        recognizer.cancel()
+        service.endAudioCapture()
+        speech.stop()
+        wakeWordEngine.stop()
+        deviceContinuationActive = false
+        if (machine.state.value.phase == VoiceCompanionPhase.CLOSED) return
+        val enabled = machine.state.value.enabled
+        machine.cancel(
+            targetPhase = when {
+                !enabled -> VoiceCompanionPhase.DISABLED
+                wakeWordEngine.isAvailable -> VoiceCompanionPhase.ARMED
+                else -> VoiceCompanionPhase.STANDBY
+            },
+        )
+        if (enabled && wakeWordEngine.isAvailable) startWakeListening()
+    }
+
     fun destroy() {
         // Activity/process recreation is not a user cancellation. Leave the
         // durable AgentRun untouched so the next controller can reconcile it.
@@ -596,7 +630,17 @@ class VoiceCompanionController(
             val resolved = gateway.resolveConfirmation(true)
             if (!machine.accepts(id)) return@launch
             if (!resolved) {
-                machine.fail("تأیید عملیات از سوی Central Agent پذیرفته نشد.", id)
+                // Nothing was approved: the backend rejected the decision
+                // (expired/stale) or the network failed. Keep the exact bound
+                // confirmation actionable so the user can retry or reject;
+                // the UI never treats this as approval and never dispatches.
+                machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                    it.copy(
+                        pendingConfirmation = pending,
+                        confirmationPrompt = pending.summary ?: it.confirmationPrompt,
+                        error = "تأیید به سرور نرسید یا منقضی شده است؛ دوباره تلاش کنید یا درخواست را رد کنید.",
+                    )
+                }
                 return@launch
             }
             when (val outcome = gateway.awaitOutcomeAfterDecision()) {
@@ -642,7 +686,16 @@ class VoiceCompanionController(
             val resolved = gateway.resolveConfirmation(false)
             if (!machine.accepts(id)) return@launch
             if (!resolved) {
-                machine.fail("رد عملیات از سوی Central Agent پذیرفته نشد.", id)
+                // The rejection never reached the authoritative backend;
+                // nothing was decided, so keep the confirmation visible and
+                // retryable instead of claiming the request was rejected.
+                machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                    it.copy(
+                        pendingConfirmation = pending,
+                        confirmationPrompt = pending.summary ?: it.confirmationPrompt,
+                        error = "رد درخواست به سرور نرسید؛ دوباره تلاش کنید.",
+                    )
+                }
                 return@launch
             }
             machine.cancel(VoiceCompanionPhase.STANDBY, clearError = true)

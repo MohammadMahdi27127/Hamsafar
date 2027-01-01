@@ -34,6 +34,7 @@ response are ignored rather than guessing batching semantics.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from collections.abc import Mapping
@@ -108,6 +109,29 @@ def _permission_denial_recovery(reasons) -> tuple[str, str] | None:
         if mapped is None:
             mapped = entry
     return mapped
+
+
+def _confirmation_display_summary(manifest, arguments) -> str:
+    """User-facing confirmation summary: operation + exact bounded parameters.
+
+    The confirmation card is the authoritative review point for the sensitive
+    operation, so it shows the tool identity and the exact arguments the
+    backend will dispatch (the same payload the input hash binds). Values are
+    bounded so an oversized payload cannot flood the UI.
+    """
+    try:
+        rendered = json.dumps(
+            dict(arguments or {}), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        rendered = "{}"
+    if len(rendered) > 200:
+        rendered = rendered[:197] + "..."
+    return (
+        f"{manifest.tool_name}@{manifest.tool_version} "
+        f"({manifest.execution_target}): {rendered}"
+    )
 
 
 class CentralAgent:
@@ -412,7 +436,7 @@ class CentralAgent:
             if decision.outcome == CONFIRMATION_REQUIRED:
                 await self._repo.cas_invocation_status(
                     invocation["id"], expected={"queued"}, new_status="awaiting_confirmation")
-                summary = f"Run {manifest.tool_name}@{manifest.tool_version} on {manifest.execution_target}"
+                summary = _confirmation_display_summary(manifest, proposal.arguments)
                 issued = await self._confirmations.create(
                     user_id=user_id, invocation_id=invocation["id"], input_hash=input_hash,
                     display_summary=summary)

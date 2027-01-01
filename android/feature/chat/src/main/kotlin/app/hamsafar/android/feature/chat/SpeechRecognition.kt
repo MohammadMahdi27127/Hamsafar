@@ -28,16 +28,26 @@ internal enum class SttTarget { NONE, COMPOSER, VOICE }
  * Shared Android speech entry point. It deliberately owns a TyniAsrEngine and
  * does not fall back to Android SpeechRecognizer or a network provider.
  */
-class SpeechRecognitionController(
+class SpeechRecognitionController internal constructor(
     private val context: Context,
     // Model extraction is deliberately deferred to TyniAsrEngine's worker.  The
     // controller is created from Compose and must never perform a 40+ MiB gzip
     // extraction on the main thread merely to render the chat screen.
-    private val engine: SpeechToTextEngine = TyniAsrEngine(context),
+    private val engine: SpeechToTextEngine,
+    /** Own an explicitly injected engine; the process-wide shared runtime is never released. */
+    private val releasesEngine: Boolean,
 ) {
+    /** Uses the process-wide shared Tyni runtime (chat, dictation, Voice Companion). */
+    constructor(context: Context) : this(context, SharedTyniAsrEngine.get(context), false)
+
+    /** Test/embedding seam: a caller-supplied engine is owned and released here. */
+    internal constructor(context: Context, engine: SpeechToTextEngine) : this(context, engine, true)
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generation = AtomicLong(0L)
     private val captureActive = AtomicBoolean(false)
+    /** True while this controller owns the engine's single active session. */
+    private val engineSession = AtomicBoolean(false)
 
     var onReadyForSpeech: () -> Unit = {}
     var onAudioLevel: (Float) -> Unit = {}
@@ -75,23 +85,39 @@ class SpeechRecognitionController(
                 },
                 onFinal = { text ->
                     val normalized = PersianTextNormalizer.normalize(text)
-                    if (generation.get() == run) captureActive.set(false)
+                    if (generation.get() == run) {
+                        captureActive.set(false)
+                        engineSession.set(false)
+                    }
                     if (normalized.isBlank()) dispatch(run) { onError(SpeechRecognitionError.NO_MATCH) }
                     else dispatch(run) { onFinalResult(normalized) }
                 },
                 onError = { message ->
-                    if (generation.get() == run) captureActive.set(false)
+                    if (generation.get() == run) {
+                        captureActive.set(false)
+                        engineSession.set(false)
+                    }
                     dispatch(run) { onError(mapError(message)) }
                 },
             ),
         )
-        if (!started) {
+        if (started) {
+            engineSession.set(true)
+        } else {
             captureActive.set(false)
-            dispatch(run) { onError(SpeechRecognitionError.UNAVAILABLE) }
+            // The engine refuses a second concurrent session (e.g. another
+            // surface owns the shared microphone). Keep the precise reason.
+            dispatch(run) {
+                onError(
+                    if (engine.status is SpeechEngineStatus.Ready) SpeechRecognitionError.BUSY
+                    else SpeechRecognitionError.UNAVAILABLE,
+                )
+            }
         }
     }
 
     fun stop() {
+        if (!engineSession.get()) return
         engine.stop()
         val run = generation.get()
         dispatch(run) { onEndOfSpeech() }
@@ -100,13 +126,16 @@ class SpeechRecognitionController(
     fun cancel() {
         generation.incrementAndGet()
         captureActive.set(false)
-        engine.cancel()
+        if (engineSession.compareAndSet(true, false)) engine.cancel()
     }
 
     fun release() {
         generation.incrementAndGet()
         captureActive.set(false)
-        engine.release()
+        if (engineSession.compareAndSet(true, false)) engine.cancel()
+        // Never release the process-wide shared Tyni runtime from one surface
+        // (closing chat must not break Voice Companion and vice versa).
+        if (releasesEngine) engine.release()
     }
 
     private fun dispatch(run: Long, action: () -> Unit) {

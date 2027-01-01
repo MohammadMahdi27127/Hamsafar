@@ -130,6 +130,11 @@ def test_pending_confirmation_recovers_and_rotates_token(tmp_path):
             assert body["status"] == "pending"
             assert body["run_id"] == run_id
             assert body["requested_action_summary"]
+            # The confirmation card must expose the exact operation identity
+            # and the bounded arguments the input hash binds.
+            summary = body["requested_action_summary"]
+            assert "guarded@1" in summary
+            assert '"text":"secret"' in summary
             assert body["bound_input_hash"] == hash_tool_input({"text": "secret"})
             token1 = body["token"]
             invocation_id = body["invocation_id"]

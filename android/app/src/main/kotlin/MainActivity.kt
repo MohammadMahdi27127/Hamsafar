@@ -606,6 +606,7 @@ private fun HamsafarAppHost(
         )
     }
     val lifecycleOwner = context as? LifecycleOwner
+    val sessionManager = container.sessionManager
     DisposableEffect(voiceController, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -618,8 +619,21 @@ private fun HamsafarAppHost(
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)
+        // Phase 5.x: fence the Voice Companion confirmation UI on account
+        // change. The previous account's pending confirmation must never stay
+        // actionable for the newly authenticated account.
+        val accountListener = if (sessionManager != null) {
+            app.hamsafar.android.core.network.AccountScopeListener { _, _ ->
+                voiceController.onAccountScopeChanged()
+            }.also { sessionManager.addAccountScopeListener(it) }
+        } else {
+            null
+        }
         onDispose {
             lifecycleOwner?.lifecycle?.removeObserver(observer)
+            if (sessionManager != null && accountListener != null) {
+                sessionManager.removeAccountScopeListener(accountListener)
+            }
             voiceController.destroy()
         }
     }
