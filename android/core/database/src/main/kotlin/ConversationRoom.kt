@@ -249,6 +249,14 @@ interface ConversationDao {
     @Query("DELETE FROM chat_messages WHERE id = :id")
     fun deleteMessageById(id: String)
 
+    /**
+     * Removes every message that follows `sequence` in the conversation.
+     * Used when an earlier user message is edited: the obsolete branch is
+     * dropped so the regenerated reply is appended after the edited turn.
+     */
+    @Query("DELETE FROM chat_messages WHERE conversationId = :conversationId AND sequence > :sequence")
+    fun deleteMessagesAfter(conversationId: String, sequence: Int)
+
     @Query(
         "UPDATE chat_conversations SET title = :title, titleCustomized = 1, " +
             "updatedAtEpochMs = :updatedAtEpochMs, syncVersion = syncVersion + 1 WHERE id = :id"
@@ -307,6 +315,13 @@ interface ConversationDao {
         deleteMessageById(messageId)
         val remaining = messageCount(conversationId)
         updateCount(conversationId, remaining)
+    }
+
+    /** Deletes the trailing branch after an edited message and keeps the count in sync. */
+    @Transaction
+    fun deleteMessagesAfterAndSyncCount(conversationId: String, sequence: Int) {
+        deleteMessagesAfter(conversationId, sequence)
+        updateCount(conversationId, messageCount(conversationId))
     }
 
     @Query("UPDATE chat_conversations SET messageCount = :count, syncVersion = syncVersion + 1 WHERE id = :id")

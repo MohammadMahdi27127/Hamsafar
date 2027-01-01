@@ -160,6 +160,59 @@ class ConversationRepositoryTest {
     }
 
     @Test
+    fun `editing a user message truncates the following branch and updates preview`() = runBlocking {
+        val dao = FakeConversationDao()
+        val repository = repo(dao)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "سؤال اول", 10L)
+        repository.recordAssistantMessage("c1", "a1", "پاسخ اول", 11L, null)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u2", "سؤال دوم", 12L)
+        repository.recordAssistantMessage("c1", "a2", "پاسخ دوم", 13L, null)
+
+        repository.editUserMessageAndTruncate("c1", "u1", "سؤال ویرایش‌شده", 20L)
+
+        val remaining = repository.loadMessages("c1")
+        assertEquals(listOf("u1"), remaining.map { idOf(it) })
+        val edited = remaining.single() as ChatMessage.User
+        assertEquals("سؤال ویرایش‌شده", edited.text)
+        assertEquals(20L, edited.editedAt)
+        val conversation = repository.loadConversation("c1")!!
+        assertEquals(1, conversation.messageCount)
+        assertEquals("سؤال ویرایش‌شده", conversation.lastMessagePreview)
+    }
+
+    @Test
+    fun `editing a middle message keeps earlier turns and drops only the following ones`() = runBlocking {
+        val dao = FakeConversationDao()
+        val repository = repo(dao)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "اول", 10L)
+        repository.recordAssistantMessage("c1", "a1", "پاسخ اول", 11L, null)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u2", "دوم", 12L)
+        repository.recordAssistantMessage("c1", "a2", "پاسخ دوم", 13L, null)
+
+        repository.editUserMessageAndTruncate("c1", "u2", "دوم ویرایش", 20L)
+
+        val remaining = repository.loadMessages("c1")
+        assertEquals(listOf("u1", "a1", "u2"), remaining.map { idOf(it) })
+        assertEquals("دوم ویرایش", (remaining.last() as ChatMessage.User).text)
+        // No obsolete assistant branch left behind.
+        assertTrue(dao.messages.values.none { it.id == "a2" })
+        assertEquals(3, repository.loadConversation("c1")!!.messageCount)
+        assertEquals("دوم ویرایش", repository.loadConversation("c1")!!.lastMessagePreview)
+    }
+
+    @Test
+    fun `blank edit is ignored and leaves the transcript untouched`() = runBlocking {
+        val dao = FakeConversationDao()
+        val repository = repo(dao)
+        repository.recordUserMessage("c1", ConversationType.NORMAL, "u1", "پیام", 10L)
+        repository.recordAssistantMessage("c1", "a1", "پاسخ", 11L, null)
+
+        repository.editUserMessageAndTruncate("c1", "u1", "   ", 20L)
+
+        assertEquals(listOf("u1", "a1"), repository.loadMessages("c1").map { idOf(it) })
+    }
+
+    @Test
     fun `list is ordered by last activity and search covers message content`() = runBlocking {
         val dao = FakeConversationDao()
         val repository = repo(dao)
@@ -323,6 +376,13 @@ private class FakeConversationDao : ConversationDao {
 
     override fun deleteMessageById(id: String) {
         messages.remove(id)
+    }
+
+    override fun deleteMessagesAfter(conversationId: String, sequence: Int) {
+        messages.values
+            .filter { it.conversationId == conversationId && it.sequence > sequence }
+            .map { it.id }
+            .forEach { messages.remove(it) }
     }
 
     override fun setCustomTitle(id: String, title: String, updatedAtEpochMs: Long) {

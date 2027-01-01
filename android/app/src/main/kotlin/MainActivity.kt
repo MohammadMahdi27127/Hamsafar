@@ -771,6 +771,9 @@ private fun HamsafarAppHost(
                         smsController = container.smsController,
                         onBack = { navigator.goHome() },
                         onConvertToTask = { navigator.navigateTo(AppRoutes.ADD_TASK) },
+                        onOpenDrawer = { navigator.openDrawer() },
+                        onNavigateHome = { navigator.goHome() },
+                        onNavigateTasks = { navigator.navigateTo(AppRoutes.TASKS) },
                     )
                     AppRoutes.CALENDAR -> CalendarRouteHost(container, navigator)
                     AppRoutes.PLANNER_SCREEN -> PlannerScreen(
@@ -1014,16 +1017,10 @@ private fun CalendarRouteHost(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Button(onClick = { navigator.navigateTo(AppRoutes.PLANNER_SCREEN) }) { Text("برنامه‌ریز") }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(onClick = { navigator.navigateTo(AppRoutes.GOOGLE_CALENDAR) }) { Text("تقویم گوگل") }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(onClick = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) }) { Text("حساب‌های متصل") }
-        }
-        Box(modifier = Modifier.weight(1f)) {
-        SmartCalendarScreen(
+    // Redesigned calendar/day surface. The Google Calendar and Connected
+    // Accounts screens stay reachable from the drawer via Connected
+    // Accounts; the bottom bar only forwards taps to the same navigator.
+    SmartCalendarScreen(
         repository = container.localCalendarRepository,
         onBack = { navigator.goHome() },
         onOpenDrawer = { navigator.openDrawer() },
@@ -1039,9 +1036,10 @@ private fun CalendarRouteHost(
         // The chat workspace has no prompt-injection channel yet; the
         // assistant entry opens chat and the user prompt stays theirs.
         onAskAssistant = { navigator.navigateTo(AppRoutes.CHAT) },
-        )
-        }
-    }
+        onNavigateHome = { navigator.goHome() },
+        onNavigateTasks = { navigator.navigateTo(AppRoutes.CALENDAR) },
+        onNavigateMessages = { navigator.navigateTo(AppRoutes.MESSAGES) },
+    )
 }
 
 @SuppressLint("ProduceStateDoesNotAssignValue")

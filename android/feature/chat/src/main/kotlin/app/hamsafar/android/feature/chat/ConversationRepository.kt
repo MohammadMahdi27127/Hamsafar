@@ -208,6 +208,31 @@ class ConversationRepository(
         }
     }
 
+    /**
+     * Applies an edit to a user message and removes every message that
+     * followed it (the obsolete reply branch), then refreshes the preview so
+     * a regenerated reply can be appended cleanly after the edited turn.
+     * Idempotent: re-running with the same edit yields the same transcript.
+     */
+    suspend fun editUserMessageAndTruncate(
+        conversationId: String,
+        messageId: String,
+        text: String,
+        editedAt: Long,
+    ) = writeMutex.withLock {
+        val clean = text.trim()
+        if (clean.isEmpty()) return@withLock
+        io {
+            dao.updateMessageContent(messageId, clean, null, editedAt)
+            val sequence = dao.sequenceOf(messageId)
+            if (sequence != null) {
+                dao.deleteMessagesAfterAndSyncCount(conversationId, sequence)
+            }
+            val remaining = dao.messagesFor(conversationId)
+            dao.setPreview(conversationId, remaining.lastOrNull()?.let { ConversationText.preview(it.content) } ?: "")
+        }
+    }
+
     suspend fun deleteMessage(conversationId: String, messageId: String) = writeMutex.withLock {
         io {
             dao.deleteMessageAndDecrement(messageId, conversationId)

@@ -1,17 +1,30 @@
 package app.hamsafar.android.feature.calendar
 
 /**
- * Smart Calendar home screen (Phases 6–7): three-system (Persian
- * default / Hijri / Gregorian) month, week, day and agenda views.
+ * Smart Calendar home screen — redesigned "day" surface.
  *
- * Display-system switching is presentation-only: every stored event
- * keeps its canonical epoch placement. Planner tasks are projected
- * read-only (existing Task ids); occasions come from the versioned
- * local catalog with their confidence tier shown, never presented
- * as confirmed when lunar-estimated.
+ * Layout (top → bottom): rounded header (back · Hamsafar emblem ·
+ * menu), a month card (Jalali/Persian by default, with a Saturday-first
+ * grid where today/selection is a filled capsule), a section title for
+ * the chosen day, a two-option segmented control ("کارهای من" /
+ * "رویدادهای بین‌المللی"), and the day's agenda.
+ *
+ * Everything is real data:
+ *  - "کارهای من" merges the Planner task projection and personal
+ *    calendar events for the selected day
+ *    ([LocalCalendarRepository.tasksBetween] / [occurrencesBetween]).
+ *  - "رویدادهای بین‌المللی" reads the versioned local occasions
+ *    catalog ([OccasionsCatalog]).
+ *  - The month grid is built by the Persian/Jalali conversion engine
+ *    ([CalendarConversions]); "today" is the device's current date.
+ *
+ * No parallel navigation, calendar engine or task store: the bottom
+ * bar only forwards taps to the app navigator, and event editing reuses
+ * the existing local event repository. Prayer times, the calendar-system
+ * switch and event editing are preserved from the previous screen.
  */
 
-import androidx.compose.foundation.Canvas
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,41 +34,40 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Brightness3
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.BrightnessLow
 import androidx.compose.material.icons.filled.BrightnessMedium
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.EventNote
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.NightsStay
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.WbTwilight
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -72,9 +84,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -84,6 +98,9 @@ import androidx.compose.ui.unit.sp
 import app.hamsafar.android.core.designsystem.AnimatedBackground
 import app.hamsafar.android.core.designsystem.AppColors
 import app.hamsafar.android.core.designsystem.GlassCard
+import app.hamsafar.android.core.designsystem.HamsafarAvatarSmall
+import app.hamsafar.android.core.designsystem.HamsafarBottomNav
+import app.hamsafar.android.core.designsystem.HamsafarBottomNavItem
 import app.hamsafar.android.core.designsystem.LocalAppColors
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -91,10 +108,9 @@ import java.time.LocalTime
 import java.time.ZoneId
 import java.util.UUID
 
-private enum class MainTab(val labelFa: String, val icon: ImageVector) {
-    CALENDAR("تقویم", Icons.Default.CalendarMonth),
-    EVENTS("رویدادها", Icons.Default.EventNote),
-    PRAYER("اوقات شرعی", Icons.Default.AccessTime),
+private enum class DayTab(val labelFa: String) {
+    MY_TASKS("کارهای من"),
+    INTERNATIONAL_EVENTS("رویدادهای بین‌المللی"),
 }
 
 private fun faDigits(text: String): String {
@@ -106,10 +122,24 @@ private fun faNum(value: Int): String = faDigits(value.toString())
 
 private val WEEKDAY_NAMES_FA = listOf("شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه")
 
+/** Single-letter weekday hints, Saturday first (rightmost in RTL). */
+private val WEEKDAY_LETTERS_FA = listOf("ش", "ی", "د", "س", "چ", "پ", "ج")
+
 private data class CalendarDayData(
     val occurrences: List<EventOccurrence> = emptyList(),
     val tasks: List<CalendarTaskRef> = emptyList(),
     val occasions: List<OccasionOccurrence> = emptyList(),
+)
+
+private enum class AgendaKind { EVENT, TASK }
+
+private data class AgendaItem(
+    val title: String,
+    val sortMs: Long,
+    val timeLabel: String,
+    val kind: AgendaKind,
+    val event: LocalCalendarEvent? = null,
+    val task: CalendarTaskRef? = null,
 )
 
 @Composable
@@ -121,172 +151,155 @@ fun SmartCalendarScreen(
     onScheduleReminder: (id: String, title: String, triggerAtMs: Long) -> Unit = { _, _, _ -> },
     onCancelReminder: (id: String) -> Unit = {},
     onAskAssistant: (prompt: String) -> Unit = {},
+    onNavigateHome: () -> Unit = {},
+    onNavigateTasks: () -> Unit = {},
+    onNavigateMessages: () -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val scope = rememberCoroutineScope()
     val zone = remember { ZoneId.systemDefault() }
+    val reduceMotion = rememberSystemReduceMotion()
+
+    // Today comes from the device clock — never a hardcoded date.
     val todayEpochDay = remember { LocalDate.now(zone).toEpochDay() }
 
     var system by remember { mutableStateOf(CalendarSystemId.PERSIAN) }
-    var tab by remember { mutableStateOf(MainTab.CALENDAR) }
-    var eventQuery by remember { mutableStateOf("") }
-    var prayerCity by remember { mutableStateOf(PrayerLocations.TEHRAN) }
+    var tab by remember { mutableStateOf(DayTab.MY_TASKS) }
     var selectedDay by remember { mutableLongStateOf(todayEpochDay) }
     var anchorDay by remember { mutableLongStateOf(todayEpochDay) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    var prayerCity by remember { mutableStateOf(PrayerLocations.TEHRAN) }
+    var dayData by remember { mutableStateOf(CalendarDayData()) }
     var editingEvent by remember { mutableStateOf<LocalCalendarEvent?>(null) }
     var showEditor by remember { mutableStateOf(false) }
+    var showSystemMenu by remember { mutableStateOf(false) }
 
-    fun anchorMonthStart(day: Long, sys: CalendarSystemId): Long {
-        val d = CalendarConversions.fromEpochDay(day, sys)
-        return CalendarConversions.firstEpochDayOfMonth(sys, d.year, d.month)
+    val monthStart = remember(anchorDay, system) {
+        val d = CalendarConversions.fromEpochDay(anchorDay, system)
+        CalendarConversions.firstEpochDayOfMonth(system, d.year, d.month)
+    }
+    val monthDate = remember(monthStart, system) { CalendarConversions.fromEpochDay(monthStart, system) }
+    val monthLength = remember(system, monthDate.year, monthDate.month) {
+        CalendarConversions.lengthOfMonth(system, monthDate.year, monthDate.month)
     }
 
-    fun navigateMonths(delta: Int) {
-        val cur = CalendarConversions.fromEpochDay(anchorDay, system)
-        val (y, m) = shiftMonth(cur.year, cur.month, delta)
+    // Only the selected day's agenda is needed; the grid shows no event dots.
+    LaunchedEffect(selectedDay, refreshKey) {
+        dayData = CalendarDayData(
+            occurrences = repository.occurrencesBetween(selectedDay, selectedDay),
+            tasks = repository.tasksBetween(selectedDay, selectedDay),
+            occasions = OccasionsCatalog.occurrencesBetween(selectedDay, selectedDay),
+        )
+    }
+
+    fun goToMonth(delta: Int) {
+        val (y, m) = shiftMonth(monthDate.year, monthDate.month, delta)
         val first = CalendarConversions.firstEpochDayOfMonth(system, y, m)
         val length = CalendarConversions.lengthOfMonth(system, y, m)
+        val dayInMonth = (selectedDay - monthStart).toInt().coerceIn(0, monthLength - 1)
         anchorDay = first
-        selectedDay = first + minOf(cur.day - 1, length - 1).toLong()
+        selectedDay = first + minOf(dayInMonth, length - 1).toLong()
     }
 
-    fun goToday() {
-        selectedDay = todayEpochDay
-        anchorDay = anchorMonthStart(todayEpochDay, system)
-    }
-
-    // Visible range depends on the current view.
-    val monthStart = anchorMonthStart(anchorDay, system)
-    val monthDate = CalendarConversions.fromEpochDay(monthStart, system)
-    val monthLength = CalendarConversions.lengthOfMonth(system, monthDate.year, monthDate.month)
-    // Visible range depends on the active bottom tab. The calendar
-    // grid also loads the adjacent-month overflow days it renders.
-    val gridOffset = CalendarConversions.saturdayFirstOffset(monthStart)
-    val gridFrom = monthStart - gridOffset
-    val gridWeeks = (gridOffset + monthLength + 6) / 7
-    val gridTo = gridFrom + gridWeeks * 7L - 1
-    val (loadFrom, loadTo) = when (tab) {
-        MainTab.CALENDAR -> gridFrom to gridTo
-        MainTab.EVENTS -> monthStart to (monthStart + monthLength - 1)
-        MainTab.PRAYER -> selectedDay to selectedDay
-    }
-
-    var daysByEpochDay by remember { mutableStateOf(emptyMap<Long, CalendarDayData>()) }
-    LaunchedEffect(loadFrom, loadTo, refreshKey) {
-        val occs = repository.occurrencesBetween(loadFrom, loadTo)
-        val tasks = repository.tasksBetween(loadFrom, loadTo)
-        val occ = OccasionsCatalog.occurrencesBetween(loadFrom, loadTo)
-        val byDay = HashMap<Long, CalendarDayData>()
-        for (day in loadFrom..loadTo) {
-            byDay[day] = CalendarDayData(
-                occurrences = occs.filter { it.epochDay == day },
-                tasks = tasks.filter { it.epochDay == day },
-                occasions = occ.filter { it.epochDay == day },
-            )
-        }
-        daysByEpochDay = byDay
-    }
-
-    fun dataFor(day: Long): CalendarDayData = daysByEpochDay[day] ?: CalendarDayData()
-
-    val upcomingOccasions = remember(todayEpochDay, refreshKey) {
-        OccasionsCatalog.upcoming(todayEpochDay, limit = 5)
+    val selectedFa = CalendarConversions.fromEpochDay(selectedDay, system)
+    val isToday = selectedDay == todayEpochDay
+    val sectionTitle = buildString {
+        append("رویدادهای ")
+        append(if (isToday) "امروز" else WEEKDAY_NAMES_FA[CalendarConversions.saturdayFirstOffset(selectedDay)])
+        append(" (")
+        append(faNum(selectedFa.day))
+        append(" ")
+        append(CalendarConversions.monthNameFa(system, selectedFa.month))
+        append(")")
     }
 
     AnimatedBackground {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-        ) {
-            // Header (RTL: menu at start/right, back at end/left)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(Icons.Default.Menu, contentDescription = "منو", tint = colors.ink)
-                }
-                Text(
-                    text = "تقویم هوشمند",
-                    color = colors.ink,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                    textAlign = TextAlign.Center,
-                )
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "بازگشت", tint = colors.ink)
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            // Display-system selector (presentation only)
-            SegmentedRow(
-                colors = colors,
-                options = CalendarSystemId.entries.map { it.displayNameFa },
-                selectedIndex = system.ordinal,
-                onSelect = { idx ->
-                    system = CalendarSystemId.entries[idx]
-                    anchorDay = anchorMonthStart(selectedDay, CalendarSystemId.entries[idx])
-                },
-            )
-
-            Spacer(Modifier.height(10.dp))
-
+        Column(modifier = Modifier.fillMaxSize()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
                 ) {
-            when (tab) {
-                MainTab.CALENDAR -> {
-                    MonthHeader(
+                    Spacer(Modifier.height(10.dp))
+                    CalendarTopBar(
                         colors = colors,
-                        system = system,
-                        monthStart = monthStart,
-                        onPrev = { navigateMonths(-1) },
-                        onNext = { navigateMonths(1) },
-                        onToday = { goToday() },
-                    )
-                    WeekdayHeader(colors)
-                    MonthGrid(
-                        colors = colors,
-                        system = system,
-                        monthStart = monthStart,
-                        selectedDay = selectedDay,
-                        todayDay = todayEpochDay,
-                        dataFor = { dataFor(it) },
-                        onSelectDay = { day ->
-                            selectedDay = day
-                            anchorDay = anchorMonthStart(day, system)
-                        },
+                        onBack = onBack,
+                        onMenu = onOpenDrawer,
                     )
                     Spacer(Modifier.height(12.dp))
-                    SelectedDayStrip(colors, selectedDay, todayEpochDay)
-                }
-                MainTab.EVENTS -> {
-                    EventsTabContent(
+
+                    MonthCard(
                         colors = colors,
                         system = system,
+                        monthDate = monthDate,
                         monthStart = monthStart,
                         monthLength = monthLength,
+                        selectedDay = selectedDay,
                         todayDay = todayEpochDay,
-                        query = eventQuery,
-                        onQueryChange = { eventQuery = it },
-                        dataFor = { dataFor(it) },
-                        upcoming = upcomingOccasions,
+                        showSystemMenu = showSystemMenu,
+                        onSystemMenuChange = { showSystemMenu = it },
+                        onPickSystem = { picked ->
+                            showSystemMenu = false
+                            if (picked != system) {
+                                system = picked
+                                anchorDay = run {
+                                    val d = CalendarConversions.fromEpochDay(selectedDay, picked)
+                                    CalendarConversions.firstEpochDayOfMonth(picked, d.year, d.month)
+                                }
+                            }
+                        },
+                        onPrev = { goToMonth(-1) },
+                        onNext = { goToMonth(1) },
                         onSelectDay = { day ->
                             selectedDay = day
-                            anchorDay = anchorMonthStart(day, system)
-                            tab = MainTab.CALENDAR
+                            if (day !in monthStart until (monthStart + monthLength)) {
+                                anchorDay = day
+                            }
                         },
                     )
-                }
-                MainTab.PRAYER -> {
+
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        text = sectionTitle,
+                        color = colors.ink,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Start,
+                    )
+                    Spacer(Modifier.height(10.dp))
+
+                    DayTabSwitcher(colors = colors, selected = tab, onSelect = { tab = it })
+
+                    Spacer(Modifier.height(12.dp))
+
+                    when (tab) {
+                        DayTab.MY_TASKS -> MyTasksList(
+                            colors = colors,
+                            zone = zone,
+                            data = dayData,
+                            onEventClick = { event ->
+                                editingEvent = event
+                                showEditor = true
+                            },
+                            onCompleteTask = { taskId ->
+                                onCompleteTask(taskId)
+                                refreshKey++
+                            },
+                            onAskAssistant = onAskAssistant,
+                        )
+                        DayTab.INTERNATIONAL_EVENTS -> InternationalEventsList(
+                            colors = colors,
+                            occasions = dayData.occasions,
+                        )
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+
+                    // Preserved from the previous screen: prayer times, city
+                    // selection and moon phase for the selected day.
                     PrayerTabContent(
                         colors = colors,
                         epochDay = selectedDay,
@@ -294,77 +307,41 @@ fun SmartCalendarScreen(
                         city = prayerCity,
                         onCityChange = { prayerCity = it },
                     )
+
+                    Spacer(Modifier.height(96.dp))
                 }
-            }
 
-            Spacer(Modifier.height(12.dp))
-
-            if (tab == MainTab.CALENDAR) {
-            DayPanel(
-                colors = colors,
-                epochDay = selectedDay,
-                zone = zone,
-                data = dataFor(selectedDay),
-                onEventClick = { event ->
-                    editingEvent = event
-                    showEditor = true
-                },
-                onCompleteTask = { taskId ->
-                    onCompleteTask(taskId)
-                    refreshKey++
-                },
-            )
-
-            Spacer(Modifier.height(12.dp))
-
-            UpcomingOccasions(colors, upcomingOccasions, todayEpochDay)
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(
+                FloatingActionButton(
                     onClick = {
                         editingEvent = null
                         showEditor = true
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp),
+                    containerColor = colors.accent1,
+                    contentColor = colors.buttonText,
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("افزودن رویداد")
-                }
-                Button(
-                    onClick = { onAskAssistant("برنامه امروز من چیست؟") },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("پرسش از دستیار")
+                    Icon(Icons.Default.Add, contentDescription = "افزودن رویداد")
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
-            }
-            Spacer(Modifier.height(84.dp))
-                }
-                if (tab != MainTab.PRAYER) {
-                    androidx.compose.material3.FloatingActionButton(
-                        onClick = {
-                            editingEvent = null
-                            showEditor = true
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(bottom = 12.dp),
-                        containerColor = colors.accent1,
-                        contentColor = colors.buttonText,
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = "افزودن رویداد")
+            HamsafarBottomNav(
+                items = listOf(
+                    HamsafarBottomNavItem(Icons.Default.Home, "خانه"),
+                    HamsafarBottomNavItem(Icons.Default.Assignment, "کارها"),
+                    HamsafarBottomNavItem(Icons.Default.Message, "پیام‌ها"),
+                ),
+                selectedIndex = 1,
+                onSelect = { index ->
+                    when (index) {
+                        0 -> onNavigateHome()
+                        2 -> onNavigateMessages()
+                        else -> onNavigateTasks()
                     }
-                }
-            }
-            BottomTabBar(colors = colors, selected = tab, onSelect = { tab = it })
+                },
+                reduceMotion = reduceMotion,
+            )
         }
     }
 
@@ -403,37 +380,42 @@ fun SmartCalendarScreen(
     }
 }
 
+// ─── Header ───────────────────────────────────────────────────────────────────
+
 @Composable
-private fun SegmentedRow(
+private fun CalendarTopBar(
     colors: AppColors,
-    options: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit,
+    onBack: () -> Unit,
+    onMenu: () -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(colors.chip)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        options.forEachIndexed { index, label ->
-            val selected = index == selectedIndex
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (selected) colors.accent1 else Color.Transparent)
-                    .clickable { onSelect(index) }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    color = if (selected) colors.buttonText else colors.muted,
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        // RTL: the menu sits at the start (right), back at the end (left),
+        // the emblem is centred between two equal-weight slots.
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            CircularHeaderButton(colors, onClick = onMenu) {
+                TwoLineMenuIcon(colors)
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.card)
+                .shadow(6.dp, RoundedCornerShape(14.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            HamsafarAvatarSmall(size = 28.dp)
+        }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            CircularHeaderButton(colors, onClick = onBack) {
+                Icon(
+                    Icons.Default.KeyboardArrowRight,
+                    contentDescription = "بازگشت",
+                    tint = colors.ink,
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }
@@ -441,98 +423,183 @@ private fun SegmentedRow(
 }
 
 @Composable
-private fun MonthHeader(
+private fun CircularHeaderButton(
+    colors: AppColors,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .shadow(6.dp, CircleShape)
+            .clip(CircleShape)
+            .background(colors.card)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+/** Two horizontal lines, the upper one longer (brand menu glyph). */
+@Composable
+private fun TwoLineMenuIcon(colors: AppColors) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalAlignment = Alignment.End,
+    ) {
+        Box(
+            Modifier
+                .width(18.dp)
+                .height(2.5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(colors.ink)
+        )
+        Box(
+            Modifier
+                .width(11.dp)
+                .height(2.5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(colors.ink)
+        )
+    }
+}
+
+// ─── Month card ───────────────────────────────────────────────────────────────
+
+@Composable
+private fun MonthCard(
     colors: AppColors,
     system: CalendarSystemId,
+    monthDate: CalendarDate,
     monthStart: Long,
+    monthLength: Int,
+    selectedDay: Long,
+    todayDay: Long,
+    showSystemMenu: Boolean,
+    onSystemMenuChange: (Boolean) -> Unit,
+    onPickSystem: (CalendarSystemId) -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onToday: () -> Unit,
+    onSelectDay: (Long) -> Unit,
 ) {
-    val date = CalendarConversions.fromEpochDay(monthStart, system)
-    GlassCard(cornerRadius = 20.dp, modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onPrev) {
-                Icon(Icons.Default.KeyboardArrowRight, contentDescription = "ماه قبل", tint = colors.accent1)
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                horizontalAlignment = Alignment.CenterHorizontally,
+    GlassCard(cornerRadius = 26.dp, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "${CalendarConversions.monthNameFa(system, date.month)} ${faNum(date.year)}",
-                    color = colors.ink,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = system.displayNameFa,
-                    color = colors.muted,
-                    fontSize = 12.sp,
-                )
-                TextButton(onClick = onToday) { Text("امروز", color = colors.accent1, fontSize = 12.sp) }
+                // RTL: right chevron = previous month, left chevron = next.
+                MonthNavButton(colors, Icons.Default.KeyboardArrowRight, "ماه قبل", onPrev)
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    // Tapping the title switches the display calendar system
+                    // (Persian / Hijri / Gregorian) without extra chrome.
+                    Text(
+                        text = "${CalendarConversions.monthNameFa(system, monthDate.month)} ${faNum(monthDate.year)}",
+                        color = colors.ink,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSystemMenuChange(true) }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                    DropdownMenu(
+                        expanded = showSystemMenu,
+                        onDismissRequest = { onSystemMenuChange(false) },
+                    ) {
+                        CalendarSystemId.entries.forEach { s ->
+                            DropdownMenuItem(
+                                text = { Text(s.displayNameFa) },
+                                onClick = { onPickSystem(s) },
+                            )
+                        }
+                    }
+                }
+                MonthNavButton(colors, Icons.Default.KeyboardArrowLeft, "ماه بعد", onNext)
             }
-            IconButton(onClick = onNext) {
-                Icon(Icons.Default.KeyboardArrowLeft, contentDescription = "ماه بعد", tint = colors.accent1)
-            }
+
+            Spacer(Modifier.height(6.dp))
+            WeekdayLettersRow(colors)
+            Spacer(Modifier.height(2.dp))
+
+            MonthGrid(
+                colors = colors,
+                monthStart = monthStart,
+                monthLength = monthLength,
+                selectedDay = selectedDay,
+                todayDay = todayDay,
+                onSelectDay = onSelectDay,
+            )
         }
     }
-    Spacer(Modifier.height(10.dp))
 }
 
 @Composable
-private fun WeekdayHeader(colors: AppColors) {
+private fun MonthNavButton(
+    colors: AppColors,
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(colors.chip)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = contentDescription, tint = colors.ink, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun WeekdayLettersRow(colors: AppColors) {
     Row(modifier = Modifier.fillMaxWidth()) {
-        WEEKDAY_NAMES_FA.forEach { name ->
+        WEEKDAY_LETTERS_FA.forEach { letter ->
             Text(
-                text = name,
+                text = letter,
                 color = colors.muted,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f),
             )
         }
     }
-    Spacer(Modifier.height(4.dp))
 }
 
 @Composable
 private fun MonthGrid(
     colors: AppColors,
-    system: CalendarSystemId,
     monthStart: Long,
+    monthLength: Int,
     selectedDay: Long,
     todayDay: Long,
-    dataFor: (Long) -> CalendarDayData,
     onSelectDay: (Long) -> Unit,
 ) {
     val offset = CalendarConversions.saturdayFirstOffset(monthStart)
-    val sd = CalendarConversions.fromEpochDay(monthStart, system)
-    val length = CalendarConversions.lengthOfMonth(system, sd.year, sd.month)
-    // Render adjacent-month overflow days (muted), like the reference app.
-    val gridFrom = monthStart - offset
-    val totalWeeks = (offset + length + 6) / 7
-    val totalCells = totalWeeks * 7
+    val weeks = (offset + monthLength + 6) / 7
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for (week in 0 until totalWeeks) {
+        for (week in 0 until weeks) {
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                for (i in 0 until 7) {
-                    val epochDay = gridFrom + (week * 7 + i)
-                    val inMonth = epochDay in monthStart until (monthStart + length)
-                    val date = CalendarConversions.fromEpochDay(epochDay, system)
-                    DayCell(
-                        colors = colors,
-                        date = date,
-                        inMonth = inMonth,
-                        isSelected = date.epochDay == selectedDay,
-                        isToday = date.epochDay == todayDay,
-                        data = dataFor(date.epochDay),
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelectDay(date.epochDay) },
-                    )
+                for (col in 0 until 7) {
+                    val index = week * 7 + col
+                    val dayNumber = index - offset + 1
+                    if (dayNumber in 1..monthLength) {
+                        val epochDay = monthStart + (dayNumber - 1)
+                        DayCell(
+                            colors = colors,
+                            dayNumber = dayNumber,
+                            isSelected = epochDay == selectedDay,
+                            isToday = epochDay == todayDay,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSelectDay(epochDay) },
+                        )
+                    } else {
+                        // Out-of-month cells stay blank, as in the reference.
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -542,96 +609,77 @@ private fun MonthGrid(
 @Composable
 private fun DayCell(
     colors: AppColors,
-    date: CalendarDate,
-    inMonth: Boolean = true,
+    dayNumber: Int,
     isSelected: Boolean,
     isToday: Boolean,
-    data: CalendarDayData,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val isHoliday = inMonth && data.occasions.any { it.template.officialHoliday }
-    val dayColor = when {
-        isToday -> colors.buttonText
-        !inMonth -> colors.muted.copy(alpha = 0.45f)
-        isHoliday -> colors.accent2
+    val textColor = when {
+        isSelected -> colors.buttonText
+        isToday -> colors.accent1
         else -> colors.ink
     }
-    Column(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (isToday) colors.accent1 else Color.Transparent)
-            .then(if (isSelected && !isToday) Modifier.border(1.5.dp, colors.accent1, RoundedCornerShape(12.dp)) else Modifier)
-            .clickable { onClick() }
-            .padding(top = 5.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    Box(
+        modifier = modifier.height(34.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = faNum(date.day),
-            color = dayColor,
-            fontSize = 15.sp,
-            fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
-        )
-        Spacer(Modifier.height(3.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            if (data.occurrences.isNotEmpty()) {
-                DayDot(if (isToday) colors.buttonText else colors.accent1)
-            }
-            if (data.tasks.isNotEmpty()) {
-                DayDot(if (isToday) colors.buttonText else colors.accent2)
-            }
-            if (data.occasions.isNotEmpty()) {
-                DayDot(if (isToday) colors.buttonText else colors.gold)
-            }
+        Box(
+            modifier = Modifier
+                .size(width = 38.dp, height = 30.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (isSelected) colors.accent1 else Color.Transparent)
+                .then(
+                    if (isToday && !isSelected) {
+                        Modifier.border(1.dp, colors.accent1.copy(alpha = 0.6f), RoundedCornerShape(50))
+                    } else {
+                        Modifier
+                    }
+                )
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = faNum(dayNumber),
+                color = textColor,
+                fontSize = 14.sp,
+                fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
+            )
         }
     }
 }
 
-@Composable
-private fun DayDot(color: Color) {
-    Box(
-        Modifier
-            .size(6.dp)
-            .clip(CircleShape)
-            .background(color)
-    )
-}
+// ─── Day tab switcher + agenda ────────────────────────────────────────────────
 
 @Composable
-private fun BottomTabBar(colors: AppColors, selected: MainTab, onSelect: (MainTab) -> Unit) {
-    Spacer(Modifier.height(8.dp))
+private fun DayTabSwitcher(
+    colors: AppColors,
+    selected: DayTab,
+    onSelect: (DayTab) -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(colors.card)
-            .border(1.dp, colors.line, RoundedCornerShape(22.dp))
-            .padding(6.dp),
+            .clip(RoundedCornerShape(50))
+            .background(colors.chip)
+            .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        MainTab.entries.forEach { tab ->
-            val isSelected = tab == selected
-            Column(
+        DayTab.entries.forEach { option ->
+            val isSelected = option == selected
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(50))
                     .background(if (isSelected) colors.accent1 else Color.Transparent)
-                    .clickable { onSelect(tab) }
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .clickable { onSelect(option) }
+                    .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    tab.icon,
-                    contentDescription = tab.labelFa,
-                    tint = if (isSelected) colors.buttonText else colors.muted,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(Modifier.height(3.dp))
                 Text(
-                    text = tab.labelFa,
-                    color = if (isSelected) colors.buttonText else colors.muted,
-                    fontSize = 12.sp,
+                    text = option.labelFa,
+                    color = if (isSelected) colors.buttonText else colors.ink,
+                    fontSize = 14.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                 )
             }
@@ -639,135 +687,153 @@ private fun BottomTabBar(colors: AppColors, selected: MainTab, onSelect: (MainTa
     }
 }
 
-private fun workdaysBetween(fromExclusive: Long, toInclusive: Long): Int {
-    if (toInclusive <= fromExclusive) return 0
-    var count = 0
-    for (day in (fromExclusive + 1)..toInclusive) {
-        // Saturday-first offset 6 == Friday, the Iranian weekend day.
-        if (CalendarConversions.saturdayFirstOffset(day) != 6) count++
-    }
-    return count
-}
-
 @Composable
-private fun SelectedDayStrip(colors: AppColors, epochDay: Long, todayDay: Long) {
-    val weekday = WEEKDAY_NAMES_FA[CalendarConversions.saturdayFirstOffset(epochDay)]
-    val persian = CalendarConversions.fromEpochDay(epochDay, CalendarSystemId.PERSIAN)
-    val greg = CalendarConversions.fromEpochDay(epochDay, CalendarSystemId.GREGORIAN)
-    val hijri = CalendarConversions.fromEpochDay(epochDay, CalendarSystemId.HIJRI)
-    fun slash(d: CalendarDate) = "${faNum(d.year)}/${faNum(d.month)}/${faNum(d.day)}"
-    val diff = epochDay - todayDay
-    val distanceText = when {
-        diff == 0L -> "امروز"
-        diff > 0 -> "فاصله: ${faNum(diff.toInt())} روز (${faNum(workdaysBetween(todayDay, epochDay))} روز کاری)"
-        else -> "فاصله: ${faNum((-diff).toInt())} روز قبل (${faNum(workdaysBetween(epochDay - 1, todayDay))} روز کاری)"
-    }
-    GlassCard(cornerRadius = 20.dp, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp)) {
-            Text(weekday, color = colors.ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text("${slash(persian)} شمسی", color = colors.muted, fontSize = 13.sp)
-            Text("${slash(greg)} میلادی", color = colors.muted, fontSize = 13.sp)
-            Text("${slash(hijri)} قمری", color = colors.muted, fontSize = 13.sp)
-            Spacer(Modifier.height(4.dp))
-            Text(distanceText, color = colors.accent1, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun EventsTabContent(
+private fun MyTasksList(
     colors: AppColors,
-    system: CalendarSystemId,
-    monthStart: Long,
-    monthLength: Int,
-    todayDay: Long,
-    query: String,
-    onQueryChange: (String) -> Unit,
-    dataFor: (Long) -> CalendarDayData,
-    upcoming: List<OccasionOccurrence>,
-    onSelectDay: (Long) -> Unit,
+    zone: ZoneId,
+    data: CalendarDayData,
+    onEventClick: (LocalCalendarEvent) -> Unit,
+    onCompleteTask: (String) -> Unit,
+    onAskAssistant: (String) -> Unit,
 ) {
-    OutlinedTextField(
-        value = query,
-        onValueChange = onQueryChange,
-        label = { Text("جستجو در مناسبت‌ها") },
-        leadingIcon = { Icon(Icons.Default.Search, contentDescription = "جستجو", tint = colors.muted) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(12.dp))
-    if (query.isNotBlank()) {
-        val results = remember(query, todayDay) {
-            OccasionsCatalog.occurrencesBetween(todayDay, todayDay + 365)
-                .filter { it.template.title.contains(query.trim()) }
-        }
-        if (results.isEmpty()) {
-            Text("مناسبتی با این عنوان پیدا نشد.", color = colors.muted)
-        }
-        results.forEach { occ ->
-            val d = CalendarConversions.fromEpochDay(occ.epochDay, CalendarSystemId.PERSIAN)
-            GlassCard(cornerRadius = 16.dp, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectDay(occ.epochDay) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    DayDot(colors.gold)
-                    Spacer(Modifier.size(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(occ.template.title, color = colors.ink, fontWeight = FontWeight.Bold)
-                        Text(
-                            occ.template.category.displayNameFa + " • " + occ.template.confidence.displayNameFa,
-                            color = colors.muted, fontSize = 11.sp,
-                        )
-                    }
-                    Text(CalendarConversions.formatFa(d), color = colors.muted, fontSize = 12.sp)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-        }
+    val agenda = buildAgenda(data, zone)
+    if (agenda.isEmpty()) {
+        EmptyHint(
+            colors = colors,
+            text = "برای این روز موردی ثبت نشده است.",
+            actionLabel = "پرسش از دستیار",
+            onAction = { onAskAssistant("برنامه امروز من چیست؟") },
+        )
         return
     }
-    var anyShown = false
-    for (offset in 0 until monthLength) {
-        val day = monthStart + offset
-        val data = dataFor(day)
-        if (data.occurrences.isEmpty() && data.tasks.isEmpty() && data.occasions.isEmpty()) continue
-        anyShown = true
-        val date = CalendarConversions.fromEpochDay(day, system)
-        val weekday = WEEKDAY_NAMES_FA[CalendarConversions.saturdayFirstOffset(day)]
-        GlassCard(cornerRadius = 18.dp, modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.fillMaxWidth().clickable { onSelectDay(day) }.padding(14.dp)
-            ) {
-                Text(
-                    "$weekday — ${CalendarConversions.formatFa(date)}",
-                    color = colors.ink, fontWeight = FontWeight.Bold,
-                )
-                data.occasions.forEach { occ ->
-                    Text("• ${occ.template.title}", color = colors.gold, fontSize = 13.sp)
+    agenda.forEach { item ->
+        AgendaCard(
+            colors = colors,
+            title = item.title,
+            trailing = item.timeLabel,
+            dotColor = if (item.kind == AgendaKind.TASK) colors.accent1 else colors.accent2,
+            completed = item.task?.completed == true,
+            onClick = {
+                when {
+                    item.task != null && !item.task.completed -> onCompleteTask(item.task.taskId)
+                    item.event != null -> onEventClick(item.event)
                 }
-                data.occurrences.forEach { occ ->
-                    Text("• ${occ.event.title}", color = colors.accent1, fontSize = 13.sp)
-                }
-                data.tasks.forEach { task ->
-                    Text(
-                        text = "• ${task.title}",
-                        color = if (task.completed) colors.muted else colors.accent2,
-                        fontSize = 13.sp,
-                        textDecoration = if (task.completed) TextDecoration.LineThrough else null,
-                    )
+            },
+        )
+    }
+}
+
+@Composable
+private fun InternationalEventsList(
+    colors: AppColors,
+    occasions: List<OccasionOccurrence>,
+) {
+    if (occasions.isEmpty()) {
+        EmptyHint(
+            colors = colors,
+            text = "مناسبتی برای این روز ثبت نشده است.",
+        )
+        return
+    }
+    occasions.forEach { occ ->
+        AgendaCard(
+            colors = colors,
+            title = occ.template.title,
+            trailing = occ.template.category.displayNameFa,
+            dotColor = colors.gold,
+        )
+    }
+}
+
+@Composable
+private fun AgendaCard(
+    colors: AppColors,
+    title: String,
+    trailing: String,
+    dotColor: Color,
+    completed: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    GlassCard(cornerRadius = 20.dp, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = title,
+                color = if (completed) colors.muted else colors.ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                textDecoration = if (completed) TextDecoration.LineThrough else null,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = trailing,
+                color = colors.muted,
+                fontSize = 13.sp,
+            )
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun EmptyHint(
+    colors: AppColors,
+    text: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    GlassCard(cornerRadius = 20.dp, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+            Text(text, color = colors.muted, fontSize = 13.sp)
+            if (actionLabel != null && onAction != null) {
+                TextButton(onClick = onAction) {
+                    Text(actionLabel, color = colors.accent1, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
     }
-    if (!anyShown) {
-        Text("در این ماه رویدادی ثبت نشده است. با دکمهٔ + رویداد تازه اضافه کنید.", color = colors.muted)
-        Spacer(Modifier.height(10.dp))
-    }
-    UpcomingOccasions(colors, upcoming, todayDay)
 }
+
+private fun buildAgenda(data: CalendarDayData, zone: ZoneId): List<AgendaItem> {
+    val items = ArrayList<AgendaItem>()
+    data.occurrences.forEach { occ ->
+        items.add(
+            AgendaItem(
+                title = occ.event.title,
+                sortMs = occ.startAtEpochMs ?: Long.MIN_VALUE,
+                timeLabel = eventTimeLabel(occ.event, occ, zone),
+                kind = AgendaKind.EVENT,
+                event = occ.event,
+            )
+        )
+    }
+    data.tasks.forEach { task ->
+        items.add(
+            AgendaItem(
+                title = task.title,
+                sortMs = task.atEpochMs ?: Long.MIN_VALUE,
+                timeLabel = task.atEpochMs?.let { formatTimeFa(it, zone) } ?: "تمام‌روز",
+                kind = AgendaKind.TASK,
+                task = task,
+            )
+        )
+    }
+    return items.sortedBy { it.sortMs }
+}
+
+// ─── Prayer times (preserved from the previous screen) ────────────────────────
 
 private fun prayerIcon(id: PrayerTimeId): ImageVector = when (id) {
     PrayerTimeId.IMSAK -> Icons.Default.Brightness3
@@ -803,13 +869,13 @@ private fun PrayerTabContent(
     val weekday = WEEKDAY_NAMES_FA[CalendarConversions.saturdayFirstOffset(epochDay)]
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(weekday, color = colors.ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(weekday, color = colors.ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             Text(
                 CalendarConversions.formatFa(CalendarConversions.fromEpochDay(epochDay, CalendarSystemId.PERSIAN)),
                 color = colors.muted, fontSize = 13.sp,
             )
         }
-        Text(city.nameFa, color = colors.gold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text(city.nameFa, color = colors.gold, fontSize = 14.sp, fontWeight = FontWeight.Bold)
     }
     Spacer(Modifier.height(10.dp))
     Row(
@@ -836,7 +902,7 @@ private fun PrayerTabContent(
     }
     Spacer(Modifier.height(12.dp))
 
-    val now = java.time.LocalTime.now(zone)
+    val now = LocalTime.now(zone)
     val isTodaySelected = gregDate == LocalDate.now(zone)
     val nextId = if (isTodaySelected) {
         PrayerTimeId.entries.firstOrNull { id ->
@@ -921,7 +987,7 @@ private fun MoonPhaseCard(colors: AppColors, date: LocalDate) {
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Canvas(modifier = Modifier.size(56.dp)) {
+            androidx.compose.foundation.Canvas(modifier = Modifier.size(56.dp)) {
                 val radius = size.minDimension / 2f
                 val center = Offset(size.width / 2f, size.height / 2f)
                 drawCircle(color = colors.gold, radius = radius, center = center)
@@ -946,151 +1012,7 @@ private fun MoonPhaseCard(colors: AppColors, date: LocalDate) {
     }
 }
 
-@Composable
-private fun DayPanel(
-    colors: AppColors,
-    epochDay: Long,
-    zone: ZoneId,
-    data: CalendarDayData,
-    onEventClick: (LocalCalendarEvent) -> Unit,
-    onCompleteTask: (String) -> Unit,
-) {
-    GlassCard(cornerRadius = 24.dp, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
-            Text(
-                text = "برنامهٔ روز انتخاب‌شده",
-                color = colors.ink,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(6.dp))
-
-            if (data.occasions.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                data.occasions.forEach { occ ->
-                    val t = occ.template
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        DayDot(colors.gold)
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            text = t.title + if (t.officialHoliday) " (تعطیل رسمی)" else "",
-                            color = if (t.officialHoliday) colors.accent2 else colors.ink,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    Text(
-                        text = t.category.displayNameFa + " • " + t.confidence.displayNameFa +
-                            " • v" + OccasionsCatalog.DATASET_VERSION,
-                        color = colors.muted,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            if (data.occurrences.isEmpty() && data.tasks.isEmpty()) {
-                Text("برای این روز برنامه‌ای ثبت نشده است.", color = colors.muted, fontSize = 13.sp)
-            }
-            data.occurrences.forEach { occ ->
-                val event = occ.event
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onEventClick(event) }
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    DayDot(colors.accent1)
-                    Spacer(Modifier.size(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(event.title, color = colors.ink, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = eventTimeLabel(event, occ, zone),
-                            color = colors.muted,
-                            fontSize = 12.sp,
-                        )
-                        event.location?.let {
-                            Text(it, color = colors.muted, fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-            data.tasks.forEach { task ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(if (task.completed) colors.accent1 else colors.chip)
-                            .clickable(enabled = !task.completed) { onCompleteTask(task.taskId) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (task.completed) {
-                            Icon(Icons.Default.Check, contentDescription = "انجام شد", tint = colors.buttonText, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                    Spacer(Modifier.size(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = task.title,
-                            color = if (task.completed) colors.muted else colors.ink,
-                            fontWeight = FontWeight.Bold,
-                            textDecoration = if (task.completed) TextDecoration.LineThrough else null,
-                        )
-                        Text(
-                            text = (if (task.completed) "انجام‌شده" else "تسک برنامه‌ریز") +
-                                " • " + task.atEpochMs?.let { formatTimeFa(it, zone) }.orEmpty(),
-                            color = colors.muted,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UpcomingOccasions(colors: AppColors, occasions: List<OccasionOccurrence>, todayDay: Long) {
-    if (occasions.isEmpty()) return
-    GlassCard(cornerRadius = 24.dp, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
-            Text("مناسبت‌های پیش رو", color = colors.ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
-            occasions.forEach { occ ->
-                val d = CalendarConversions.fromEpochDay(occ.epochDay, CalendarSystemId.PERSIAN)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    DayDot(colors.gold)
-                    Spacer(Modifier.size(10.dp))
-                    Text(
-                        text = occ.template.title,
-                        color = colors.ink,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(CalendarConversions.formatFa(d), color = colors.muted, fontSize = 12.sp)
-                }
-                if (occ.template.confidence == OccasionConfidence.OFFICIAL_LUNAR_ESTIMATED) {
-                    Text(
-                        text = "تاریخ قمری برآوردی است و ممکن است با اعلام رسمی یک روز فرق کند.",
-                        color = colors.muted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(start = 16.dp),
-                    )
-                }
-            }
-        }
-    }
-}
+// ─── Event editor (unchanged behaviour) ───────────────────────────────────────
 
 private fun formatTimeFa(epochMs: Long, zone: ZoneId): String {
     val t = java.time.Instant.ofEpochMilli(epochMs).atZone(zone).toLocalTime()
@@ -1372,3 +1294,22 @@ private fun ChoiceChip(
     }
 }
 
+// ─── Accessibility: system reduced motion ─────────────────────────────────────
+
+/**
+ * System reduced-motion proxy: an animator duration scale of 0 (accessibility
+ * tooling / developer options) disables the non-essential nav animation.
+ */
+@Composable
+private fun rememberSystemReduceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}

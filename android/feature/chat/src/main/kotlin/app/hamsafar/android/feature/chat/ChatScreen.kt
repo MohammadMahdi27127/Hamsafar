@@ -12,6 +12,8 @@ import app.hamsafar.android.core.designsystem.AppChip
 import app.hamsafar.android.core.designsystem.GlassCard
 import app.hamsafar.android.core.designsystem.GradientButton
 import app.hamsafar.android.core.designsystem.HamsafarAvatarSmall
+import app.hamsafar.android.core.designsystem.HamsafarBottomNav
+import app.hamsafar.android.core.designsystem.HamsafarBottomNavItem
 import app.hamsafar.android.core.designsystem.HamsafarLogo
 import app.hamsafar.android.core.designsystem.HamsafarWordmark
 import app.hamsafar.android.core.designsystem.HamsafarShape
@@ -26,6 +28,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -74,7 +78,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ChatBubble
@@ -82,22 +88,26 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -269,6 +279,8 @@ fun ChatScreen(
     var voiceTarget by remember { mutableStateOf(SttTarget.NONE) }
     var composerBaseText by remember { mutableStateOf("") }
     var ttsPersianAvailable by remember { mutableStateOf<Boolean?>(null) }
+    val reduceMotion = rememberSystemReduceMotion()
+    var speakingMessageId by remember { mutableStateOf<String?>(null) }
 
     val speechController = remember { SpeechRecognitionController(context) }
     val speechSynthesizer = remember { PersianTextToSpeech(context) }
@@ -869,6 +881,47 @@ fun ChatScreen(
         }
     }
 
+    // ── Per-message actions (copy / share / read aloud) ───────────────────────
+
+    fun copyMessageText(text: String) {
+        if (text.isBlank()) return
+        clipManager?.setPrimaryClip(ClipData.newPlainText("Hamsafar", text))
+        scope.launch { snackbarState.showSnackbar("کپی شد") }
+    }
+
+    fun shareMessageText(text: String) {
+        if (text.isBlank()) return
+        val shared = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(shared, "اشتراک‌گذاری پاسخ"))
+        }.onFailure {
+            scope.launch { snackbarState.showSnackbar("برنامه‌ای برای اشتراک‌گذاری پیدا نشد.") }
+        }
+    }
+
+    fun toggleSpeakMessage(messageId: String) {
+        val message = state.messages.firstOrNull {
+            (it as? ChatMessage.Assistant)?.id == messageId
+        } as? ChatMessage.Assistant ?: return
+        if (speakingMessageId == messageId) {
+            speechSynthesizer.stop()
+            speakingMessageId = null
+            return
+        }
+        if (speechSynthesizer.persianAvailable != true) {
+            scope.launch { snackbarState.showSnackbar("موتور خواندن متن فارسی در دسترس نیست.") }
+            return
+        }
+        if (speechSynthesizer.speak(message.text)) {
+            speakingMessageId = messageId
+        } else {
+            scope.launch { snackbarState.showSnackbar("خواندن پاسخ ممکن نشد.") }
+        }
+    }
+
     // ── Voice Mode + attachment handlers ──────────────────────────────────────
 
     fun startVoiceListening() {
@@ -1026,11 +1079,13 @@ fun ChatScreen(
             if (voiceOpen) voiceState = VoiceModeState.SPEAKING
         }
         speechSynthesizer.onDone = {
+            speakingMessageId = null
             if (voiceOpen && voiceState == VoiceModeState.SPEAKING) {
                 voiceState = VoiceTurnLogic.afterSpeech(voiceState)
             }
         }
         speechSynthesizer.onError = {
+            speakingMessageId = null
             if (voiceOpen && (voiceState == VoiceModeState.SPEAKING ||
                     voiceState == VoiceModeState.WAITING_FOR_AI)
             ) {
@@ -1113,15 +1168,11 @@ fun ChatScreen(
     // ── Root layout ────────────────────────────────────────────────────────────
     androidx.activity.compose.BackHandler { handleBack() }
 
-    // The top-bar end icon is a check-in-circle (→ My Tasks) until the first
-    // real message, then it becomes the three-dot chat menu.
-    val chatStarted = state.messages.any { it is ChatMessage.User || it is ChatMessage.Assistant }
-
     AnimatedBackground(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().imePadding()
         ) {
-            // Top bar
+            // Top bar: [menu] [chat | search | calendar] [+]
             ChatTopBar(
                 workspaceMode = if (searchModeActive) ChatWorkspaceMode.SEARCH else workspaceMode,
                 onWorkspaceModeChange = { mode ->
@@ -1143,18 +1194,16 @@ fun ChatScreen(
                         }
                     }
                 },
-                chatStarted = chatStarted,
-                onOpenTasks = onOpenTasks,
+                onNewChatClick = { startNewChatFromMenu() },
                 onChatMenuClick = { showChatMenu = true },
                 onMenuAnchor = { chatMenuAnchor = it },
-                onOpenHistory = onOpenHistory,
             )
 
             // Search-mode indicator strip — shown only when search is active.
             AnimatedVisibility(
                 visible = searchModeActive,
-                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { -it },
-                exit = fadeOut(tween(180)),
+                enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(220)) + slideInVertically(tween(220)) { -it },
+                exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(180)),
             ) {
                 SearchModeBar(onDismiss = {
                     searchModeActive = false
@@ -1186,7 +1235,14 @@ fun ChatScreen(
                         modifier        = Modifier.weight(1f),
                         forceScrollSignal = scrollSignal,
                         isSending       = state.isSending,
+                        reduceMotion    = reduceMotion,
                         onUserTap       = { id, rect -> userMenuAnchor = rect; state = state.copy(selectedMessageId = id, showUserMenu = true) },
+                        onUserEdit      = { id ->
+                            val text = (state.messages.firstOrNull {
+                                (it as? ChatMessage.User)?.id == id
+                            } as? ChatMessage.User)?.text.orEmpty()
+                            state = state.copy(editingMessageId = id, editText = text, showUserMenu = false)
+                        },
                         onAsstTap       = { id, rect -> assistantMenuAnchor = rect; state = state.copy(selectedMessageId = id, showAssistantMenu = true) },
                         questionsAllowed = conversationType == ConversationType.PLANNER,
                         onFeedback      = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
@@ -1200,6 +1256,20 @@ fun ChatScreen(
                         },
                         onDislike  = { id -> state = state.copy(feedbackTargetId = id, showFeedbackSheet = true) },
                         onRegenerate = { startSend(isRetry = true) },
+                        onCopy     = { id ->
+                            val text = (state.messages.firstOrNull {
+                                (it as? ChatMessage.Assistant)?.id == id
+                            } as? ChatMessage.Assistant)?.text.orEmpty()
+                            copyMessageText(text)
+                        },
+                        onShare    = { id ->
+                            val text = (state.messages.firstOrNull {
+                                (it as? ChatMessage.Assistant)?.id == id
+                            } as? ChatMessage.Assistant)?.text.orEmpty()
+                            shareMessageText(text)
+                        },
+                        onSpeak    = { id -> toggleSpeakMessage(id) },
+                        speakingMessageId = speakingMessageId,
                     )
                 }
             }
@@ -1236,6 +1306,7 @@ fun ChatScreen(
                 isSending  = state.isSending,
                 attachments = state.attachments,
                 isComposerListening = voiceTarget == SttTarget.COMPOSER,
+                reduceMotion = reduceMotion,
                 onTextChange = { state = state.copy(inputText = it) },
                 onSend     = { startSend() },
                 onStop     = { stopStreamingAndPersist() },
@@ -1244,10 +1315,36 @@ fun ChatScreen(
                 onAttachmentClick = { openAttachmentPicker() },
                 onRemoveAttachment = { removeAttachment(it) },
             )
+
+            // Bottom navigation, reusing the shared design-system bar. The
+            // chat surface is reached from the home shell; callbacks route
+            // through the host navigator (no local navigation state).
+            HamsafarBottomNav(
+                items = listOf(
+                    HamsafarBottomNavItem(Icons.Default.Home, "خانه"),
+                    HamsafarBottomNavItem(Icons.Default.Assignment, "کارها"),
+                    HamsafarBottomNavItem(Icons.AutoMirrored.Filled.Message, "پیام‌ها"),
+                ),
+                selectedIndex = 0,
+                onSelect = { index ->
+                    when (index) {
+                        0 -> onBack()
+                        1 -> onOpenTasks?.invoke()
+                        else -> Unit // already on the chat surface
+                    }
+                },
+                reduceMotion = reduceMotion,
+            )
         }
 
         // SnackbarHost
-        SnackbarHost(snackbarState, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+        SnackbarHost(
+            snackbarState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 72.dp)
+                .navigationBarsPadding(),
+        )
 
         // User context menu
         if (state.showUserMenu) {
@@ -1308,6 +1405,12 @@ fun ChatScreen(
                     Column(Modifier.padding(8.dp)) {
                         MenuRow(Icons.Default.PictureAsPdf, "خروجی چت به صورت PDF", colors.muted, { exportCurrentChatPdf() })
                         MenuRow(Icons.Default.Add, "چت جدید", colors.accent1, { startNewChatFromMenu() })
+                        onOpenHistory?.let { openHistory ->
+                            MenuRow(Icons.Default.History, "تاریخچه گفتگوها", colors.accent1) {
+                                showChatMenu = false
+                                openHistory()
+                            }
+                        }
                         MenuRow(
                             if (conversationBookmarked) Icons.Default.Star else Icons.Default.StarBorder,
                             if (conversationBookmarked) "برداشتن نشان از چت" else "نشان کردن چت",
@@ -1339,21 +1442,43 @@ fun ChatScreen(
                 onTextChange = { state = state.copy(editText = it) },
                 onSave    = {
                     val eid = state.editingMessageId ?: return@EditMessageOverlay
-                    val editedText = state.editText
+                    val editedText = state.editText.trim()
+                    if (editedText.isEmpty() || state.isSending) return@EditMessageOverlay
                     val editedAt = System.currentTimeMillis()
+                    val editedIndex = state.messages.indexOfFirst {
+                        (it as? ChatMessage.User)?.id == eid
+                    }
+                    if (editedIndex < 0) {
+                        state = state.copy(editingMessageId = null, editText = "")
+                        return@EditMessageOverlay
+                    }
+                    // Drop every message after the edited turn (both in memory
+                    // and in Room) so the regenerated reply is appended cleanly.
                     state = state.copy(
-                        messages = state.messages.map {
-                            if ((it as? ChatMessage.User)?.id == eid) it.copy(text = editedText, editedAt = editedAt) else it
+                        messages = state.messages.take(editedIndex + 1).map {
+                            if ((it as? ChatMessage.User)?.id == eid) {
+                                it.copy(text = editedText, editedAt = editedAt)
+                            } else {
+                                it
+                            }
                         },
-                        editingMessageId = null, editText = "",
+                        editingMessageId = null,
+                        editText = "",
+                        errorMessage = null,
                     )
                     val cid = conversationId
-                    if (cid != null) {
-                        conversationRepository?.let { repo ->
-                            scope.launch { runCatching { repo.updateUserMessage(cid, eid, editedText, editedAt) } }
+                    scope.launch {
+                        if (cid != null) {
+                            conversationRepository?.let { repo ->
+                                runCatching {
+                                    repo.editUserMessageAndTruncate(cid, eid, editedText, editedAt)
+                                }
+                            }
                         }
+                        // Resend the edited turn through the existing pipeline
+                        // (new assistant placeholder + run reconciliation).
+                        startSend(isRetry = true)
                     }
-                    startSend(isRetry = true)
                 },
                 onDismiss = { state = state.copy(editingMessageId = null, editText = "") },
             )
@@ -1536,10 +1661,8 @@ private fun PendingActionCard(
 private fun ChatTopBar(
     workspaceMode: ChatWorkspaceMode,
     onWorkspaceModeChange: (ChatWorkspaceMode) -> Unit,
-    chatStarted: Boolean,
-    onOpenTasks: (() -> Unit)?,
+    onNewChatClick: () -> Unit,
     onChatMenuClick: () -> Unit,
-    onOpenHistory: (() -> Unit)?,
     onMenuAnchor: (Rect) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
@@ -1547,33 +1670,25 @@ private fun ChatTopBar(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Start side (RTL: right): history entry.
+        // Start side (RTL: right): chat options menu. History lives inside
+        // that menu so the top bar keeps the compact design.
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (onOpenHistory != null) {
-                CircleButton(onClick = onOpenHistory) {
-                    Icon(Icons.Default.History, "تاریخچه گفتگوها", tint = colors.ink, modifier = Modifier.size(20.dp))
-                }
+            CircleButton(
+                onClick = onChatMenuClick,
+                modifier = Modifier.onGloballyPositioned { onMenuAnchor(it.boundsInWindow()) },
+            ) {
+                Icon(Icons.Default.Menu, "گزینه‌های گفتگو", tint = colors.ink, modifier = Modifier.size(20.dp))
             }
         }
-        // Mode selector, exactly centered.
+        // Mode selector, exactly centered: chat | search | calendar.
         WorkspaceModeSelector(
             mode = workspaceMode,
             onModeChange = onWorkspaceModeChange,
         )
-        // End side (RTL: left): check-in-circle → My Tasks before the chat
-        // starts; three-dot chat menu once the conversation has begun.
+        // End side (RTL: left): new chat.
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-            if (chatStarted) {
-                CircleButton(
-                    onClick = onChatMenuClick,
-                    modifier = Modifier.onGloballyPositioned { onMenuAnchor(it.boundsInWindow()) },
-                ) {
-                    Icon(Icons.Default.MoreVert, "گزینه‌های گفتگو", tint = colors.ink, modifier = Modifier.size(20.dp))
-                }
-            } else if (onOpenTasks != null) {
-                CircleButton(onClick = onOpenTasks) {
-                    Icon(Icons.Default.CheckCircle, "کارهای من", tint = colors.accent1, modifier = Modifier.size(20.dp))
-                }
+            CircleButton(onClick = onNewChatClick) {
+                Icon(Icons.Default.Add, "گفتگوی جدید", tint = colors.ink, modifier = Modifier.size(22.dp))
             }
         }
     }
@@ -1593,7 +1708,7 @@ private fun WorkspaceModeSelector(
     Row(
         modifier = Modifier
             .clip(HamsafarShape.full)
-            .background(colors.card.copy(alpha = 0.55f))
+            .background(colors.card.copy(alpha = 0.85f))
             .border(1.dp, colors.line.copy(alpha = 0.6f), HamsafarShape.full)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1773,6 +1888,12 @@ private fun MessageList(
     onLike: (String) -> Unit,
     onDislike: (String) -> Unit,
     onRegenerate: () -> Unit,
+    onUserEdit: (String) -> Unit = {},
+    onCopy: (String) -> Unit = {},
+    onShare: (String) -> Unit = {},
+    onSpeak: (String) -> Unit = {},
+    speakingMessageId: String? = null,
+    reduceMotion: Boolean = false,
 ) {
     val colors = LocalAppColors.current
     val listState = rememberLazyListState()
@@ -1904,9 +2025,17 @@ private fun MessageList(
                     is ChatMessage.System    -> m.timestamp.toString()
                 }
             }) { index, msg ->
-                AnimatedVisibility(visible = true, enter = fadeIn(tween(300)) + slideInVertically { it / 2 }) {
+                AnimatedVisibility(
+                    visible = true,
+                    enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(300)) + slideInVertically { it / 2 },
+                ) {
                     when (msg) {
-                        is ChatMessage.User      -> UserBubble(msg, onTap = { onUserTap(msg.id, bubbleBounds[msg.id]) }, onBounds = { bubbleBounds[msg.id] = it })
+                        is ChatMessage.User      -> UserBubble(
+                            msg,
+                            onTap = { onUserTap(msg.id, bubbleBounds[msg.id]) },
+                            onBounds = { bubbleBounds[msg.id] = it },
+                            onEdit = { onUserEdit(msg.id) },
+                        )
                         is ChatMessage.Assistant -> AssistantBubble(
                             msg,
                             questionsEnabled = questionsAllowed && index == lastAssistantIndex && !isSending,
@@ -1917,6 +2046,11 @@ private fun MessageList(
                             onLike = { onLike(msg.id) },
                             onDislike = { onDislike(msg.id) },
                             onRegenerate = onRegenerate,
+                            onCopy = { onCopy(msg.id) },
+                            onShare = { onShare(msg.id) },
+                            onSpeak = { onSpeak(msg.id) },
+                            isSpeaking = speakingMessageId == msg.id,
+                            reduceMotion = reduceMotion,
                         )
                         is ChatMessage.System    -> SystemBubble(msg)
                     }
@@ -1927,8 +2061,8 @@ private fun MessageList(
         AnimatedVisibility(
             visible = !follow && messages.isNotEmpty(),
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-            enter = fadeIn(tween(200)) + slideInVertically { it },
-            exit = fadeOut(tween(150)),
+            enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(200)) + slideInVertically { it },
+            exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(150)),
         ) {
             Row(
                 modifier = Modifier.clip(HamsafarShape.full)
@@ -1951,25 +2085,32 @@ private fun MessageList(
 // ─── Bubble components ────────────────────────────────────────────────────────
 
 @Composable
-private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit, onBounds: (Rect) -> Unit = {}) {
+private fun UserBubble(
+    msg: ChatMessage.User,
+    onTap: () -> Unit,
+    onBounds: (Rect) -> Unit = {},
+    onEdit: () -> Unit = {},
+) {
     val colors = LocalAppColors.current
-    val grad   = Brush.linearGradient(listOf(Color(0xFF6D28D9), Color(0xFFA21CAF), Color(0xFFBE185D)))
+    // Violet→indigo gradient from the chat design.
+    val grad   = Brush.linearGradient(listOf(Color(0xFF7C5CFC), Color(0xFF6366F1)))
     val isQuestionAnswer = msg.text.startsWith("پاسخ به سؤال:")
     val windowWidth = with(LocalDensity.current) {
         LocalWindowInfo.current.containerSize.width.toDp()
     }
 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        Box(
+        Column(
             modifier = Modifier.widthIn(
                 max = if (isQuestionAnswer) windowWidth * 0.94f else 320.dp
             ).padding(start = if (isQuestionAnswer) 24.dp else 48.dp)
                 .onGloballyPositioned { onBounds(it.boundsInWindow()) }
-                .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
+                .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) },
+            horizontalAlignment = Alignment.End,
         ) {
             Column(
                 modifier = Modifier.clip(
-                    RoundedCornerShape(topStart = 22.dp, topEnd = 4.dp, bottomStart = 22.dp, bottomEnd = 22.dp)
+                    RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
                 ).background(grad).padding(14.dp)
             ) {
                 ChatMarkdown(text = msg.text, textColor = Color.White, isUser = true)
@@ -2020,6 +2161,22 @@ private fun UserBubble(msg: ChatMessage.User, onTap: () -> Unit, onBounds: (Rect
                     Text("ویرایش‌شده", color = Color.White.copy(0.6f), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
                 }
             }
+            // Small edit affordance under the sent bubble.
+            Box(
+                modifier = Modifier
+                    .padding(top = 2.dp, end = 2.dp)
+                    .size(28.dp)
+                    .clip(HamsafarShape.full)
+                    .clickable(onClick = onEdit),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Default.Edit,
+                    contentDescription = "ویرایش پیام",
+                    tint = colors.muted,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
     }
 }
@@ -2033,22 +2190,31 @@ private fun AssistantBubble(
     onLike: () -> Unit,
     onDislike: () -> Unit,
     onRegenerate: () -> Unit,
+    onCopy: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onSpeak: () -> Unit = {},
+    isSpeaking: Boolean = false,
     showQuestions: Boolean = true,
+    reduceMotion: Boolean = false,
     onBounds: (Rect) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
-    val grad   = Brush.verticalGradient(listOf(colors.accent1, colors.accent2))
 
     // Calm typewriter reveal: the text advances continuously at a gentle
     // character rate and is only committed on word boundaries, so Persian
     // glyph shaping stays intact and layout updates once per word instead of
     // reshaping on every character. Completed history messages start full.
+    // With reduced motion the reveal is skipped and the text appears at once.
     val currentText by rememberUpdatedState(msg.text)
     val currentStreaming by rememberUpdatedState(msg.isStreaming)
     var revealedChars by remember(msg.id) {
-        mutableIntStateOf(if (msg.isStreaming) 0 else msg.text.length)
+        mutableIntStateOf(if (msg.isStreaming && !reduceMotion) 0 else msg.text.length)
     }
-    LaunchedEffect(msg.id) {
+    LaunchedEffect(msg.id, reduceMotion) {
+        if (reduceMotion) {
+            revealedChars = currentText.length
+            return@LaunchedEffect
+        }
         var progress = revealedChars.toFloat()
         var lastFrameMs = -1L
         while (revealedChars < currentText.length || currentStreaming) {
@@ -2066,10 +2232,14 @@ private fun AssistantBubble(
             if (nextReveal != revealedChars) revealedChars = nextReveal
         }
     }
+    // When reduced motion is on and the text grows, show it immediately.
+    LaunchedEffect(currentText, reduceMotion) {
+        if (reduceMotion) revealedChars = currentText.length
+    }
     val revealedSafe = revealedChars.coerceIn(0, msg.text.length)
     val shownText = msg.text.substring(0, revealedSafe)
     val fullyRevealed = revealedSafe >= msg.text.length
-    val printing = msg.isStreaming || !fullyRevealed
+    val printing = !reduceMotion && (msg.isStreaming || !fullyRevealed)
 
     val parsed = remember(msg.id, msg.text, msg.isStreaming) {
         if (msg.isStreaming) {
@@ -2078,8 +2248,8 @@ private fun AssistantBubble(
             StructuredQuestionParser.parse(msg.text, msg.id)
         }
     }
-    val displayText = if (fullyRevealed) parsed.displayText else shownText
-    val visibleQuestions = if (showQuestions && fullyRevealed) parsed.questions else emptyList()
+    val displayText = if (fullyRevealed || reduceMotion) parsed.displayText else shownText
+    val visibleQuestions = if (showQuestions && (fullyRevealed || reduceMotion)) parsed.questions else emptyList()
     val hasQuestions = visibleQuestions.isNotEmpty()
 
     Row(
@@ -2087,38 +2257,28 @@ private fun AssistantBubble(
         horizontalArrangement = Arrangement.Start,
         verticalAlignment = Alignment.Top,
     ) {
-        HamsafarAvatarSmall(size = 26.dp, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
         Box(
-            modifier = (if (hasQuestions) Modifier.weight(1f) else Modifier.widthIn(max = 320.dp).fillMaxWidth().padding(end = 48.dp))
+            modifier = (if (hasQuestions) Modifier.weight(1f) else Modifier.fillMaxWidth())
                 .onGloballyPositioned { onBounds(it.boundsInWindow()) }
                 .pointerInput(Unit) { detectTapGestures(onTap = { onTap() }, onLongPress = { onTap() }) }
         ) {
-            Column {
             GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp, glowColor = colors.accent1) {
-                Column(Modifier.padding(14.dp)) {
-                    // Header
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Left gold bar
-                        Box(Modifier.width(3.dp).height(18.dp).clip(HamsafarShape.full).background(
-                            Brush.verticalGradient(listOf(colors.gold, colors.accent2))
-                        ))
-                        Spacer(Modifier.width(8.dp))
-                        Text("هم‌سفر", color = colors.gold, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                        if (msg.isStreaming) {
-                            Spacer(Modifier.width(8.dp))
-                            StreamingIndicator()
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    if (msg.isStreaming || msg.isStopped) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (msg.isStreaming) StreamingIndicator(reduceMotion)
+                            if (msg.isStopped) {
+                                if (msg.isStreaming) Spacer(Modifier.width(6.dp))
+                                Text("متوقف شد", color = colors.muted, fontSize = 10.sp)
+                            }
                         }
-                        if (msg.isStopped) {
-                            Spacer(Modifier.width(8.dp))
-                            Text("متوقف شد", color = colors.muted, fontSize = 10.sp)
-                        }
+                        Spacer(Modifier.height(4.dp))
                     }
-                    Spacer(Modifier.height(6.dp))
                     if (displayText.isNotBlank()) {
-                        val renderedText = if (printing) "$displayText ▎" else displayText
+                        val renderedText = if (printing && !msg.isStreaming) "$displayText ▎" else displayText
                         ChatMarkdown(text = renderedText, textColor = colors.ink)
                     } else if (msg.isStreaming) {
-                        AnalyzingPlaceholder()
+                        AnalyzingPlaceholder(reduceMotion = reduceMotion)
                     } else {
                         Text("…", color = colors.ink, fontSize = 15.sp, lineHeight = 29.sp)
                     }
@@ -2132,36 +2292,62 @@ private fun AssistantBubble(
                             onSubmit = { submission -> onQuestionSubmit(msg.id, question, submission) },
                         )
                     }
+                    // Action row inside the answer card, shown once the answer
+                    // has finished streaming and printing.
+                    if (!printing) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val likeColor = if (msg.feedback == true) colors.accent1 else colors.muted
+                            val dislikeColor = if (msg.feedback == false) MaterialTheme.colorScheme.error else colors.muted
+                            // RTL order (visual right→left): copy, like, dislike,
+                            // regenerate, read aloud, share.
+                            AssistantActionIcon(Icons.Default.ContentCopy, "کپی پاسخ", colors.muted, onCopy)
+                            AssistantActionIcon(Icons.Default.ThumbUp, "پسندیدم", likeColor, onLike)
+                            AssistantActionIcon(Icons.Default.ThumbDown, "نپسندیدم", dislikeColor, onDislike)
+                            AssistantActionIcon(Icons.Default.Refresh, "تولید مجدد پاسخ", colors.muted, onRegenerate)
+                            AssistantActionIcon(
+                                Icons.Default.VolumeUp,
+                                if (isSpeaking) "توقف خواندن" else "خواندن پاسخ",
+                                if (isSpeaking) colors.accent1 else colors.muted,
+                                onSpeak,
+                            )
+                            AssistantActionIcon(Icons.Default.Share, "اشتراک‌گذاری پاسخ", colors.muted, onShare)
+                        }
+                    }
                 }
-            }
-
-            // Action bar below the answer bubble (never inside it), shown
-            // once the answer has finished streaming and printing.
-            if (!printing) {
-                Row(
-                    modifier = Modifier.padding(start = 6.dp, top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    val likeColor = if (msg.feedback == true) colors.accent1 else colors.muted
-                    val dislikeColor = if (msg.feedback == false) MaterialTheme.colorScheme.error else colors.muted
-                    IconButton(onClick = onLike, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.ThumbUp, "پسندیدم", tint = likeColor, modifier = Modifier.size(16.dp))
-                    }
-                    IconButton(onClick = onDislike, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.ThumbDown, "نپسندیدم", tint = dislikeColor, modifier = Modifier.size(16.dp))
-                    }
-                    IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.Refresh, "از سرگیری", tint = colors.muted, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
             }
         }
     }
 }
 
 @Composable
-private fun StreamingIndicator() {
+private fun AssistantActionIcon(
+    icon: ImageVector,
+    description: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(HamsafarShape.full)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, description, tint = tint, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun StreamingIndicator(reduceMotion: Boolean = false) {
+    if (reduceMotion) {
+        Text("●", color = LocalAppColors.current.accent1, fontSize = 10.sp)
+        return
+    }
     val transition = rememberInfiniteTransition(label = "spin")
     val alpha by transition.animateFloat(0.3f, 1f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "a")
     Text("●", color = LocalAppColors.current.accent1.copy(alpha), fontSize = 10.sp)
@@ -2169,8 +2355,17 @@ private fun StreamingIndicator() {
 
 /** Shimmering "analyzing" text shown while the answer has not produced text yet. */
 @Composable
-private fun AnalyzingPlaceholder() {
+private fun AnalyzingPlaceholder(reduceMotion: Boolean = false) {
     val colors = LocalAppColors.current
+    if (reduceMotion) {
+        Text(
+            text = "در حال تحلیل پیام‌ها…",
+            color = colors.muted,
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.sp,
+        )
+        return
+    }
     val transition = rememberInfiniteTransition(label = "analyzing")
     val sweep by transition.animateFloat(
         initialValue = 0f,
@@ -2226,12 +2421,19 @@ private fun ChatInputBar(
     onMicClick: () -> Unit,
     onAttachmentClick: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
+    reduceMotion: Boolean = false,
 ) {
-    val colors    = LocalAppColors.current
-    val transition = rememberInfiniteTransition(label = "border")
-    // Rotating border sweep (8s)
-    val sweep by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(8000, easing = LinearEasing), RepeatMode.Restart), label = "s")
+    val colors = LocalAppColors.current
     val action = ChatStateLogic.composerAction(isSending = isSending, text = text)
+    val stopAlpha: Float = if (reduceMotion) 1f else {
+        val transition = rememberInfiniteTransition(label = "p")
+        val animated by transition.animateFloat(
+            0.6f, 1f,
+            infiniteRepeatable(tween(1400), RepeatMode.Reverse),
+            label = "pa",
+        )
+        animated
+    }
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
         // Selected attachments (metadata only; bytes stay in content URIs).
@@ -2296,7 +2498,7 @@ private fun ChatInputBar(
                                 when {
                                     isSending -> "هم‌سفر در حال پاسخ است…"
                                     isComposerListening -> "در حال شنیدن…"
-                                    else -> "برای هم‌سفر بنویس…"
+                                    else -> "هرچه می‌خواهی بپرس"
                                 },
                                 color = colors.muted, fontSize = 14.sp,
                             )
@@ -2328,11 +2530,10 @@ private fun ChatInputBar(
             ) {
                 when (action) {
                     ChatComposerAction.STOP -> {
-                        // Stop button (pulsing)
-                        val alpha by rememberInfiniteTransition(label = "p").animateFloat(0.6f, 1f, infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "pa")
+                        // Stop button (pulsing unless reduced motion is on)
                         Box(
                             modifier = Modifier.fillMaxSize().background(
-                                Brush.radialGradient(listOf(colors.accent1.copy(alpha), colors.accent2.copy(alpha)))
+                                Brush.radialGradient(listOf(colors.accent1.copy(stopAlpha), colors.accent2.copy(stopAlpha)))
                             ),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2661,8 +2862,11 @@ private fun BoxScope.FeedbackSheet(
                         inner()
                     },
                 )
+                // No backend feedback endpoint exists yet and there is no
+                // durable feedback table, so we only keep this in the current
+                // session and say so instead of claiming it was saved.
                 Text(
-                    "بازخورد تو روی همین گوشی ذخیره می‌شود.",
+                    "بازخورد فعلاً فقط در همین نشست نگه داشته می‌شود.",
                     color = colors.muted, fontSize = 11.sp,
                     modifier = Modifier.padding(top = 8.dp),
                 )
@@ -2679,6 +2883,25 @@ private fun BoxScope.FeedbackSheet(
 
 private class ScrollGate {
     var depth: Int = 0
+}
+
+/**
+ * System reduced-motion proxy: an animator duration scale of 0 (accessibility
+ * tooling / developer options) disables the decorative chat animations while
+ * keeping every action usable.
+ */
+@Composable
+private fun rememberSystemReduceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
 }
 
 private fun ChatRecoveryResult.WaitingForUser.toPendingConfirmation() = PendingConfirmation(
