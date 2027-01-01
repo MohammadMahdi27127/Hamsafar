@@ -34,7 +34,6 @@ response are ignored rather than guessing batching semantics.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
 from collections.abc import Mapping
@@ -111,27 +110,112 @@ def _permission_denial_recovery(reasons) -> tuple[str, str] | None:
     return mapped
 
 
+_REDACTED = "«محرمانه»"
+_MAX_SUMMARY_CHARS = 400
+_MAX_VALUE_CHARS = 80
+_MAX_ITEMS = 5
+_MAX_DEPTH = 2
+
+# Key-name signals that a value must never be displayed verbatim: credentials,
+# tokens, secrets and similar authorization material.
+_SENSITIVE_KEY_TOKENS = frozenset({
+    "token", "secret", "password", "passwd", "credential", "credentials",
+    "authorization", "auth", "apikey", "api_key", "otp", "pin", "cookie",
+    "signature", "session", "privatekey", "private",
+})
+# Exact keys that carry raw extracted content (message bodies / text payloads).
+# These are never needed verbatim to understand the operation. Filter-style
+# keys such as ``body_contains`` or ``sender_contains`` are user-supplied
+# search phrases and stay visible.
+_CONTENT_KEYS = frozenset({
+    "body", "content", "raw", "raw_body", "raw_text", "message_body",
+    "sms_body", "text_content", "message_content",
+})
+# Persian operation labels for the user-facing confirmation card. Unknown tools
+# keep their canonical id so the user still sees exactly what will run.
+_OPERATION_LABELS = {
+    "scanner.open_app": "اجرای برنامه",
+    "scanner.open_app_settings": "باز کردن تنظیمات برنامه",
+    "sms.read_messages": "خواندن پیامک‌ها",
+    "scanner.get_usage_stats": "بررسی آمار استفاده از برنامه‌ها",
+    "scanner.find_large_files": "جستجوی فایل‌های بزرگ",
+    "scanner.find_old_files": "جستجوی فایل‌های قدیمی",
+    "scanner.get_device_info": "دریافت اطلاعات دستگاه",
+    "scanner.list_installed_apps": "فهرست برنامه‌های نصب‌شده",
+    "planner.create_task_proposal": "ساخت پیش‌نویس کار",
+}
+
+
+def _key_is_sensitive(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    if normalized in _CONTENT_KEYS or normalized in _SENSITIVE_KEY_TOKENS:
+        return True
+    return any(part in _SENSITIVE_KEY_TOKENS for part in normalized.split("_"))
+
+
+def _render_scalar(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > _MAX_VALUE_CHARS:
+        return f"{text[:_MAX_VALUE_CHARS]}… (+{len(text) - _MAX_VALUE_CHARS} نویسه)"
+    return text
+
+
+def _render_argument(key: str, value, depth: int) -> str:
+    if _key_is_sensitive(key):
+        return _REDACTED
+    if isinstance(value, Mapping):
+        if depth >= _MAX_DEPTH:
+            return "{…}"
+        return _render_mapping(value, depth + 1)
+    if isinstance(value, (list, tuple)):
+        if depth >= _MAX_DEPTH:
+            return "[…]"
+        items = [str(_render_argument(str(index), item, depth + 1)) for index, item in enumerate(list(value)[:_MAX_ITEMS])]
+        rendered = "، ".join(items)
+        remaining = len(value) - _MAX_ITEMS
+        if remaining > 0:
+            rendered = f"{rendered} … (+{remaining} مورد نمایش داده نشده)"
+        return f"[{rendered}]"
+    return _render_scalar(value)
+
+
+def _render_mapping(arguments: Mapping, depth: int = 0) -> str:
+    parts: list[str] = []
+    for key in sorted(arguments, key=lambda item: str(item)):
+        rendered = _render_argument(str(key), arguments[key], depth)
+        parts.append(f"{key}={rendered}")
+    return "; ".join(parts)
+
+
 def _confirmation_display_summary(manifest, arguments) -> str:
-    """User-facing confirmation summary: operation + exact bounded parameters.
+    """User-facing confirmation summary: operation + redacted parameters.
 
     The confirmation card is the authoritative review point for the sensitive
-    operation, so it shows the tool identity and the exact arguments the
-    backend will dispatch (the same payload the input hash binds). Values are
-    bounded so an oversized payload cannot flood the UI.
+    operation, so it shows the (Persian) operation label, the canonical tool
+    identity/target and the operation parameters. Safety comes from explicit
+    redaction of credentials/secrets/raw content and from marking every
+    shortened or omitted value — never from truncating the rendered string.
+    The summary is display-only: the dispatched input payload and its hash are
+    the untouched original arguments.
     """
+    label = _OPERATION_LABELS.get(manifest.tool_name, manifest.tool_name)
+    header = f"{label} ({manifest.tool_name}@{manifest.tool_version}, {manifest.execution_target})"
     try:
-        rendered = json.dumps(
-            dict(arguments or {}), ensure_ascii=False, sort_keys=True,
-            separators=(",", ":"),
-        )
-    except (TypeError, ValueError):
-        rendered = "{}"
-    if len(rendered) > 200:
-        rendered = rendered[:197] + "..."
-    return (
-        f"{manifest.tool_name}@{manifest.tool_version} "
-        f"({manifest.execution_target}): {rendered}"
-    )
+        rendered = _render_mapping(arguments if isinstance(arguments, Mapping) else {})
+    except Exception:
+        rendered = ""
+    if not rendered:
+        rendered = "بدون پارامتر اضافه"
+    summary = f"{header}: {rendered}"
+    if len(summary) > _MAX_SUMMARY_CHARS:
+        summary = summary[:_MAX_SUMMARY_CHARS] + "…"
+    return summary
 
 
 class CentralAgent:

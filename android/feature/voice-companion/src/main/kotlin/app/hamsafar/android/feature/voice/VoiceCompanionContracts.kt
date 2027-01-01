@@ -286,12 +286,30 @@ sealed interface VoiceRecoveryResult {
     data class Reply(val text: String) : VoiceRecoveryResult
     data class Confirmation(val pending: VoicePendingConfirmation) : VoiceRecoveryResult
     data class DeviceAction(val summary: String, val pending: VoicePendingConfirmation?) : VoiceRecoveryResult
-    data class Failure(val message: String) : VoiceRecoveryResult
+    /**
+     * [unreachable] distinguishes a network/offline failure (keep the current
+     * confirmation and allow retry) from an authoritative terminal answer
+     * (run gone / expired / invalid).
+     */
+    data class Failure(val message: String, val unreachable: Boolean = false) : VoiceRecoveryResult
 }
+
+/** Typed submission outcome for a pending confirmation decision. */
+enum class VoiceConfirmationSubmission { ACCEPTED, CONFLICT, NOT_DELIVERED }
 
 interface VoiceConversationGateway {
     fun streamResponse(transcript: String): kotlinx.coroutines.flow.Flow<VoiceConversationEvent>
     suspend fun resolveConfirmation(approve: Boolean): Boolean
+
+    /**
+     * Typed approve/reject submission. The default keeps legacy Boolean
+     * semantics; the production gateway distinguishes an expired/stale
+     * decision (CONFLICT, reconcile via recovery) from a network failure
+     * (NOT_DELIVERED, keep the confirmation and retry).
+     */
+    suspend fun submitConfirmation(approve: Boolean): VoiceConfirmationSubmission =
+        if (resolveConfirmation(approve)) VoiceConfirmationSubmission.ACCEPTED
+        else VoiceConfirmationSubmission.NOT_DELIVERED
 
     /** Reset only the active voice conversation identity; no run is replayed. */
     fun startNewConversation() = Unit

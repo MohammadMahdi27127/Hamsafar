@@ -383,6 +383,59 @@ class BackendChatCompletionProviderLifecycleTest {
     }
 
     @Test
+    fun `submitDecision maps authoritative conflict statuses to CONFLICT`() = runBlocking {
+        for (status in listOf(403, 404, 409, 410, 412, 422)) {
+            val transport = LifecycleFakeTransport {
+                AppResult.Success(ApiResponse(status, """{"error":"state conflict"}"""))
+            }
+            val provider = BackendChatCompletionProvider(transport, sleeper = {})
+            assertEquals(
+                "status=$status",
+                ConfirmationDecisionResult.CONFLICT,
+                provider.submitDecision(true, "inv-1", "conf-1", "hash-1", "tok-1"),
+            )
+        }
+    }
+
+    @Test
+    fun `submitDecision maps server and transport failures to NOT_DELIVERED`() = runBlocking {
+        val serverError = LifecycleFakeTransport {
+            AppResult.Success(ApiResponse(500, """{"error":"server error"}"""))
+        }
+        assertEquals(
+            ConfirmationDecisionResult.NOT_DELIVERED,
+            BackendChatCompletionProvider(serverError, sleeper = {})
+                .submitDecision(true, "inv-1", "conf-1", "hash-1", null),
+        )
+        val offline = LifecycleFakeTransport {
+            AppResult.Failure(AppError("network", "offline", retryable = true))
+        }
+        assertEquals(
+            ConfirmationDecisionResult.NOT_DELIVERED,
+            BackendChatCompletionProvider(offline, sleeper = {})
+                .submitDecision(false, "inv-1", "conf-1", "hash-1", null),
+        )
+    }
+
+    @Test
+    fun `submitDecision maps 2xx to ACCEPTED for both directions`() = runBlocking {
+        for (approve in listOf(true, false)) {
+            val transport = LifecycleFakeTransport {
+                AppResult.Success(ApiResponse(200, """{"status":"ok"}"""))
+            }
+            val provider = BackendChatCompletionProvider(transport, sleeper = {})
+            assertEquals(
+                ConfirmationDecisionResult.ACCEPTED,
+                provider.submitDecision(approve, "inv-1", "conf-1", "hash-1", "tok-1"),
+            )
+            assertEquals(
+                if (approve) "confirm" else "reject",
+                transport.requests.single().path.substringAfterLast("/"),
+            )
+        }
+    }
+
+    @Test
     fun `device result helper sends canonical status claim and rejects unknown status`() = runBlocking {
         val transport = LifecycleFakeTransport { AppResult.Success(ApiResponse(200, "{}")) }
         val provider = BackendChatCompletionProvider(transport)

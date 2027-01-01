@@ -285,7 +285,9 @@ class BackendChatCompletionProvider(
         confirmationId: String,
         inputHash: String,
         token: String?,
-    ): Boolean = postConfirmationDecision(invocationId, confirmationId, inputHash, token, confirm = true)
+    ): Boolean = postConfirmationDecision(
+        invocationId, confirmationId, inputHash, token, confirm = true,
+    ) == ConfirmationDecisionResult.ACCEPTED
 
     /**
      * Reject a pending tool invocation.
@@ -298,14 +300,34 @@ class BackendChatCompletionProvider(
         confirmationId: String,
         inputHash: String,
         token: String?,
-    ): Boolean = postConfirmationDecision(invocationId, confirmationId, inputHash, token, confirm = false)
+    ): Boolean = postConfirmationDecision(
+        invocationId, confirmationId, inputHash, token, confirm = false,
+    ) == ConfirmationDecisionResult.ACCEPTED
+
+    /**
+     * Typed decision submission. 4xx (token mismatch, expired, already
+     * resolved / invocation no longer awaiting) is [ConfirmationDecisionResult.CONFLICT]
+     * so the caller reconciles with the authoritative recovery endpoint
+     * instead of resubmitting a dead token; transport/5xx failures are
+     * retryable [ConfirmationDecisionResult.NOT_DELIVERED].
+     */
+    override suspend fun submitDecision(
+        approve: Boolean,
+        invocationId: String,
+        confirmationId: String,
+        inputHash: String,
+        token: String?,
+    ): ConfirmationDecisionResult = postConfirmationDecision(
+        invocationId, confirmationId, inputHash, token, confirm = approve,
+    )
+
     private suspend fun postConfirmationDecision(
         invocationId: String,
         confirmationId: String,
         inputHash: String,
         token: String?,
         confirm: Boolean,
-    ): Boolean {
+    ): ConfirmationDecisionResult {
         val body = JSONObject()
             .put("confirmation_id", confirmationId)
             .put("input_hash", inputHash)
@@ -322,8 +344,14 @@ class BackendChatCompletionProvider(
             ),
         )
         return when (result) {
-            is AppResult.Success -> result.value.statusCode in 200..299
-            is AppResult.Failure -> false
+            is AppResult.Success -> when (result.value.statusCode) {
+                in 200..299 -> ConfirmationDecisionResult.ACCEPTED
+                // Authoritative state disagrees with this decision: expired,
+                // stale token, already resolved or not awaiting confirmation.
+                403, 404, 409, 410, 412, 422 -> ConfirmationDecisionResult.CONFLICT
+                else -> ConfirmationDecisionResult.NOT_DELIVERED
+            }
+            is AppResult.Failure -> ConfirmationDecisionResult.NOT_DELIVERED
         }
     }
 

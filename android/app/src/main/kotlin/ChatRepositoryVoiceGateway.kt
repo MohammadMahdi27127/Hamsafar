@@ -3,11 +3,13 @@ package app.hamsafar.android
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
+import app.hamsafar.android.core.network.ConfirmationDecisionResult
 import app.hamsafar.android.core.network.VoiceConversationStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.chat.PendingConfirmation
 import app.hamsafar.android.feature.voice.VoiceConversationEvent
 import app.hamsafar.android.feature.voice.VoiceConversationGateway
+import app.hamsafar.android.feature.voice.VoiceConfirmationSubmission
 import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
 import app.hamsafar.android.feature.voice.VoicePendingConfirmation
 import app.hamsafar.android.feature.voice.VoiceRecoveryResult
@@ -178,21 +180,31 @@ class ChatRepositoryVoiceGateway(
         reconcile(id, stopOnDeviceAction = true, scope = snapshot)
     }
 
-    override suspend fun resolveConfirmation(approve: Boolean): Boolean {
+    override suspend fun submitConfirmation(approve: Boolean): VoiceConfirmationSubmission {
         val snapshot = beginScopeOperation(loadConversation = false)
-        if (!isCurrentScope(snapshot)) return false
+        if (!isCurrentScope(snapshot)) return VoiceConfirmationSubmission.NOT_DELIVERED
         // A pending confirmation is single-use in this adapter. Once the
         // Central Agent accepts the decision, a repeated tap cannot replay it.
-        val confirmation = pending ?: return false
-        if (!confirmation.canResolve) return false
-        val resolved = repository.resolveConfirmation(confirmation, approve)
-        if (resolved && isCurrentScope(snapshot)) {
-            pending = null
-            resolvedPending = confirmation
-            return true
+        val confirmation = pending ?: return VoiceConfirmationSubmission.NOT_DELIVERED
+        if (!confirmation.canResolve) return VoiceConfirmationSubmission.CONFLICT
+        val result = repository.submitConfirmation(confirmation, approve)
+        if (!isCurrentScope(snapshot)) return VoiceConfirmationSubmission.NOT_DELIVERED
+        return when (result) {
+            ConfirmationDecisionResult.ACCEPTED -> {
+                pending = null
+                resolvedPending = confirmation
+                VoiceConfirmationSubmission.ACCEPTED
+            }
+            // Expired/stale: keep the local binding so the controller can
+            // reconcile through the authoritative recovery endpoint.
+            ConfirmationDecisionResult.CONFLICT -> VoiceConfirmationSubmission.CONFLICT
+            // Not delivered: keep the exact confirmation retryable.
+            ConfirmationDecisionResult.NOT_DELIVERED -> VoiceConfirmationSubmission.NOT_DELIVERED
         }
-        return false
     }
+
+    override suspend fun resolveConfirmation(approve: Boolean): Boolean =
+        submitConfirmation(approve) == VoiceConfirmationSubmission.ACCEPTED
 
     override suspend fun awaitOutcomeAfterDecision(): VoiceDecisionOutcome = recoveryMutex.withLock {
         val snapshot = beginScopeOperation(loadConversation = false)
@@ -295,7 +307,9 @@ class ChatRepositoryVoiceGateway(
                     return VoiceRecoveryResult.Failure("Additional input is required to continue.")
                 }
                 is ChatRecoveryResult.Failed -> return VoiceRecoveryResult.Failure(recovery.error.safeMessage)
-                is ChatRecoveryResult.Unreachable -> return VoiceRecoveryResult.Failure(recovery.error.safeMessage)
+                is ChatRecoveryResult.Unreachable -> return VoiceRecoveryResult.Failure(
+                    recovery.error.safeMessage, unreachable = true,
+                )
             }
         }
         // The run remains durable in AgentRunStore. Exhausting this local

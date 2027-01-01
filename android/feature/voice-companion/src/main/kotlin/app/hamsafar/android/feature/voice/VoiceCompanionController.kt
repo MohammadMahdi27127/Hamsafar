@@ -627,22 +627,32 @@ class VoiceCompanionController(
         }
         responseJob?.cancel()
         responseJob = scope.launch {
-            val resolved = gateway.resolveConfirmation(true)
-            if (!machine.accepts(id)) return@launch
-            if (!resolved) {
-                // Nothing was approved: the backend rejected the decision
-                // (expired/stale) or the network failed. Keep the exact bound
-                // confirmation actionable so the user can retry or reject;
-                // the UI never treats this as approval and never dispatches.
-                machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
-                    it.copy(
-                        pendingConfirmation = pending,
-                        confirmationPrompt = pending.summary ?: it.confirmationPrompt,
-                        error = "تأیید به سرور نرسید یا منقضی شده است؛ دوباره تلاش کنید یا درخواست را رد کنید.",
-                    )
+            when (val submission = gateway.submitConfirmation(true)) {
+                VoiceConfirmationSubmission.ACCEPTED -> Unit
+                VoiceConfirmationSubmission.NOT_DELIVERED -> {
+                    if (!machine.accepts(id)) return@launch
+                    // Case 1: temporary network/server failure. Nothing was
+                    // approved locally; keep the exact bound confirmation
+                    // actionable so the user can retry.
+                    machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                        it.copy(
+                            pendingConfirmation = pending,
+                            confirmationPrompt = pending.summary ?: it.confirmationPrompt,
+                            error = "ارتباط با سرور برقرار نشد؛ دوباره تلاش کنید یا درخواست را رد کنید.",
+                        )
+                    }
+                    return@launch
                 }
-                return@launch
+                VoiceConfirmationSubmission.CONFLICT -> {
+                    // Case 2/3: the backend reports the confirmation expired,
+                    // stale or already resolved. Reconcile with the
+                    // authoritative recovery endpoint instead of resubmitting
+                    // the dead token.
+                    reconcileAfterDecision(id, pending, rejected = false)
+                    return@launch
+                }
             }
+            if (!machine.accepts(id)) return@launch
             when (val outcome = gateway.awaitOutcomeAfterDecision()) {
                 is VoiceDecisionOutcome.Reply -> {
                     val answer = outcome.text.trim()
@@ -683,23 +693,148 @@ class VoiceCompanionController(
         ) return
         responseJob?.cancel()
         responseJob = scope.launch {
-            val resolved = gateway.resolveConfirmation(false)
-            if (!machine.accepts(id)) return@launch
-            if (!resolved) {
-                // The rejection never reached the authoritative backend;
-                // nothing was decided, so keep the confirmation visible and
-                // retryable instead of claiming the request was rejected.
-                machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
-                    it.copy(
-                        pendingConfirmation = pending,
-                        confirmationPrompt = pending.summary ?: it.confirmationPrompt,
-                        error = "رد درخواست به سرور نرسید؛ دوباره تلاش کنید.",
-                    )
+            when (val submission = gateway.submitConfirmation(false)) {
+                VoiceConfirmationSubmission.ACCEPTED -> Unit
+                VoiceConfirmationSubmission.NOT_DELIVERED -> {
+                    if (!machine.accepts(id)) return@launch
+                    // The rejection never reached the authoritative backend;
+                    // nothing was decided, so keep the confirmation visible
+                    // and retryable instead of claiming the request was rejected.
+                    machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                        it.copy(
+                            pendingConfirmation = pending,
+                            confirmationPrompt = pending.summary ?: it.confirmationPrompt,
+                            error = "رد درخواست به سرور نرسید؛ دوباره تلاش کنید.",
+                        )
+                    }
+                    return@launch
                 }
-                return@launch
+                VoiceConfirmationSubmission.CONFLICT -> {
+                    reconcileAfterDecision(id, pending, rejected = true)
+                    return@launch
+                }
             }
+            if (!machine.accepts(id)) return@launch
             machine.cancel(VoiceCompanionPhase.STANDBY, clearError = true)
             machine.update { it.copy(presenceMessage = "درخواست شما رد شد و عملیاتی اجرا نشد.") }
+        }
+    }
+
+    /**
+     * Reconcile after the backend refused an approve/reject decision because
+     * the confirmation expired or was already resolved/invalidated.
+     *
+     * Uses the existing recovery endpoint (which rotates a fresh, backend-
+     * issued token when the confirmation is genuinely still pending). The
+     * Android side never fabricates a token, never resubmits the dead one, and
+     * never executes the operation itself.
+     */
+    private fun reconcileAfterDecision(
+        id: Long,
+        original: VoicePendingConfirmation,
+        rejected: Boolean,
+    ) {
+        responseJob?.cancel()
+        responseJob = scope.launch {
+            when (val result = gateway.recoverActiveRun()) {
+                is VoiceRecoveryResult.Confirmation -> {
+                    if (!machine.accepts(id)) return@launch
+                    machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                        it.copy(
+                            pendingConfirmation = result.pending,
+                            confirmationPrompt = result.pending.summary,
+                            error = if (result.pending.invocationId == original.invocationId) {
+                                // Same operation with a fresh authoritative token.
+                                "مهلت تأیید تازه شد؛ لطفاً دوباره تأیید یا رد کنید."
+                            } else {
+                                "درخواست قبلی دیگر معتبر نیست؛ درخواست جدید در انتظار تأیید است."
+                            },
+                        )
+                    }
+                }
+                is VoiceRecoveryResult.Reply -> {
+                    if (!machine.accepts(id)) return@launch
+                    val answer = result.text.trim()
+                    if (answer.isBlank()) {
+                        machine.fail("پاسخ خالی از Central Agent دریافت شد.", id)
+                    } else {
+                        machine.updateForGeneration(id) {
+                            it.copy(
+                                pendingConfirmation = null,
+                                confirmationPrompt = null,
+                                assistantText = answer,
+                                error = null,
+                            )
+                        }
+                        speakAnswer(answer, id)
+                    }
+                }
+                is VoiceRecoveryResult.DeviceAction -> {
+                    if (!machine.accepts(id)) return@launch
+                    deviceContinuationActive = true
+                    machine.transitionForGeneration(id, VoiceCompanionPhase.EXECUTING) {
+                        it.copy(
+                            confirmationPrompt = result.summary,
+                            pendingConfirmation = null,
+                            error = null,
+                        )
+                    }
+                    continueDeviceAction(id)
+                }
+                VoiceRecoveryResult.InProgress -> {
+                    if (!machine.accepts(id)) return@launch
+                    // The run is still progressing authoritatively (for example
+                    // the decision was already accepted elsewhere). Stop
+                    // offering the decision; the normal run/device flow
+                    // delivers the eventual result.
+                    machine.updateForGeneration(id) {
+                        it.copy(
+                            pendingConfirmation = null,
+                            confirmationPrompt = null,
+                            error = null,
+                            presenceMessage = "درخواست در حال پردازش است؛ نتیجه پس از پایان اجرا نمایش داده می‌شود.",
+                        )
+                    }
+                }
+                VoiceRecoveryResult.None -> clearExpiredConfirmation(id, rejected)
+                is VoiceRecoveryResult.Failure -> {
+                    if (!machine.accepts(id)) return@launch
+                    if (result.unreachable) {
+                        // The recovery attempt itself hit the network: the
+                        // authoritative state is unknown, so keep the exact
+                        // confirmation actionable.
+                        machine.transitionForGeneration(id, VoiceCompanionPhase.WAITING_CONFIRMATION) {
+                            it.copy(
+                                pendingConfirmation = original,
+                                confirmationPrompt = original.summary ?: it.confirmationPrompt,
+                                error = "ارتباط با سرور برقرار نشد؛ دوباره تلاش کنید یا درخواست را رد کنید.",
+                            )
+                        }
+                    } else {
+                        // Authoritative terminal state: expired or invalid.
+                        clearExpiredConfirmation(id, rejected)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Clears a confirmation that the backend no longer considers valid. */
+    private fun clearExpiredConfirmation(id: Long, rejected: Boolean) {
+        if (!machine.accepts(id)) return
+        machine.cancel(
+            targetPhase = if (state.value.enabled) VoiceCompanionPhase.STANDBY
+            else VoiceCompanionPhase.DISABLED,
+            clearError = true,
+        )
+        machine.update {
+            it.copy(
+                presenceMessage = if (rejected) {
+                    "درخواست قبلی دیگر در انتظار تأیید نیست و هیچ عملیاتی اجرا نشد."
+                } else {
+                    "مهلت تأیید این درخواست به پایان رسیده است و هیچ عملیاتی اجرا نشد. لطفاً درخواست را دوباره مطرح کنید."
+                },
+            )
         }
     }
 

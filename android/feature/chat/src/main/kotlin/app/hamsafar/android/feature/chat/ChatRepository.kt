@@ -9,6 +9,7 @@ import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRecoveryResult
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
+import app.hamsafar.android.core.network.ConfirmationDecisionResult
 import app.hamsafar.android.core.network.ConfirmationHandler
 import app.hamsafar.android.core.network.ResumableChatCompletionProvider
 import java.util.UUID
@@ -164,18 +165,32 @@ class ChatRepository(
      * backend invocation. Returns false (without sending) when the provider
      * does not support confirmations or the required fields are absent.
      */
-    suspend fun resolveConfirmation(confirmation: PendingConfirmation, approve: Boolean): Boolean {
-        val handler = provider as? ConfirmationHandler ?: return false
-        if (!confirmation.canResolve) return false
-        val invocationId = confirmation.invocationId ?: return false
-        val confirmationId = confirmation.confirmationId ?: return false
-        val inputHash = confirmation.boundInputHash ?: return false
-        return if (approve) {
-            handler.confirmInvocation(invocationId, confirmationId, inputHash, confirmation.token)
-        } else {
-            handler.rejectInvocation(invocationId, confirmationId, inputHash, confirmation.token)
-        }
+    /**
+     * Submit an approve/reject decision with a typed outcome so callers can
+     * differentiate an expired/stale confirmation (reconcile) from a
+     * network/server failure (retry). The local [PendingConfirmation] must
+     * stay bound to the exact backend invocation/hash; nothing is approved
+     * client-side.
+     */
+    suspend fun submitConfirmation(
+        confirmation: PendingConfirmation,
+        approve: Boolean,
+    ): ConfirmationDecisionResult {
+        val handler = provider as? ConfirmationHandler ?: return ConfirmationDecisionResult.NOT_DELIVERED
+        // Locally known-unusable confirmation (expired/non-pending): do not
+        // submit a dead token; reconcile with the authoritative backend.
+        if (!confirmation.canResolve) return ConfirmationDecisionResult.CONFLICT
+        val invocationId = confirmation.invocationId ?: return ConfirmationDecisionResult.NOT_DELIVERED
+        val confirmationId = confirmation.confirmationId ?: return ConfirmationDecisionResult.NOT_DELIVERED
+        val inputHash = confirmation.boundInputHash ?: return ConfirmationDecisionResult.NOT_DELIVERED
+        return handler.submitDecision(
+            approve, invocationId, confirmationId, inputHash, confirmation.token,
+        )
     }
+
+    /** Legacy boolean view retained for existing chat UI callers. */
+    suspend fun resolveConfirmation(confirmation: PendingConfirmation, approve: Boolean): Boolean =
+        submitConfirmation(confirmation, approve) == ConfirmationDecisionResult.ACCEPTED
 
     companion object {
         /** Chronological provider inputs; blank assistant placeholders excluded. */

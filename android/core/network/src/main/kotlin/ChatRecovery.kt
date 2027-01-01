@@ -89,4 +89,43 @@ interface ConfirmationHandler {
         inputHash: String,
         token: String? = null,
     ): Boolean
+
+    /**
+     * Rich submission outcome used to differentiate recovery paths.
+     *
+     * The default preserves legacy Boolean semantics (accepted or not
+     * delivered). The real backend provider overrides it with the HTTP-status
+     * mapping so an expired/stale decision is never blindly retried.
+     */
+    suspend fun submitDecision(
+        approve: Boolean,
+        invocationId: String,
+        confirmationId: String,
+        inputHash: String,
+        token: String? = null,
+    ): ConfirmationDecisionResult {
+        val accepted = if (approve) {
+            confirmInvocation(invocationId, confirmationId, inputHash, token)
+        } else {
+            rejectInvocation(invocationId, confirmationId, inputHash, token)
+        }
+        return if (accepted) ConfirmationDecisionResult.ACCEPTED
+        else ConfirmationDecisionResult.NOT_DELIVERED
+    }
+}
+
+/** Outcome of submitting an approve/reject decision to the authoritative backend. */
+enum class ConfirmationDecisionResult {
+    /** The backend accepted the decision (HTTP 2xx). */
+    ACCEPTED,
+
+    /**
+     * The backend refused because the confirmation is expired, stale or no
+     * longer awaiting a decision. The caller must reconcile with the existing
+     * recovery endpoint instead of resubmitting the same token.
+     */
+    CONFLICT,
+
+    /** The decision never reached the backend (network/server failure). Retryable. */
+    NOT_DELIVERED,
 }

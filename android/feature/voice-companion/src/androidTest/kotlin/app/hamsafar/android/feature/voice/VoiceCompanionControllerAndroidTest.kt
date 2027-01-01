@@ -180,7 +180,7 @@ class VoiceCompanionControllerAndroidTest {
 
     @Test
     fun failedApprovalKeepsTheExactConfirmationRetryable() = runBlocking {
-        gateway.resolveResult = false
+        gateway.submitResult = VoiceConfirmationSubmission.NOT_DELIVERED
         controller.enable()
         controller.startExplicitTurn()
         recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
@@ -200,6 +200,115 @@ class VoiceCompanionControllerAndroidTest {
         assertTrue(state.pendingConfirmation?.isBound == true)
         assertTrue(!state.error.isNullOrBlank())
         assertFalse(gateway.confirmCalls > 1)
+    }
+
+    @Test
+    fun expiredApprovalIsReconciledAndClearedWhenNothingPending() = runBlocking {
+        gateway.submitResult = VoiceConfirmationSubmission.CONFLICT
+        gateway.recoverResult = VoiceRecoveryResult.None
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+        assertTrue(controller.state.value.pendingConfirmation?.isBound == true)
+
+        controller.confirmPendingAction()
+
+        val state = controller.state.value
+        // The stale confirmation is no longer actionable and the user gets a
+        // truthful Persian explanation; nothing was approved or executed.
+        assertTrue(state.phase != VoiceCompanionPhase.WAITING_CONFIRMATION)
+        assertEquals(null, state.pendingConfirmation)
+        assertEquals(null, state.confirmationPrompt)
+        assertTrue(state.presenceMessage.isNotBlank())
+    }
+
+    @Test
+    fun expiredApprovalRestoresFreshBackendConfirmation() = runBlocking {
+        gateway.submitResult = VoiceConfirmationSubmission.CONFLICT
+        gateway.recoverResult = VoiceRecoveryResult.Confirmation(
+            boundConfirmation().copy(token = "token-2"),
+        )
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+
+        controller.confirmPendingAction()
+
+        val state = controller.state.value
+        assertEquals(VoiceCompanionPhase.WAITING_CONFIRMATION, state.phase)
+        assertEquals("token-2", state.pendingConfirmation?.token)
+        assertEquals("invocation-1", state.pendingConfirmation?.invocationId)
+        assertTrue(!state.error.isNullOrBlank())
+    }
+
+    @Test
+    fun unreachableRecoveryAfterConflictKeepsTheConfirmationActionable() = runBlocking {
+        gateway.submitResult = VoiceConfirmationSubmission.CONFLICT
+        gateway.recoverResult = VoiceRecoveryResult.Failure("offline", unreachable = true)
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+        val pendingBefore = controller.state.value.pendingConfirmation
+
+        controller.confirmPendingAction()
+
+        val state = controller.state.value
+        assertEquals(VoiceCompanionPhase.WAITING_CONFIRMATION, state.phase)
+        assertEquals(pendingBefore, state.pendingConfirmation)
+        assertTrue(!state.error.isNullOrBlank())
+    }
+
+    @Test
+    fun alreadyResolvedDecisionReconcilesToTheAuthoritativeReply() = runBlocking {
+        gateway.submitResult = VoiceConfirmationSubmission.CONFLICT
+        gateway.recoverResult = VoiceRecoveryResult.Reply("نتیجهٔ نهایی از سوی سرور")
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("پیام‌های جدیدم را بررسی کن")
+        gateway.emit(
+            VoiceConversationEvent.ConfirmationRequired(
+                summary = "guarded@1 (android): {\"text\":\"secret\"}",
+                pending = boundConfirmation(),
+            ),
+        )
+
+        controller.confirmPendingAction()
+
+        val state = controller.state.value
+        assertEquals(null, state.pendingConfirmation)
+        assertEquals(null, state.confirmationPrompt)
+        assertEquals("نتیجهٔ نهایی از سوی سرور", state.assistantText)
+    }
+
+    @Test
+    fun processRecreationRestoresOnlyTheAuthoritativePendingConfirmation() = runBlocking {
+        gateway.recoverResult = VoiceRecoveryResult.Confirmation(boundConfirmation())
+        controller.enable()
+        // Fresh controller state after process recreation: ARMED/STANDBY.
+        controller.recoverActiveRun()
+
+        val state = controller.state.value
+        assertEquals(VoiceCompanionPhase.WAITING_CONFIRMATION, state.phase)
+        assertEquals("invocation-1", state.pendingConfirmation?.invocationId)
+        assertTrue(state.pendingConfirmation?.isBound == true)
     }
 
     private fun boundConfirmation() = VoicePendingConfirmation(
@@ -404,13 +513,17 @@ class VoiceCompanionControllerAndroidTest {
 
     private class FakeGateway : VoiceConversationGateway {
         private val events = MutableSharedFlow<VoiceConversationEvent>(extraBufferCapacity = 16)
-        var resolveResult: Boolean = true
+        var submitResult: VoiceConfirmationSubmission = VoiceConfirmationSubmission.ACCEPTED
+        var recoverResult: VoiceRecoveryResult = VoiceRecoveryResult.None
         var confirmCalls: Int = 0
         override fun streamResponse(transcript: String) = events
-        override suspend fun resolveConfirmation(approve: Boolean): Boolean {
+        override suspend fun submitConfirmation(approve: Boolean): VoiceConfirmationSubmission {
             confirmCalls += 1
-            return resolveResult
+            return submitResult
         }
+        override suspend fun resolveConfirmation(approve: Boolean): Boolean =
+            submitConfirmation(approve) == VoiceConfirmationSubmission.ACCEPTED
+        override suspend fun recoverActiveRun(): VoiceRecoveryResult = recoverResult
         fun emit(event: VoiceConversationEvent) { events.tryEmit(event) }
     }
 }

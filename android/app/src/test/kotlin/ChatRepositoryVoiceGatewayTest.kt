@@ -10,11 +10,13 @@ import app.hamsafar.android.core.network.ChatCompletionRequest
 import app.hamsafar.android.core.network.ChatProviderMessage
 import app.hamsafar.android.core.network.ChatRole
 import app.hamsafar.android.core.network.ChatStreamEvent
+import app.hamsafar.android.core.network.ConfirmationDecisionResult
 import app.hamsafar.android.core.network.ConfirmationHandler
 import app.hamsafar.android.core.network.InMemoryVoiceConversationStore
 import app.hamsafar.android.core.network.InMemoryAccountScopedVoiceConversationStore
 import app.hamsafar.android.feature.chat.ChatRepository
 import app.hamsafar.android.feature.voice.VoiceConversationEvent
+import app.hamsafar.android.feature.voice.VoiceConfirmationSubmission
 import app.hamsafar.android.feature.voice.VoiceDecisionOutcome
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -420,6 +422,77 @@ class ChatRepositoryVoiceGatewayTest {
         assertEquals(null, provider.confirmationCall)
     }
 
+    @Test fun conflictKeepsTheExactConfirmationForReconciliation() = runBlocking {
+        val provider = RecordingProvider(
+            events = flowOf(
+                ChatStreamEvent.WaitingForUser(
+                    status = "awaiting_confirmation",
+                    invocationId = "invocation-42",
+                    runId = "run-8",
+                    conversationId = "conversation-3",
+                    confirmationId = "confirmation-5",
+                    boundInputHash = "sha256:payload",
+                    token = "one-time-token",
+                    summary = "Open the requested app",
+                ),
+            ),
+            submitResults = ArrayDeque(listOf(ConfirmationDecisionResult.CONFLICT)),
+        )
+        val gateway = ChatRepositoryVoiceGateway(ChatRepository(provider))
+        gateway.streamResponse("open notes").toList()
+
+        // Expired/stale decision: the gateway must report CONFLICT and keep
+        // the exact binding so the controller can reconcile with recovery.
+        assertEquals(
+            VoiceConfirmationSubmission.CONFLICT,
+            gateway.submitConfirmation(true),
+        )
+        // The confirmation is still the same one and retryable.
+        assertEquals(
+            VoiceConfirmationSubmission.ACCEPTED,
+            gateway.submitConfirmation(true),
+        )
+        assertEquals(
+            ConfirmationCall("invocation-42", "confirmation-5", "sha256:payload", "one-time-token", true),
+            provider.confirmationCall,
+        )
+        // Single-use: once accepted, a repeated tap cannot replay it.
+        assertEquals(
+            VoiceConfirmationSubmission.NOT_DELIVERED,
+            gateway.submitConfirmation(true),
+        )
+    }
+
+    @Test fun notDeliveredDecisionKeepsTheConfirmationRetryable() = runBlocking {
+        val provider = RecordingProvider(
+            events = flowOf(
+                ChatStreamEvent.WaitingForUser(
+                    status = "awaiting_confirmation",
+                    invocationId = "invocation-42",
+                    runId = "run-8",
+                    conversationId = "conversation-3",
+                    confirmationId = "confirmation-5",
+                    boundInputHash = "sha256:payload",
+                    token = "one-time-token",
+                    summary = "Open the requested app",
+                ),
+            ),
+            submitResults = ArrayDeque(listOf(ConfirmationDecisionResult.NOT_DELIVERED)),
+        )
+        val gateway = ChatRepositoryVoiceGateway(ChatRepository(provider))
+        gateway.streamResponse("open notes").toList()
+
+        assertEquals(
+            VoiceConfirmationSubmission.NOT_DELIVERED,
+            gateway.submitConfirmation(true),
+        )
+        // Nothing was approved locally; the retry succeeds with the same token.
+        assertEquals(
+            VoiceConfirmationSubmission.ACCEPTED,
+            gateway.submitConfirmation(true),
+        )
+    }
+
     @Test fun acceptedConfirmationIsSingleUseAndRequiresExactBinding() = runBlocking {
         val provider = RecordingProvider(
             events = flowOf(
@@ -455,6 +528,7 @@ class ChatRepositoryVoiceGatewayTest {
         private val recoveryResults: ArrayDeque<ChatRecoveryResult> = ArrayDeque(),
         private val cancelResult: Boolean = false,
         private val requestStarted: CompletableDeferred<Unit>? = null,
+        private val submitResults: ArrayDeque<ConfirmationDecisionResult> = ArrayDeque(),
     ) : ResumableChatCompletionProvider, ConfirmationHandler {
         var request: ChatCompletionRequest? = null
         val requests = mutableListOf<ChatCompletionRequest>()
@@ -513,6 +587,17 @@ class ChatRepositoryVoiceGatewayTest {
         ): Boolean {
             confirmationCall = ConfirmationCall(invocationId, confirmationId, inputHash, token, false)
             return true
+        }
+
+        override suspend fun submitDecision(
+            approve: Boolean,
+            invocationId: String,
+            confirmationId: String,
+            inputHash: String,
+            token: String?,
+        ): ConfirmationDecisionResult {
+            confirmationCall = ConfirmationCall(invocationId, confirmationId, inputHash, token, approve)
+            return submitResults.removeFirstOrNull() ?: ConfirmationDecisionResult.ACCEPTED
         }
     }
 }
