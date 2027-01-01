@@ -1,0 +1,12 @@
+# Hamsafar sherpa-onnx KWS keyword catalog.
+# Format: <English wake phrase>|<pre-tokenized sherpa-onnx keyword line>
+#
+# Token lines are generated with the official tool from the pinned model:
+#   sherpa-onnx-cli text2token --tokens tokens.txt --tokens-type bpe \
+#     --bpe-model bpe.model --text keywords_raw.txt --output keywords.txt
+# For the gigaspeech model "COMPUTER" tokenizes to: ▁COMP U TER
+#
+# Optional per-keyword tuning items: :<boosting-score> and #<trigger-threshold>.
+# Defaults match the official int8 CPU configuration for this model
+# (keywords_score=1.0, keywords_threshold=0.25, num_trailing_blanks=1).
+Computer|▁COMP U TER :1.0 #0.25

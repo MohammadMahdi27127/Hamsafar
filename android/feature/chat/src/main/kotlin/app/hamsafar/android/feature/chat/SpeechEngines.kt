@@ -57,8 +57,9 @@ data class PcmCaptureCallbacks(
 )
 
 /**
- * The one authoritative AudioRecord owner. Acoustic consumers such as
- * Porcupine use this contract instead of creating a second recorder.
+ * The one authoritative AudioRecord owner. Acoustic consumers such as the
+ * sherpa-onnx KWS wake engine use this contract instead of creating a second
+ * recorder.
  */
 interface PcmCaptureSession {
     fun stop()

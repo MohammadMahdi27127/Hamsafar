@@ -4,5 +4,4 @@
 # hamsafarBackendBaseUrl=
 # Development-only session bootstrap (debug builds only; release always disables it)
 # hamsafarDevAuthEnabled=true
-# Picovoice Porcupine AccessKey (local-only; never commit the real value)
-# picovoiceAccessKey=
+# Wake-word detection uses the bundled offline sherpa-onnx KWS model; no AccessKey or local property is required.

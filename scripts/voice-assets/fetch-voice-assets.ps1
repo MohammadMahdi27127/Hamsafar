@@ -44,6 +44,8 @@ if (-not (Test-Path -LiteralPath $lockPath)) {
 $verified = 0
 $downloaded = 0
 $failed = 0
+$cacheDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hamsafar-voice-assets-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 
 foreach ($line in Get-Content -LiteralPath $lockPath) {
     $trimmed = $line.Trim()
@@ -62,6 +64,14 @@ foreach ($line in Get-Content -LiteralPath $lockPath) {
 
     if ($Name -and $assetName -ne $Name) { continue }
     if ($Scope -eq 'required' -and $assetScope -ne 'required') { continue }
+
+    $urlBase = $url
+    $member = $null
+    $hashIndex = $url.IndexOf('#')
+    if ($hashIndex -ge 0) {
+        $urlBase = $url.Substring(0, $hashIndex)
+        $member = $url.Substring($hashIndex + 1)
+    }
 
     $destination = Join-Path $Root $target
 
@@ -85,7 +95,33 @@ foreach ($line in Get-Content -LiteralPath $lockPath) {
 
     Write-Output "fetch    $assetName"
     try {
-        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing -Headers @{ 'User-Agent' = 'hamsafar-voice-assets' }
+        if ($member) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $keyBytes = [System.Text.Encoding]::UTF8.GetBytes($urlBase)
+                $key = ([BitConverter]::ToString($sha.ComputeHash($keyBytes)) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $sha.Dispose()
+            }
+            $archive = Join-Path $cacheDir ($key + '.tar.bz2')
+            if (-not (Test-Path -LiteralPath $archive)) {
+                Invoke-WebRequest -Uri $urlBase -OutFile $archive -UseBasicParsing -Headers @{ 'User-Agent' = 'hamsafar-voice-assets' }
+            }
+            # Prefer Windows' bundled bsdtar; a Git-for-Windows GNU tar earlier
+            # on PATH misreads drive-letter paths as remote hosts.
+            $systemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+            $tarPath = if (Test-Path -LiteralPath $systemTar) {
+                $systemTar
+            } else {
+                $tarCommand = Get-Command tar.exe -ErrorAction SilentlyContinue
+                if ($tarCommand) { $tarCommand.Source } else { $null }
+            }
+            if (-not $tarPath) { throw 'tar.exe is required to extract archived voice assets' }
+            $proc = Start-Process -FilePath $tarPath -ArgumentList @('-xjf', $archive, '-O', $member) -RedirectStandardOutput $part -NoNewWindow -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "tar extraction failed for $member (exit $($proc.ExitCode))" }
+        } else {
+            Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing -Headers @{ 'User-Agent' = 'hamsafar-voice-assets' }
+        }
     } catch {
         Write-Warning "FAILED   $assetName (download error: $($_.Exception.Message))"
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
@@ -106,6 +142,8 @@ foreach ($line in Get-Content -LiteralPath $lockPath) {
     $verified++
     Write-Output "ok       $assetName (downloaded, hash verified)"
 }
+
+if (Test-Path -LiteralPath $cacheDir) { Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Output "voice assets: scope=$Scope verified=$verified downloaded=$downloaded failed=$failed"
 

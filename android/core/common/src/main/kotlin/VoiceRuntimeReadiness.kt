@@ -25,6 +25,9 @@ sealed interface VoiceRuntimeReadiness {
     /** The model file exists but the runtime refused to load it. */
     data class ModelLoadFailed(val model: String, val cause: String) : VoiceRuntimeReadiness
 
+    /** The keyword/token configuration is missing, malformed or inconsistent with the model. */
+    data class KeywordConfigInvalid(val cause: String) : VoiceRuntimeReadiness
+
     /** The runtime loaded but session/extractor initialization failed. */
     data class InitializationFailed(val cause: String) : VoiceRuntimeReadiness
 
@@ -52,6 +55,8 @@ sealed interface VoiceRuntimeReadiness {
                 "کتابخانهٔ native «$library» روی این دستگاه بارگذاری نشد ($cause)."
             is ModelLoadFailed ->
                 "مدل «$model» بارگذاری نشد ($cause)."
+            is KeywordConfigInvalid ->
+                "پیکربندی کلمهٔ بیدارباش نامعتبر است ($cause)."
             is InitializationFailed ->
                 "راه‌اندازی موتور صوتی انجام نشد ($cause)."
             is RuntimeError ->

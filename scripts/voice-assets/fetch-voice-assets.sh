@@ -58,6 +58,11 @@ else
     exit 1
 fi
 
+CACHE_DIR=$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/hamsafar-voice-assets-$$")
+mkdir -p "$CACHE_DIR"
+cleanup() { rm -rf "$CACHE_DIR"; }
+trap cleanup EXIT HUP INT TERM
+
 fetched=0
 verified=0
 skipped=0
@@ -68,6 +73,12 @@ while IFS='|' read -r name url sha target scope; do
     [ -n "$name" ] || continue
     if [ -n "$ONLY_NAME" ] && [ "$name" != "$ONLY_NAME" ]; then continue; fi
     if [ "$SCOPE" = "required" ] && [ "$scope" != "required" ]; then continue; fi
+
+    url_base="${url%%#*}"
+    member=""
+    case "$url" in
+        *"#"*) member="${url#*#}" ;;
+    esac
 
     destination="$ROOT/$target"
     expected=$(printf '%s' "$sha" | tr 'A-Z' 'a-z')
@@ -86,7 +97,24 @@ while IFS='|' read -r name url sha target scope; do
     part="$destination.part"
     rm -f "$part"
     echo "fetch    $name"
-    if ! download "$url" "$part"; then
+    if [ -n "$member" ]; then
+        archive_key=$(printf '%s' "$url_base" | cksum | awk '{print $1}')
+        archive="$CACHE_DIR/archive-$archive_key.tar.bz2"
+        if [ ! -f "$archive" ]; then
+            if ! download "$url_base" "$archive"; then
+                echo "FAILED   $name (download error)" >&2
+                rm -f "$archive" "$part"
+                failed=$((failed + 1))
+                continue
+            fi
+        fi
+        if ! tar -xjf "$archive" -O "$member" > "$part" 2>/dev/null; then
+            echo "FAILED   $name (archive member extraction error)" >&2
+            rm -f "$part"
+            failed=$((failed + 1))
+            continue
+        fi
+    elif ! download "$url" "$part"; then
         echo "FAILED   $name (download error)" >&2
         rm -f "$part"
         failed=$((failed + 1))

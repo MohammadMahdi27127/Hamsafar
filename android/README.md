@@ -23,6 +23,13 @@ Modular Kotlin / Jetpack Compose app per Appendix D of
   reads the assistant reply. Android contains no AI provider endpoint or key.
 - Chat streaming is currently one final delta after polling completes, not
   token-by-token SSE.
+- Voice Companion wake-word detection uses the offline **sherpa-onnx KWS**
+  engine (`sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`, INT8) with
+  the default English phrase `Computer`. It consumes PCM from the single
+  shared `TyniAsrEngine` capture owner and requires no AccessKey, account,
+  network call, or paid SDK. Speaker verification (Sherpa embedding) and
+  Persian Tyni ASR remain separate stages. See
+  [`../docs/architecture/VOICE_COMPANION_SHERPA_KWS.md`](../docs/architecture/VOICE_COMPANION_SHERPA_KWS.md).
 
 ## Modules
 
@@ -56,8 +63,19 @@ feature or `:app`; features never depend on each other directly.
 ```bash
 cd android
 gradlew.bat :core:network:testDebugUnitTest :feature:chat:testDebugUnitTest
-gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin
+gradlew.bat :feature:voice-companion:testDebugUnitTest :feature:voice-companion:assembleDebug
+gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin :app:assembleDebug
 ```
+
+Fetch pinned voice assets first (models are never committed):
+
+```bash
+scripts/voice-assets/fetch-voice-assets.sh --scope full
+# Windows:
+powershell -ExecutionPolicy Bypass -File scripts/voice-assets/fetch-voice-assets.ps1 -Scope full
+```
+
+No Picovoice AccessKey or wake-word secret is required in `local.properties`.
 
 Build configuration is read from `local.properties` (ignored by Git):
 

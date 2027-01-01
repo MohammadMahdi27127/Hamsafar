@@ -4,7 +4,7 @@
 object VoiceCompanionPreferences {
     const val PREFERENCES_NAME = "hamsafar_voice_companion"
     const val WAKE_PHRASE_KEY = "wake_phrase"
-    /** Official built-in Porcupine keyword used by the first integration. */
+    /** Default English wake phrase, tokenized in the bundled KWS keyword catalog. */
     const val DEFAULT_WAKE_PHRASE = "Computer"
 
     /**

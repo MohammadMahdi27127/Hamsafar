@@ -137,9 +137,9 @@ class VoiceCompanionController(
                         failEnable(started.exceptionOrNull()?.message ?: "سرویس Voice Companion شروع نشد.")
                     } else {
                         preferences.edit().putBoolean(KEY_ENABLED, true).commit()
-                        // Keep the machine in STANDBY until Porcupine has
-                        // actually initialized and the shared capture owner has
-                        // started. ARMED is a runtime claim, not a preference.
+                        // Keep the machine in STANDBY until the sherpa-onnx KWS
+                        // engine has actually initialized and the shared capture
+                        // owner has started. ARMED is a runtime claim, not a preference.
                         machine.enableSucceeded(
                             presenceMessage(),
                             target = VoiceCompanionPhase.STANDBY,
@@ -464,7 +464,7 @@ class VoiceCompanionController(
     }
 
     private suspend fun handleWakeDetection(audio: ByteArray, wakeGeneration: Long) {
-        // A detection belongs to the generation that armed Porcupine. An old
+        // A detection belongs to the generation that armed the KWS engine. An old
         // callback must not affect a newer ARMED session.
         val id = wakeGeneration
         if (state.value.phase != VoiceCompanionPhase.ARMED || !machine.accepts(id)) return

@@ -33,11 +33,6 @@ val backendDevAuthEnabledProp: Boolean =
     localProp("hamsafarDevAuthEnabled").toBooleanStrictOrNull() ?: false
 val backendResearchDeepEnabledProp: Boolean =
     localProp("hamsafarResearchDeepEnabled").toBooleanStrictOrNull() ?: false
-// Picovoice credentials are local-only. They are intentionally empty unless
-// the developer supplies picovoiceAccessKey in ignored local.properties or
-// PICOVOICE_ACCESS_KEY in the environment. Never commit the resulting value.
-val picovoiceAccessKey: String =
-    localProp("picovoiceAccessKey").ifBlank { System.getenv("PICOVOICE_ACCESS_KEY")?.trim().orEmpty() }
 
 // ---------------------------------------------------------------------------
 // Voice assets (Sherpa ONNX AAR + local models)
@@ -75,6 +70,10 @@ val requiredModelAssets = listOf(
     "fa.tzf.gz" to "Persian Tyni ASR model",
     "silero_vad.onnx.gz" to "Silero VAD model",
     "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" to "speaker-verification model",
+    "kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" to "sherpa-onnx KWS encoder",
+    "kws/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" to "sherpa-onnx KWS decoder",
+    "kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" to "sherpa-onnx KWS joiner",
+    "kws/tokens.txt" to "sherpa-onnx KWS token table",
 )
 
 /** The real application APK/AAB tasks, and nothing else. */
@@ -122,7 +121,6 @@ android {
         buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(""))
         buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
         buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
-        buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(""))
     }
 
     buildTypes {
@@ -138,13 +136,11 @@ android {
                 "BACKEND_RESEARCH_DEEP_ENABLED",
                 backendResearchDeepEnabledProp.toString(),
             )
-            buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(picovoiceAccessKey))
         }
         release {
             buildConfigField("String", "BACKEND_BASE_URL", quotedBuildConfigString(backendBaseUrl))
             buildConfigField("boolean", "BACKEND_DEV_AUTH_ENABLED", "false")
             buildConfigField("boolean", "BACKEND_RESEARCH_DEEP_ENABLED", "false")
-            buildConfigField("String", "PICOVOICE_ACCESS_KEY", quotedBuildConfigString(""))
         }
     }
 
@@ -163,7 +159,6 @@ android {
 
 dependencies {
     implementation(files("../../.voice-assets/sherpa-onnx-1.13.8.aar"))
-    implementation(libs.picovoice.porcupine.android)
     implementation(project(":core:common"))
     implementation(project(":core:model"))
     implementation(project(":core:network"))

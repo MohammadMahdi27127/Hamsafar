@@ -1278,6 +1278,7 @@ private fun SettingsRouteHost(
     var voiceEnrollmentStatus by remember { mutableStateOf<String?>(null) }
     var voiceRuntimeReady by remember { mutableStateOf(false) }
     var voiceRuntimeMessage by remember { mutableStateOf<String?>(null) }
+    var voiceWakeMessage by remember { mutableStateOf<String?>(null) }
     val microphoneGranted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     val enrollmentScope = rememberCoroutineScope()
 
@@ -1295,6 +1296,11 @@ private fun SettingsRouteHost(
             !tyni.isReady -> tyni.message
             !sherpa.isReady -> sherpa.message
             else -> "برای ثبت نمونهٔ صدا آماده است."
+        }
+        val wake = container.voiceWakeWordEngine.ensureReady()
+        voiceWakeMessage = when {
+            wake.isReady -> "موتور sherpa-onnx KWS آماده است؛ عبارت بیدارباش انگلیسی «$wakePhrase»."
+            else -> wake.message
         }
     }
 
@@ -1350,6 +1356,7 @@ private fun SettingsRouteHost(
             !microphoneGranted -> "\u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647\u0654 \u0635\u0648\u062a\u06cc\u060c \u0627\u0628\u062a\u062f\u0627 \u0627\u062c\u0627\u0632\u0647\u0654 \u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0631\u0627 \u0628\u062f\u0647\u06cc\u062f."
             else -> voiceRuntimeMessage ?: "در حال بررسی موتور صوتی…"
         },
+        voiceWakeMessage = voiceWakeMessage ?: "در حال بررسی موتور کلمهٔ بیدارباش…",
         onEnrollVoice = {
             if (!voiceEnrollmentInProgress) {
                 if (!microphoneGranted) requestEnrollmentMicrophone.launch(Manifest.permission.RECORD_AUDIO)
