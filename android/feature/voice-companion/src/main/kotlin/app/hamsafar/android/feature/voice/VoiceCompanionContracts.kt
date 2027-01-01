@@ -280,6 +280,17 @@ interface VoiceProfileStore {
     suspend fun clear()
 }
 
+enum class VoiceEnrollmentState { IDLE, RECORDING, SAVED, ERROR }
+
+/** Real local speaker-profile enrollment. Implementations must capture audio only
+ * after an explicit user action and persist only an encrypted embedding. */
+interface VoiceProfileEnrollment {
+    val isAvailable: Boolean
+    val availabilityMessage: String
+    suspend fun enroll(): Result<Unit>
+    fun cancel()
+}
+
 sealed interface VoiceRecoveryResult {
     data object None : VoiceRecoveryResult
     data object InProgress : VoiceRecoveryResult

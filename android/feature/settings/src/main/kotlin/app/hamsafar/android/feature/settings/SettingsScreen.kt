@@ -127,6 +127,10 @@ fun SettingsScreen(
     onEdgeSwipePageChange: (String) -> Unit = {},
     wakePhrase: String = "\u0647\u0645\u200c\u0633\u0641\u0631",
     onWakePhraseSaved: (String) -> Unit = {},
+    onOpenVoiceCompanion: () -> Unit = {},
+    voiceEnrollmentAvailable: Boolean = false,
+    voiceEnrollmentMessage: String = "",
+    onEnrollVoice: () -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -241,6 +245,10 @@ fun SettingsScreen(
                     VoiceCompanionSettingsCard(
                         wakePhrase = wakePhrase,
                         onWakePhraseSaved = onWakePhraseSaved,
+                        onOpenVoiceCompanion = onOpenVoiceCompanion,
+                        voiceEnrollmentAvailable = voiceEnrollmentAvailable,
+                        voiceEnrollmentMessage = voiceEnrollmentMessage,
+                        onEnrollVoice = onEnrollVoice,
                     )
                 }
 
@@ -377,12 +385,15 @@ fun SettingsScreen(
 private fun VoiceCompanionSettingsCard(
     wakePhrase: String,
     onWakePhraseSaved: (String) -> Unit,
+    onOpenVoiceCompanion: () -> Unit,
+    voiceEnrollmentAvailable: Boolean,
+    voiceEnrollmentMessage: String,
+    onEnrollVoice: () -> Unit,
 ) {
     val colors = LocalAppColors.current
     var draft by remember(wakePhrase) { mutableStateOf(wakePhrase) }
     var savedMessage by remember(wakePhrase) { mutableStateOf<String?>(null) }
     val normalized = normalizeWakePhraseForSettings(draft)
-
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 28.dp,
@@ -390,15 +401,8 @@ private fun VoiceCompanionSettingsCard(
         surfaceColorOverride = colors.card,
         borderAlpha = 0.12f,
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 IconTile(TealStart, size = 48.dp, cornerRadius = 16.dp, gradientEnd = TealEnd) {
                     Icon(Icons.Filled.Mic, contentDescription = null, tint = Color.White, modifier = Modifier.size(23.dp))
                 }
@@ -407,11 +411,7 @@ private fun VoiceCompanionSettingsCard(
                     Text("\u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0648 \u0627\u062d\u0631\u0627\u0632 \u0647\u0648\u06cc\u062a \u0635\u0648\u062a\u06cc", color = colors.muted, fontSize = 12.sp)
                 }
             }
-            Text(
-                "\u06a9\u0644\u0645\u0647\u200c\u0627\u06cc \u0631\u0627 \u0627\u0646\u062a\u062e\u0627\u0628 \u06a9\u0646\u06cc\u062f \u06a9\u0647 \u062f\u0631 \u0646\u0633\u062e\u0647\u0654 \u062f\u0627\u0631\u0627\u06cc \u0645\u062f\u0644 \u0645\u062d\u0644\u06cc \u0628\u0631\u0627\u06cc \u0628\u06cc\u062f\u0627\u0631 \u06a9\u0631\u062f\u0646 \u0647\u0645\u0631\u0627\u0647 \u0627\u0633\u062a.",
-                color = colors.muted,
-                fontSize = 12.sp,
-            )
+            Text("\u06a9\u0644\u0645\u0647\u200c\u0627\u06cc \u0631\u0627 \u0627\u0646\u062a\u062e\u0627\u0628 \u06a9\u0646\u06cc\u062f \u06a9\u0647 \u062f\u0631 \u0646\u0633\u062e\u0647\u0654 \u062f\u0627\u0631\u0627\u06cc \u0645\u062f\u0644 \u0645\u062d\u0644\u06cc \u0628\u0631\u0627\u06cc \u0628\u06cc\u062f\u0627\u0631 \u06a9\u0631\u062f\u0646 \u0647\u0645\u0631\u0627\u0647 \u0627\u0633\u062a.", color = colors.muted, fontSize = 12.sp)
             OutlinedTextField(
                 value = draft,
                 onValueChange = { if (it.length <= 40) { draft = it; savedMessage = null } },
@@ -421,21 +421,8 @@ private fun VoiceCompanionSettingsCard(
                 placeholder = { Text("\u0645\u062b\u0644\u0627\u064b: \u0647\u0645\u200c\u0633\u0641\u0631") },
                 supportingText = { Text("\u06f2 \u062a\u0627 \u06f4\u06f0 \u0646\u0648\u06cc\u0633\u0647\u061b \u0641\u0642\u0637 \u0628\u0631\u0627\u06cc \u062a\u0646\u0638\u06cc\u0645\u0627\u062a \u0645\u062d\u0644\u06cc \u0630\u062e\u06cc\u0631\u0647 \u0645\u06cc\u200c\u0634\u0648\u062f.") },
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = {
-                        normalized?.let {
-                            onWakePhraseSaved(it)
-                            draft = it
-                            savedMessage = "\u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f."
-                        }
-                    },
-                    enabled = normalized != null && normalized != wakePhrase,
-                ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { normalized?.let { onWakePhraseSaved(it); draft = it; savedMessage = "\u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f." } }, enabled = normalized != null && normalized != wakePhrase) {
                     Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("\u0630\u062e\u06cc\u0631\u0647")
@@ -443,20 +430,23 @@ private fun VoiceCompanionSettingsCard(
                 savedMessage?.let { Text(it, color = TealStart, fontSize = 12.sp) }
             }
             Text(
-                "\u062b\u0628\u062a \u0635\u062f\u0627\u06cc \u06a9\u0627\u0631\u0628\u0631 \u0628\u0631\u0627\u06cc \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0647\u0646\u0648\u0632 \u0641\u0639\u0627\u0644 \u0646\u06cc\u0633\u062a: \u0645\u062f\u0644 \u0645\u062d\u0644\u06cc \u0645\u0639\u062a\u0628\u0631 wake-word \u0648 speaker verification \u062f\u0631 \u0627\u06cc\u0646 \u0646\u0633\u062e\u0647 \u0645\u0648\u062c\u0648\u062f \u0646\u06cc\u0633\u062a.",
-                color = GoldStart,
+                if (voiceEnrollmentAvailable) "\u0628\u0631\u0627\u06cc \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0627\u062d\u0631\u0627\u0632 \u0647\u0648\u06cc\u062a \u0635\u0648\u062a\u06cc\u060c \u06cc\u06a9 \u0646\u0645\u0648\u0646\u0647\u0654 \u06a9\u0648\u062a\u0627\u0647 \u0627\u0632 \u0635\u062f\u0627\u06cc\u062a\u0627\u0646 \u0636\u0628\u0637 \u0645\u06cc\u200c\u0634\u0648\u062f \u0648 \u0641\u0642\u0637 \u0646\u0645\u0627\u06cc\u0647\u0654 \u0631\u0645\u0632\u06af\u0630\u0627\u0631\u06cc\u200c\u0634\u062f\u0647 \u0631\u0648\u06cc \u062f\u0633\u062a\u06af\u0627\u0647 \u0630\u062e\u06cc\u0631\u0647 \u062e\u0648\u0627\u0647\u062f \u0634\u062f." else voiceEnrollmentMessage.ifBlank { "\u0645\u062f\u0644 \u0635\u0648\u062a\u06cc \u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647 \u0622\u0645\u0627\u062f\u0647 \u0646\u06cc\u0633\u062a \u06cc\u0627 \u0627\u062c\u0627\u0632\u0647\u0654 \u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u062f\u0627\u062f\u0647 \u0646\u0634\u062f\u0647 \u0627\u0633\u062a." },
+                color = if (voiceEnrollmentAvailable) GoldStart else colors.muted,
                 fontSize = 12.sp,
             )
-            OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
+            if (voiceEnrollmentAvailable) {
+                Button(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("\u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647\u0654 \u0635\u062f\u0627\u06cc \u0645\u0646")
+                }
+            }
+            OutlinedButton(onClick = onOpenVoiceCompanion, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("\u062b\u0628\u062a \u0635\u062f\u0627\u06cc \u0645\u0646 (\u0646\u06cc\u0627\u0632\u0645\u0646\u062f \u0645\u062f\u0644 \u0645\u062d\u0644\u06cc)")
+                Text("\u0628\u0627\u0632 \u06a9\u0631\u062f\u0646 \u062f\u0633\u062a\u06cc\u0627\u0631 \u0635\u0648\u062a\u06cc")
             }
-            Text(
-                "\u062a\u0627 \u0632\u0645\u0627\u0646 \u0641\u0631\u0627\u0647\u0645 \u0634\u062f\u0646 \u0645\u062f\u0644\u060c \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u062f\u0633\u062a\u06cc \u0627\u0632 \u0645\u06cc\u06a9\u0631\u0648\u0641\u0646 \u0634\u0646\u0627\u0648\u0631 \u0642\u0627\u0628\u0644 \u0627\u0633\u062a \u0648 \u0647\u06cc\u0686 \u0641\u0627\u06cc\u0644 \u0635\u0648\u062a\u06cc \u0628\u0647\u200c\u0639\u0646\u0648\u0627\u0646 \u0627\u062b\u0631\u0627\u0646\u06af\u0634\u062a \u0630\u062e\u06cc\u0631\u0647 \u0646\u0645\u06cc\u200c\u0634\u0648\u062f.",
-                color = colors.muted,
-                fontSize = 11.sp,
-            )
+            Text("\u0627\u0632 \u0627\u06cc\u0646 \u0628\u062e\u0634 \u0645\u06cc\u200c\u062a\u0648\u0627\u0646\u06cc\u062f \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u0648 \u0627\u062d\u0631\u0627\u0632 \u0647\u0648\u06cc\u062a \u0635\u0648\u062a\u06cc \u0631\u0627 \u062a\u0646\u0638\u06cc\u0645 \u06a9\u0646\u06cc\u062f. \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0634\u0646\u0648\u062f \u067e\u0633\u200c\u0632\u0645\u06cc\u0646\u0647 \u0641\u0642\u0637 \u067e\u0633 \u0627\u0632 \u0627\u0639\u0637\u0627\u06cc \u0645\u062c\u0648\u0632\u0647\u0627 \u0627\u0646\u062c\u0627\u0645 \u0645\u06cc\u200c\u0634\u0648\u062f.", color = colors.muted, fontSize = 11.sp)
         }
     }
 }

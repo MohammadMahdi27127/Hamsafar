@@ -14,15 +14,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
@@ -59,11 +63,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 // ─── Drawer colour constants (always dark regardless of theme) ────────────────
 
@@ -96,6 +103,18 @@ object DrawerWaveConfig {
     const val maxRotationDegrees: Float = 10f
 }
 
+/**
+ * Responsive drawer width: a comfortable fraction of the current screen width
+ * (never a fixed size that eats the screen on small phones or overflows on
+ * narrow RTL layouts), clamped to phone-friendly bounds.
+ */
+object DrawerSizing {
+    fun widthDp(screenWidthDp: Int): Int {
+        val safeWidth = if (screenWidthDp > 0) screenWidthDp else 360
+        return (safeWidth * 0.80f).roundToInt().coerceIn(240, 304)
+    }
+}
+
 // Smart-home glyph = Home icon with wifi arcs drawn over it (see badge content).
 
 // ─── Main drawer sheet ────────────────────────────────────────────────────────
@@ -121,10 +140,14 @@ fun HamsafarDrawerSheet(
         }
     }
 
+    val drawerWidth = DrawerSizing.widthDp(LocalConfiguration.current.screenWidthDp)
+
     Box(
         modifier = Modifier
-            .widthIn(min = 280.dp, max = 300.dp)
+            .width(drawerWidth.dp)
             .fillMaxHeight()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .testTag("hamsafar-drawer-sheet")
             .drawBehind {
                 drawRect(DrawerBg)
                 drawCircle(
@@ -151,21 +174,25 @@ fun HamsafarDrawerSheet(
         Column(
             modifier = Modifier
                 .fillMaxHeight()
+                // The navigation list must scroll: on short screens (or with
+                // large font scale) the lower destinations — including
+                // Settings — must never be clipped or unreachable.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
         ) {
             DrawerHeader()
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             DrawerItem(0, "planner",  Icons.Default.Home,          "صفحه اصلی",       GradHomeStart,   GradHomeEnd,   currentRoute, onNavigate, waveTick, isOpen, smartHome = true)
             DrawerItem(1, "tasks",    Icons.Default.CheckCircle, "کارهای من",     GradTasksStart,  GradTasksEnd,  currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(2, "messages", Icons.Default.Message,     "پیام‌های مهم",  GradMsgStart,    GradMsgEnd,    currentRoute, onNavigate, waveTick, isOpen, starBadge = true)
             DrawerItem(3, "sms",      Icons.Default.Sms,         "رصد پیامک",     GradSmsStart,    GradSmsEnd,    currentRoute, onNavigate, waveTick, isOpen)
             DrawerItem(4, "search",   Icons.Default.Search,      "جستجو و تحقیق", GradSmsStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(4, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(5, "voice",    Icons.Default.RecordVoiceOver, "همراه صوتی", GradPluginStart, GradMsgEnd,   currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(5, "gmail",    Icons.Default.Email,         "جیمیل",       GradMsgStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(6, "connected_accounts", Icons.Default.Link, "حساب‌های متصل", GradTasksStart, GradMsgEnd, currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(5, "calendar", Icons.Default.CalendarMonth, "تقویم",       GradCalStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(6, "voice",    Icons.Default.RecordVoiceOver, "همراه صوتی", GradPluginStart, GradMsgEnd,   currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(7, "gmail",    Icons.Default.Email,         "جیمیل",       GradMsgStart,    GradCalEnd,    currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(8, "connected_accounts", Icons.Default.Link, "حساب‌های متصل", GradTasksStart, GradMsgEnd, currentRoute, onNavigate, waveTick, isOpen)
 
             HorizontalDivider(
                 modifier  = Modifier.padding(vertical = 8.dp),
@@ -173,18 +200,18 @@ fun HamsafarDrawerSheet(
                 thickness = 1.dp,
             )
 
-            DrawerItem(7, "plugins", Icons.Default.Extension,     "افزونه‌ها",        GradPluginStart, GradPluginEnd, currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(8, "scanner", Icons.Default.QrCodeScanner, "اسکن",             GradScanStart,   GradScanEnd,   currentRoute, onNavigate, waveTick, isOpen, scanLaser = true)
-            DrawerItem(9, "history", Icons.Default.History,       "تاریخچه گفتگوها",  GradHistStart,   GradHistEnd,   currentRoute, onNavigate, waveTick, isOpen)
-            DrawerItem(10, "settings", Icons.Default.Settings,    "تنظیمات",          GradSetStart,    GradSetEnd,    currentRoute, onNavigate, waveTick, isOpen, gearTurn = true)
+            DrawerItem(9, "plugins", Icons.Default.Extension,     "افزونه‌ها",        GradPluginStart, GradPluginEnd, currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(10, "scanner", Icons.Default.QrCodeScanner, "اسکن",             GradScanStart,   GradScanEnd,   currentRoute, onNavigate, waveTick, isOpen, scanLaser = true)
+            DrawerItem(11, "history", Icons.Default.History,       "تاریخچه گفتگوها",  GradHistStart,   GradHistEnd,   currentRoute, onNavigate, waveTick, isOpen)
+            DrawerItem(12, "settings", Icons.Default.Settings,    "تنظیمات",          GradSetStart,    GradSetEnd,    currentRoute, onNavigate, waveTick, isOpen, gearTurn = true)
 
-            Spacer(Modifier.weight(1f))
-
+            // The version footer follows the scrollable list (no weight spacer
+            // inside a scrollable column) so it can never push items off-screen.
             Text(
                 text      = "نسخه ۰.۱.۰",
                 color     = DrawerMuted,
                 fontSize  = 11.sp,
-                modifier  = Modifier.padding(start = 16.dp, bottom = 16.dp, top = 4.dp),
+                modifier  = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 16.dp),
             )
         }
     }
@@ -197,22 +224,22 @@ private fun DrawerHeader() {
     Row(
         modifier          = Modifier
             .fillMaxWidth()
-            .padding(vertical = 20.dp),
+            .padding(top = 14.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        HamsafarAvatarSmall(size = 54.dp)
+        HamsafarAvatarSmall(size = 46.dp)
         Spacer(Modifier.width(12.dp))
         Column {
             Text(
                 text       = "هم‌سفر",
                 color      = Color.White,
-                fontSize   = 20.sp,
+                fontSize   = 18.sp,
                 fontWeight = FontWeight.Bold,
             )
             Text(
                 text       = "دستیار هوشمند شخصی",
                 color      = DrawerMuted,
-                fontSize   = 13.sp,
+                fontSize   = 12.sp,
             )
         }
     }
@@ -302,7 +329,7 @@ private fun DrawerItem(
         Row(
             modifier          = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // Gradient badge with wave shake + halo

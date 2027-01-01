@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 class KeystoreVoiceProfileStore(
     context: Context,
     private val alias: String = "hamsafar_voice_profile_key",
+    private val ownerKeyProvider: () -> String? = { null },
 ) : VoiceProfileStore {
     private val prefs = context.applicationContext.getSharedPreferences(
         "hamsafar_voice_profile", Context.MODE_PRIVATE,
@@ -26,7 +28,7 @@ class KeystoreVoiceProfileStore(
 
     override suspend fun loadEncryptedProfile(): ByteArray? = withContext(Dispatchers.IO) {
         synchronized(PROFILE_LOCK) {
-            val encoded = prefs.getString(KEY_PROFILE, null) ?: return@synchronized null
+            val encoded = prefs.getString(profileKey(), null) ?: return@synchronized null
             decrypt(encoded)
         }
     }
@@ -34,14 +36,20 @@ class KeystoreVoiceProfileStore(
     override suspend fun saveEncryptedProfile(profile: ByteArray) = withContext(Dispatchers.IO) {
         require(profile.isNotEmpty()) { "voice profile must not be empty" }
         synchronized(PROFILE_LOCK) {
-            check(prefs.edit().putString(KEY_PROFILE, encrypt(profile)).commit())
+            check(prefs.edit().putString(profileKey(), encrypt(profile)).commit())
         }
     }
 
     override suspend fun clear() = withContext(Dispatchers.IO) {
         synchronized(PROFILE_LOCK) {
-            check(prefs.edit().remove(KEY_PROFILE).commit())
+            check(prefs.edit().remove(profileKey()).commit())
         }
+    }
+
+    private fun profileKey(): String {
+        val owner = ownerKeyProvider()?.trim().takeUnless { it.isNullOrBlank() } ?: "preauth"
+        val digest = MessageDigest.getInstance("SHA-256").digest(owner.toByteArray(Charsets.UTF_8))
+        return KEY_PROFILE + "_" + digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun encrypt(value: ByteArray): String {

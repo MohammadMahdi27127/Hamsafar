@@ -311,6 +311,63 @@ class VoiceCompanionControllerAndroidTest {
         assertTrue(state.pendingConfirmation?.isBound == true)
     }
 
+    @Test
+    fun serviceStartFailureIsSurfacedInStateAndAcknowledgeResets() = runBlocking {
+        service.startFailure = IllegalStateException("سرویس Voice Companion شروع نشد.")
+        controller.activateManually()
+
+        val failed = controller.state.value
+        assertEquals(VoiceCompanionPhase.ERROR, failed.phase)
+        assertTrue(!failed.error.isNullOrBlank())
+
+        controller.acknowledgeError()
+        assertEquals(VoiceCompanionPhase.DISABLED, controller.state.value.phase)
+        assertEquals(null, controller.state.value.error)
+    }
+
+    @Test
+    fun retryAfterErrorReactivatesTheSameSessionFlow() = runBlocking {
+        service.startFailure = IllegalStateException("boom")
+        controller.activateManually()
+        assertEquals(VoiceCompanionPhase.ERROR, controller.state.value.phase)
+
+        service.startFailure = null
+        controller.retryAfterError()
+
+        assertEquals(VoiceCompanionPhase.LISTENING, controller.state.value.phase)
+        assertTrue(service.active)
+        assertTrue(service.captureActive)
+    }
+
+    @Test
+    fun frameFailureAfterServiceStartIsSurfacedAndStopsTheService() = runBlocking {
+        service.frameFailure = IllegalStateException("نمای شناور در دسترس نیست.")
+        controller.activateManually()
+
+        val failed = controller.state.value
+        assertEquals(VoiceCompanionPhase.ERROR, failed.phase)
+        assertTrue(!failed.error.isNullOrBlank())
+        // A failed frame must not leave an orphaned foreground service.
+        assertEquals(false, service.active)
+    }
+
+    @Test
+    fun speakingCanBeBargedInByStartingAnotherTurn() = runBlocking {
+        controller.enable()
+        controller.startExplicitTurn()
+        recognizer.emitFinal("سلام")
+        gateway.emit(VoiceConversationEvent.Delta("سلام دوباره"))
+        gateway.emit(VoiceConversationEvent.Completed)
+        assertEquals(VoiceCompanionPhase.SPEAKING, controller.state.value.phase)
+
+        // The microphone button must interrupt the spoken answer and start a
+        // new listening turn instead of silently doing nothing.
+        controller.startExplicitTurn()
+
+        assertEquals(VoiceCompanionPhase.LISTENING, controller.state.value.phase)
+        assertTrue(service.captureActive)
+    }
+
     private fun boundConfirmation() = VoicePendingConfirmation(
         runId = "run-1",
         conversationId = "conversation-1",
@@ -490,6 +547,7 @@ class VoiceCompanionControllerAndroidTest {
         var captureActive = false
         var startFailure: Throwable? = null
         var captureFailure: Throwable? = null
+        var frameFailure: Throwable? = null
         override var onStopRequested: () -> Unit = {}
         override var onServiceUnavailable: (String) -> Unit = {}
         override var onFrameCancelRequested: () -> Unit = {}
@@ -499,7 +557,8 @@ class VoiceCompanionControllerAndroidTest {
             active = true
             return Result.success(Unit)
         }
-        override fun showFrame(state: VoiceCompanionState) = Result.success(Unit)
+        override fun showFrame(state: VoiceCompanionState): Result<Unit> =
+            frameFailure?.let { Result.failure(it) } ?: Result.success(Unit)
         override fun updateFrameState(state: VoiceCompanionState) = Unit
         override fun dismissFrame() = Unit
         override fun beginAudioCapture(): Result<Unit> {

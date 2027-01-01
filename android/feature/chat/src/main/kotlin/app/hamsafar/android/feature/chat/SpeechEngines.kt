@@ -33,6 +33,8 @@ sealed interface SpeechEngineStatus {
 data class AsrRecognitionCallbacks(
     val onListening: () -> Unit = {},
     val onAudioLevel: (Float) -> Unit = {},
+    /** Raw PCM samples for an explicitly authorized local audio consumer. */
+    val onPcm: (FloatArray) -> Unit = {},
     val onPartial: (String) -> Unit = {},
     val onFinal: (String) -> Unit = {},
     val onError: (String) -> Unit = {},
@@ -278,6 +280,7 @@ class TyniAsrEngine(
                     floats[i] = sample
                 }
                 callbacks.onAudioLevel(SpeechAudioLevel.from(floats.copyOf(count)))
+                callbacks.onPcm(floats.copyOf(count))
                 val events = synchronized(nativeLock) {
                     if (sessionHandle == 0L) null else TyniNativeBridge.push(sessionHandle, floats.copyOf(count))
                 }

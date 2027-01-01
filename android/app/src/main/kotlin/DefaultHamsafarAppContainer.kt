@@ -218,6 +218,15 @@ class DefaultHamsafarAppContainer(context: Context) : HamsafarAppContainer {
             ownerKeyProvider = { sessionManager?.currentAccountOwnerKey },
         )
 
+    /** Real local voice models. Profile data is encrypted and account-scoped. */
+    val voiceProfileStore = app.hamsafar.android.feature.voice.KeystoreVoiceProfileStore(
+        appContext,
+        ownerKeyProvider = { sessionManager?.currentAccountOwnerKey },
+    )
+    val voiceSpeakerVerification = SherpaSpeakerVerificationEngine(appContext, voiceProfileStore)
+    val voiceWakeWordEngine = TyniWakeWordEngine(appContext)
+    val voiceProfileEnrollment = TyniVoiceProfileEnrollment(appContext, voiceSpeakerVerification)
+
     /**
      * One app-owned local runtime for Android tools. Scanner, app-launch and
      * local-first SMS read executors are registered here with the shared

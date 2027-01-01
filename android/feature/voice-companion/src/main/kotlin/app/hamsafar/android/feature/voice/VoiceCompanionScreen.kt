@@ -64,20 +64,45 @@ fun VoiceCompanionFloatingLauncher(
     onRequestMicrophone: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenVoiceScreen: () -> Unit = {},
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val state by controller.state.collectAsState()
     var explainOverlay by remember { mutableStateOf(false) }
+    // Surface activation failures instead of leaving a red button that seems
+    // to do nothing: the real Persian error from the controller is shown with
+    // a retry action. Dismissing acknowledges the error.
+    var errorShown by remember { mutableStateOf(false) }
+    val startingPhases = setOf(
+        VoiceCompanionPhase.ELIGIBILITY_CHECK,
+        VoiceCompanionPhase.SESSION_STARTING,
+        VoiceCompanionPhase.WAKE_CANDIDATE,
+        VoiceCompanionPhase.SPEAKER_VERIFY,
+        VoiceCompanionPhase.RECOVERING,
+    )
+    val sessionActive = state.enabled && state.phase !in setOf(
+        VoiceCompanionPhase.DISABLED,
+        VoiceCompanionPhase.ARMED,
+        VoiceCompanionPhase.STANDBY,
+        VoiceCompanionPhase.ERROR,
+        VoiceCompanionPhase.ENDING,
+        VoiceCompanionPhase.CLOSED,
+    )
     Box(Modifier.fillMaxSize()) {
         androidx.compose.material3.FloatingActionButton(
             onClick = {
+                errorShown = false
                 when {
                     androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED -> onRequestMicrophone()
                     android.os.Build.VERSION.SDK_INT >= 33 && androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED -> onRequestNotifications()
                     android.os.Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(context) -> explainOverlay = true
-                    else -> {
-                        controller.activateManually()
-                    }
+                    // While the answer is spoken, the button barges in and
+                    // starts a new listening turn (never a silent no-op).
+                    state.enabled && state.phase == VoiceCompanionPhase.SPEAKING -> controller.startExplicitTurn()
+                    // Another surface is mid-operation: show the authoritative
+                    // in-app screen instead of a dead button.
+                    sessionActive -> onOpenVoiceScreen()
+                    else -> controller.activateManually()
                 }
             },
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = 22.dp).size(58.dp),
@@ -85,6 +110,39 @@ fun VoiceCompanionFloatingLauncher(
             contentColor = androidx.compose.ui.graphics.Color.White,
         ) {
             Icon(Icons.Default.Mic, contentDescription = "شروع گفت‌وگوی صوتی")
+        }
+        if (state.phase in startingPhases) {
+            Text(
+                text = "در حال فعال‌سازی…",
+                fontSize = 11.sp,
+                color = androidx.compose.ui.graphics.Color(0xFFFFB4AB),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 22.dp, bottom = 88.dp),
+            )
+        }
+        val error = state.error
+        if (!explainOverlay && !errorShown && state.phase == VoiceCompanionPhase.ERROR && error != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    errorShown = true
+                    controller.acknowledgeError()
+                },
+                title = { Text("دستیار صوتی") },
+                text = { Text(error) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        errorShown = true
+                        controller.retryAfterError()
+                    }) { Text("تلاش دوباره") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        errorShown = true
+                        controller.acknowledgeError()
+                    }) { Text("بستن") }
+                },
+            )
         }
         if (explainOverlay) {
             AlertDialog(

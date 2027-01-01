@@ -133,7 +133,6 @@ import app.hamsafar.android.feature.sms.SmsDashboardScreen
 import app.hamsafar.android.feature.sms.SmsRuleDetailsScreen
 import app.hamsafar.android.feature.voice.VoiceCompanionController
 import app.hamsafar.android.feature.voice.VoiceCompanionPreferences
-import app.hamsafar.android.feature.voice.VoiceCompanionFloatingLauncher
 import app.hamsafar.android.feature.voice.VoiceCompanionScreen
 import java.time.Instant
 import java.time.ZoneId
@@ -363,12 +362,15 @@ private fun StorageRecoveryScreen(
 // ─── First-run permissions page ───────────────────────────────────────────────
 
 /** One permission the first-run page explains and requests. */
+private enum class FirstRunSpecialAccess { USAGE_STATS, OVERLAY }
+
 private data class FirstRunPermission(
-    val permission: String?, // null = special access (Usage Access settings)
+    val permission: String?,
     val title: String,
     val description: String,
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
     val color: Color,
+    val specialAccess: FirstRunSpecialAccess? = null,
 )
 
 private fun firstRunPermissions(): List<FirstRunPermission> = buildList {
@@ -381,11 +383,22 @@ private fun firstRunPermissions(): List<FirstRunPermission> = buildList {
     }
     add(FirstRunPermission(
         permission = null,
+        specialAccess = FirstRunSpecialAccess.USAGE_STATS,
         title = "آمار استفاده از برنامه‌ها",
         description = "برای نمایش مدت استفاده، آخرین استفاده و حجم هر برنامه در اسکنر. این دسترسی فقط از تنظیمات سیستم داده می‌شود.",
         icon = Icons.Default.AccessTime,
         color = Color(0xFFFB923C),
     ))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        add(FirstRunPermission(
+            permission = null,
+            specialAccess = FirstRunSpecialAccess.OVERLAY,
+            title = "\u0646\u0645\u0627\u06cc \u0634\u0646\u0627\u0648\u0631 \u0647\u0645\u0631\u0627\u0647 \u0635\u0648\u062a\u06cc",
+            description = "\u0628\u0631\u0627\u06cc \u0646\u0645\u0627\u06cc\u0634 \u0641\u0631\u06cc\u0645 \u0647\u0645\u0631\u0627\u0647 \u0635\u0648\u062a\u06cc \u0631\u0648\u06cc \u0628\u0631\u0646\u0627\u0645\u0647\u200c\u0647\u0627\u06cc \u062f\u06cc\u06af\u0631. \u0627\u06cc\u0646 \u062f\u0633\u062a\u0631\u0633\u06cc \u0641\u0642\u0637 \u0627\u0632 \u062a\u0646\u0638\u06cc\u0645\u0627\u062a \u0633\u06cc\u0633\u062a\u0645 \u0645\u06cc\u200c\u0622\u06cc\u062f.",
+            icon = Icons.Default.Mic,
+            color = Color(0xFF2DD4BF),
+        ))
+    }
     add(FirstRunPermission(Manifest.permission.RECORD_AUDIO, "میکروفون", "برای ارسال پیام صوتی در گفتگو با هم‌سفر.", Icons.Default.Mic, Color(0xFF38BDF8)))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         add(FirstRunPermission(Manifest.permission.POST_NOTIFICATIONS, "اعلان‌ها", "برای یادآوری کارها و رویدادهای برنامه‌ریزی‌شده.", Icons.Default.Notifications, Color(0xFFF2C94C)))
@@ -442,7 +455,11 @@ private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
         // tick is read here so recomposition re-evaluates statuses.
         tick
         return if (item.permission == null) {
-            isUsageAccessGranted(context)
+            when (item.specialAccess) {
+                FirstRunSpecialAccess.USAGE_STATS -> isUsageAccessGranted(context)
+                FirstRunSpecialAccess.OVERLAY -> Settings.canDrawOverlays(context)
+                null -> false
+            }
         } else if (item.permission == Manifest.permission.READ_MEDIA_IMAGES) {
             context.checkSelfPermission(item.permission) == PackageManager.PERMISSION_GRANTED ||
                 context.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
@@ -503,17 +520,25 @@ private fun FirstRunPermissionsScreen(onDone: () -> Unit) {
                                     .background(colors.card)
                                     .clickable {
                                         runCatching {
-                                            context.startActivity(
-                                                android.content.Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
+                                            val intent = when (item.specialAccess) {
+                                                FirstRunSpecialAccess.USAGE_STATS ->
+                                                    android.content.Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                                FirstRunSpecialAccess.OVERLAY ->
+                                                    android.content.Intent(
+                                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                        android.net.Uri.parse("package:${context.packageName}"),
+                                                    )
+                                                null -> null
+                                            }
+                                            intent?.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                ?.let(context::startActivity)
                                         }
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    "رفتن به تنظیمات",
+                                    "\u0631\u0641\u062a\u0646 \u0628\u0647 \u062a\u0646\u0638\u06cc\u0645\u0627\u062a",
                                     color = colors.accent1, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -577,6 +602,8 @@ private fun HamsafarAppHost(
             context = context.applicationContext,
             scope = voiceScope,
             gateway = container.voiceConversationGateway,
+            wakeWordEngine = container.voiceWakeWordEngine,
+            speakerVerificationEngine = container.voiceSpeakerVerification,
             recognizer = AndroidVoiceSpeechRecognizer(context.applicationContext),
             speech = AndroidVoiceSpeechSynthesizer(context.applicationContext),
             deviceActionGateway = container.deviceActionReceiver,
@@ -775,6 +802,10 @@ private fun HamsafarAppHost(
                         themeManager = themeManager,
                         edgeSwipePage = edgeSwipePage,
                         onEdgeSwipePageChange = onEdgeSwipePageChange,
+                        onOpenVoiceCompanion = {
+                            navigator.navigateTo(AppRoutes.VOICE)
+                            voiceController.activateManually()
+                        },
                     )
                     AppRoutes.SETTINGS_THEME -> ThemePickerScreen(
                         themeManager = themeManager,
@@ -820,14 +851,7 @@ private fun HamsafarAppHost(
                     else               -> WorkspaceRouteHost(container, navigator)
                 }
             }
-            VoiceCompanionFloatingLauncher(
-                controller = voiceController,
-                onRequestMicrophone = { requestMic.launch(Manifest.permission.RECORD_AUDIO) },
-                onRequestNotifications = { if (Build.VERSION.SDK_INT >= 33) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) },
-                onOpenOverlaySettings = {
-                    context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:${context.packageName}")))
-                },
-            )
+
         }
     }
 }
@@ -1235,6 +1259,7 @@ private fun SettingsRouteHost(
     themeManager: HamsafarThemeManager,
     edgeSwipePage: String = AppRoutes.TASKS,
     onEdgeSwipePageChange: (String) -> Unit = {},
+    onOpenVoiceCompanion: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val voicePreferences = remember(context) {
@@ -1248,17 +1273,47 @@ private fun SettingsRouteHost(
             ) ?: VoiceCompanionPreferences.DEFAULT_WAKE_PHRASE,
         )
     }
+    var voiceEnrollmentInProgress by remember { mutableStateOf(false) }
+    var voiceEnrollmentStatus by remember { mutableStateOf<String?>(null) }
+    val microphoneGranted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val voiceEnrollmentEngineAvailable = container.voiceProfileEnrollment.isAvailable
+    val enrollmentScope = rememberCoroutineScope()
+
+    fun runVoiceEnrollment() {
+        if (voiceEnrollmentInProgress) return
+        if (!voiceEnrollmentEngineAvailable) {
+            voiceEnrollmentStatus = container.voiceProfileEnrollment.availabilityMessage
+            return
+        }
+        voiceEnrollmentInProgress = true
+        voiceEnrollmentStatus = "در حال ضبط نمونهٔ کوتاه صدا؛ چند ثانیه صحبت کنید."
+        enrollmentScope.launch {
+            val result = try {
+                container.voiceProfileEnrollment.enroll()
+            } catch (failure: Throwable) {
+                Result.failure(failure)
+            }
+            voiceEnrollmentInProgress = false
+            voiceEnrollmentStatus = result.fold(
+                onSuccess = { "نمونهٔ صدا با موفقیت ثبت و به‌صورت رمزگذاری‌شده ذخیره شد." },
+                onFailure = { failure -> "ثبت نمونه انجام نشد: ${failure.message ?: "خطای ناشناخته"}" },
+            )
+        }
+    }
+
+    val requestEnrollmentMicrophone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) runVoiceEnrollment()
+        else voiceEnrollmentStatus = "برای ثبت نمونهٔ صوتی، اجازهٔ میکروفون لازم است."
+    }
     val googleUi by container.googleAccountsController.state.collectAsState()
     LaunchedEffect(container) {
-        if (!googleUi.hasLoadedOnce) {
-            container.googleAccountsController.refreshAll()
-        }
+        if (!googleUi.hasLoadedOnce) container.googleAccountsController.refreshAll()
     }
     SettingsScreen(
         onBack = { navigator.goHome() },
         onNavigateToTheme = { navigator.navigateTo(AppRoutes.SETTINGS_THEME) },
         onNavigateToConnectedAccounts = { navigator.navigateTo(AppRoutes.CONNECTED_ACCOUNTS) },
-        googleConnectionBadge = if (googleUi.anyConnected) "متصل" else "اتصال",
+        googleConnectionBadge = if (googleUi.anyConnected) "\u0645\u062a\u0635\u0644" else "\u0627\u062a\u0635\u0627\u0644",
         googleConnected = googleUi.anyConnected,
         themeManager = themeManager,
         edgeSwipePage = edgeSwipePage,
@@ -1266,10 +1321,21 @@ private fun SettingsRouteHost(
         wakePhrase = wakePhrase,
         onWakePhraseSaved = { value ->
             VoiceCompanionPreferences.normalizeWakePhrase(value)?.let { normalized ->
-                voicePreferences.edit()
-                    .putString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, normalized)
-                    .apply()
+                voicePreferences.edit().putString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, normalized).apply()
                 wakePhrase = normalized
+            }
+        },
+        onOpenVoiceCompanion = onOpenVoiceCompanion,
+        voiceEnrollmentAvailable = voiceEnrollmentEngineAvailable && !voiceEnrollmentInProgress,
+        voiceEnrollmentMessage = voiceEnrollmentStatus ?: when {
+            !microphoneGranted -> "\u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647\u0654 \u0635\u0648\u062a\u06cc\u060c \u0627\u0628\u062a\u062f\u0627 \u0627\u062c\u0627\u0632\u0647\u0654 \u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0631\u0627 \u0628\u062f\u0647\u06cc\u062f."
+            voiceEnrollmentEngineAvailable -> "\u0628\u0631\u0627\u06cc \u062b\u0628\u062a \u0646\u0645\u0648\u0646\u0647 \u0622\u0645\u0627\u062f\u0647 \u0627\u0633\u062a."
+            else -> container.voiceProfileEnrollment.availabilityMessage
+        },
+        onEnrollVoice = {
+            if (!voiceEnrollmentInProgress) {
+                if (!microphoneGranted) requestEnrollmentMicrophone.launch(Manifest.permission.RECORD_AUDIO)
+                else runVoiceEnrollment()
             }
         },
     )

@@ -43,6 +43,7 @@ class VoiceCompanionController(
 ) {
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(VoiceCompanionPreferences.PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val haptics = VoiceHaptics(appContext)
     val configuredWakePhrase: String
         get() = VoiceCompanionPreferences.normalizeWakePhrase(
             preferences.getString(VoiceCompanionPreferences.WAKE_PHRASE_KEY, null).orEmpty(),
@@ -341,10 +342,41 @@ class VoiceCompanionController(
         enable(onReady = ::startExplicitTurn)
     }
 
+    /**
+     * Retry activation after a surfaced error (launcher dialog action).
+     * Every failure class (overlay/service/audio/ASR) ends in ERROR with a
+     * Persian message; retry re-runs the same guarded activation path.
+     */
+    fun retryAfterError() {
+        if (state.value.phase != VoiceCompanionPhase.ERROR) return
+        activateManually()
+    }
+
+    /**
+     * Dismiss a surfaced error without starting a session. Keeps an enabled
+     * companion in a calm standby state and fully disables a failed enable.
+     */
+    fun acknowledgeError() {
+        if (state.value.phase != VoiceCompanionPhase.ERROR) return
+        if (state.value.enabled) {
+            machine.cancel(VoiceCompanionPhase.STANDBY, clearError = true)
+        } else {
+            machine.disable()
+        }
+    }
+
     /** Manual activation is available while local wake/speaker models are blocked. */
     fun startExplicitTurn() {
         val current = state.value
         if (!current.enabled || current.phase == VoiceCompanionPhase.CLOSED) return
+        // Barge-in: while the answer is being spoken, the microphone button
+        // must actually start listening again instead of silently doing
+        // nothing. Stop TTS and return to a calm standby before the normal
+        // guarded session start (stale speech callbacks are generation-fenced).
+        if (current.phase == VoiceCompanionPhase.SPEAKING) {
+            speech.stop()
+            if (!machine.cancel(VoiceCompanionPhase.STANDBY, clearError = true)) return
+        }
         val failure = when {
             !eligibility.isDeviceUnlocked() -> "برای شروع گفت‌وگو، ابتدا قفل دستگاه را باز کنید."
             !eligibility.hasMicrophonePermission() -> "اجازهٔ میکروفون داده نشده است."
@@ -375,10 +407,19 @@ class VoiceCompanionController(
         wakeJob?.cancel()
         val wakeGeneration = machine.generation
         wakeJob = scope.launch {
+            val audioFocus = service.beginAudioCapture()
+            if (audioFocus.isFailure) {
+                if (machine.accepts(wakeGeneration)) {
+                    machine.update { it.copy(presenceMessage = "\u0645\u06cc\u06a9\u0631\u0648\u0641\u0648\u0646 \u0628\u0631\u0627\u06cc \u06af\u0648\u0634 \u062f\u0627\u062f\u0646 \u0628\u0647 \u06a9\u0644\u0645\u0647\u0654 \u0628\u06cc\u062f\u0627\u0631\u0628\u0627\u0634 \u062f\u0631 \u062f\u0633\u062a\u0631\u0633 \u0646\u06cc\u0633\u062a.") }
+                }
+                return@launch
+            }
             val result = wakeWordEngine.start(configuredWakePhrase) { audio ->
+                service.endAudioCapture()
                 handleWakeDetection(audio)
             }
             result.onFailure { failure ->
+                service.endAudioCapture()
                 if (machine.accepts(wakeGeneration) && state.value.phase == VoiceCompanionPhase.ARMED) {
                     machine.update {
                         it.copy(presenceMessage = failure.message ?: "گوش دادن برای کلمهٔ بیدارباش متوقف شد.")
@@ -840,6 +881,9 @@ class VoiceCompanionController(
 
     private fun configureRecognizerCallbacks(id: Long) {
         recognizer.onListening = {
+            // Real capture has started; one subtle tick (never a repeating
+            // pattern) confirms it haptically on capable devices.
+            haptics.listeningStarted()
             machine.transitionForGeneration(id, VoiceCompanionPhase.LISTENING) {
                 it.copy(
                     transcript = "",
